@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
 
-use cs_core::{CancelToken, Config, ProgressSink, Stage};
+use cs_core::{CancelToken, Config, PauseToken, ProgressSink, Stage};
 use cs_media::MediaTools;
 use cs_store::FileStatus;
 use tracing::{debug, warn};
@@ -111,6 +111,7 @@ pub fn scan_all(
     cfg: &Config,
     sink: &dyn ProgressSink,
     cancel: &CancelToken,
+    pause: &PauseToken,
 ) -> std::sync::mpsc::Receiver<ScanMessage> {
     let total: usize = groups.iter().map(|g| g.files.len()).sum();
     let (tx, rx) = sync_channel::<ScanMessage>(64);
@@ -130,8 +131,18 @@ pub fn scan_all(
         let tools = tools.clone();
         let cfg = cfg.clone();
         let cancel = cancel.clone();
+        let pause = pause.clone();
         std::thread::spawn(move || {
-            run_group(&tools, &files, start_index, workers, &cfg, &tx, &cancel);
+            run_group(
+                &tools,
+                &files,
+                start_index,
+                workers,
+                &cfg,
+                &tx,
+                &cancel,
+                &pause,
+            );
         });
     }
     drop(tx);
@@ -146,6 +157,7 @@ fn run_group(
     cfg: &Config,
     tx: &std::sync::mpsc::SyncSender<ScanMessage>,
     cancel: &CancelToken,
+    pause: &PauseToken,
 ) {
     // A tiny work queue keeps the workers busy without spawning one thread per
     // file: on a library of thousands of files that would be thousands of stacks.
@@ -164,8 +176,15 @@ fn run_group(
         let cfg = cfg.clone();
         let cancel = cancel.clone();
         let tx = tx.clone();
+        let pause = pause.clone();
         handles.push(std::thread::spawn(move || loop {
             if cancel.is_cancelled() {
+                return;
+            }
+            // Pausing is checked here, before the next file is taken. Relying on the
+            // bounded result channel to stall the workers only stopped them once the
+            // buffer filled, so a pause took effect up to sixty four files late.
+            if !pause.wait() {
                 return;
             }
             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

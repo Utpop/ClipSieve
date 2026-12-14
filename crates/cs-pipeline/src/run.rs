@@ -243,7 +243,7 @@ pub fn run_scan(
     if total > 0 {
         send(tx, RunEvent::Stage(Stage::Hashing));
         let sink = ForwardSink { tx };
-        let rx = scan_all(&tools, &groups, cfg, &sink, cancel);
+        let rx = scan_all(&tools, &groups, cfg, &sink, cancel, pause);
         // The plan order, not the arrival order, drives the reported progress: a
         // worker finishing early must not move the bar backwards.
         let mut done = 0usize;
