@@ -45,6 +45,7 @@ pub fn scan(roots: &[PathBuf], cfg: &Config) -> Result<()> {
     };
     let cancel = CancelToken::new();
     let pause = PauseToken::new();
+    install_interrupt(cancel.clone());
     let worker = std::thread::spawn(move || {
         let result = run::run_scan(&request, &tx, &cancel, &pause);
         drop(tx);
@@ -79,6 +80,22 @@ pub fn scan(roots: &[PathBuf], cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Makes Ctrl-C stop the run instead of killing the process mid transaction.
+///
+/// A hard termination leaves the write-ahead log with the last files unflushed and no
+/// checkpoint, which is exactly what the cooperative cancellation path exists to avoid.
+/// The handler is installed once per process; a second call is a no-op because the first
+/// token already covers the run that is starting.
+fn install_interrupt(token: CancelToken) {
+    static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if INSTALLED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let _ = ctrlc::set_handler(move || {
+        token.cancel();
+    });
+}
+
 fn print_scan(report: &ScanReport) {
     println!(
         "scanned {} files, reused {} cached, {} failed, {:.1}s",
@@ -94,6 +111,7 @@ pub fn compare_all(cfg: &Config) -> Result<()> {
     let (tx, rx) = crossbeam_channel::unbounded();
     let cfg = cfg.clone();
     let cancel = CancelToken::new();
+    install_interrupt(cancel.clone());
     let worker = std::thread::spawn(move || {
         let result = run::run_compare(&cfg, &tx, &cancel);
         drop(tx);

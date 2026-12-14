@@ -25,6 +25,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 rusqlite.workspace = true
 crossbeam-channel.workspace = true
+# Ctrl-C is turned into cooperative cancellation so the database is flushed instead of
+# being killed mid transaction.
+ctrlc = "3"
 
 [lints]
 workspace = true

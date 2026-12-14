@@ -218,16 +218,25 @@ impl Engine {
         // growing memory when the engine is behind.
         let (command_tx, command_rx) = bounded::<Command>(32);
         let (event_tx, event_rx) = bounded::<Event>(256);
+        // Kept so a failed engine start can still report itself through the same queue.
+        let fallback_tx = event_tx.clone();
         // The engine runs on its own thread and would otherwise fill the event queue
         // without the window ever redrawing to read it. Pressing keys would appear to
         // work while thumbnails, progress and results stayed frozen, so every queued
         // event also asks for a repaint.
         let repaint = std::sync::Arc::new(std::sync::Mutex::new(None::<egui::Context>));
         let notify = std::sync::Arc::clone(&repaint);
-        std::thread::Builder::new()
+        // A thread that cannot be created is reported through the event channel rather than
+        // as a panic: the window can still open, show the message and let the user retry,
+        // while a panic during start-up would close it with no explanation.
+        // The error is queued into the very channel the window drains, so the failure is
+        // shown in the error banner on the first frame instead of terminating the process.
+        let spawned = std::thread::Builder::new()
             .name("clipsieve-engine".into())
-            .spawn(move || EngineThread::new(cfg, event_tx, notify).run(&command_rx))
-            .expect("the engine thread must start");
+            .spawn(move || EngineThread::new(cfg, event_tx, notify).run(&command_rx));
+        if let Err(e) = spawned {
+            let _ = fallback_tx.send(Event::Failed(format!("后台引擎无法启动：{e}")));
+        }
         Self {
             commands: command_tx,
             events: event_rx,
@@ -469,7 +478,11 @@ impl EngineThread {
                 self.download_cancel = None;
                 self.download_kind = None;
             }
-            let Ok(command) = rx.recv_timeout(Duration::from_millis(80)) else {
+            // The window drives repaints from the events it receives, so a longer idle
+            // timeout costs nothing: while a command is pending it wakes immediately. The
+            // old eighty millisecond poll woke twelve times a second on an idle window for
+            // no reason.
+            let Ok(command) = rx.recv_timeout(Duration::from_millis(500)) else {
                 continue;
             };
             match command {
