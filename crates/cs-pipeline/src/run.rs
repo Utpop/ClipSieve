@@ -485,9 +485,15 @@ pub fn run_compare(
     );
     cancel.check().map_err(|_| PipelineError::Cancelled)?;
 
-    send(tx, RunEvent::Stage(Stage::AiMatch));
     let files_len = inputs.len();
-    let out = compare_with_confirm(&inputs, cfg, Some(&tools), cancel)?;
+    // The comparison reports its own stages: the embedding pass, the burst confirmation and
+    // the grouping each take noticeable time, and a bar that stays on one label for minutes
+    // looks like a hang.
+    let stage_tx = tx.clone();
+    let on_stage = move |stage: Stage| {
+        let _ = stage_tx.send(RunEvent::Stage(stage));
+    };
+    let out = compare_with_confirm(&inputs, cfg, Some(&tools), cancel, Some(&on_stage))?;
     cancel.check().map_err(|_| PipelineError::Cancelled)?;
 
     send(tx, RunEvent::Stage(Stage::Saving));

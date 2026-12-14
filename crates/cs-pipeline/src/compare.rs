@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use cs_core::fingerprint::DenseTimeline;
 use cs_core::types::{FileId, TimeRange};
 use cs_core::AudioConfig;
-use cs_core::{AlgorithmFlags, CancelToken, Config, MatchEvidence, PairMatch, RelationKind, Side};
+use cs_core::{
+    AlgorithmFlags, CancelToken, Config, MatchEvidence, PairMatch, RelationKind, Side, Stage,
+};
 use cs_index::{containment_pairs, duration_pairs, TimedFile};
 use cs_match::{ClusterConfig, FileFacts, Track};
 use tracing::{debug, info};
@@ -92,7 +94,7 @@ pub fn compare(
     cfg: &Config,
     cancel: &CancelToken,
 ) -> Result<CompareOutput, PipelineError> {
-    compare_with_confirm(files, cfg, None, cancel)
+    compare_with_confirm(files, cfg, None, cancel, None)
 }
 
 /// Runs the comparison and optionally confirms each candidate with burst frames.
@@ -106,6 +108,7 @@ pub fn compare_with_confirm(
     cfg: &Config,
     tools: Option<&cs_media::MediaTools>,
     cancel: &CancelToken,
+    on_stage: Option<&dyn Fn(Stage)>,
 ) -> Result<CompareOutput, PipelineError> {
     if files.len() < 2 {
         return Ok(CompareOutput::default());
@@ -172,14 +175,23 @@ pub fn compare_with_confirm(
     }
 
     // Stage two: shared audio, which also catches re-edits the visual pass misses.
+    if let Some(sink) = on_stage {
+        sink(Stage::AudioMatch);
+    }
     pairs.extend(audio_pairs(files, cfg, cancel)?);
 
     // Stage three: dense embeddings, the only pass that finds a short excerpt of a
     // long recording that has been re-encoded or stripped of its audio.
+    if let Some(sink) = on_stage {
+        sink(Stage::AiMatch);
+    }
     pairs.extend(ai_pairs(files, cfg, cancel)?);
 
     pairs = dedup_pairs(pairs);
     if let Some(tools) = tools {
+        if let Some(sink) = on_stage {
+            sink(Stage::VisualVerify);
+        }
         confirm_pairs(tools, files, &mut pairs, cfg, cancel)?;
     }
     info!(pairs = pairs.len(), "comparison finished");
@@ -189,6 +201,9 @@ pub fn compare_with_confirm(
         similarity: cfg.match_cfg.cluster_similarity,
         min_support: cfg.match_cfg.chain_min_support,
     };
+    if let Some(sink) = on_stage {
+        sink(Stage::Grouping);
+    }
     let groups = cs_match::cluster(&pairs, &facts, &cluster_cfg);
     Ok(CompareOutput { pairs, groups })
 }
@@ -602,6 +617,30 @@ mod tests {
     #[test]
     fn mean_similarity_is_zero_for_no_segments() {
         assert!(mean_similarity(&[]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_comparison_reports_its_stages() {
+        // Each pass is slow enough to matter: a window that keeps showing the loading label
+        // while the embeddings run reads as a frozen application.
+        let files = vec![input(1, 60_000, 0xAAAA), input(2, 60_000, 0xAAAA)];
+        let stages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&stages);
+        let on_stage = move |stage: Stage| {
+            sink.lock().expect("healthy").push(stage);
+        };
+        compare_with_confirm(
+            &files,
+            &Config::default(),
+            None,
+            &CancelToken::new(),
+            Some(&on_stage),
+        )
+        .expect("comparison runs");
+        let seen = stages.lock().expect("healthy").clone();
+        assert!(seen.contains(&Stage::AudioMatch));
+        assert!(seen.contains(&Stage::AiMatch));
+        assert!(seen.contains(&Stage::Grouping));
     }
 
     #[test]
