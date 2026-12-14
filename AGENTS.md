@@ -124,9 +124,12 @@ clipsieve init-config [PATH]          # 写默认配置
 | 比对设置失效 | 可用 | `run_compare` 读 `meta['settings_key']`，与当前 key 不同则清空 pairs/groups 后重算 |
 | 报告区间回填 | 可用 | `build_report` 从 pairs 反推 `shared`，因此“刚比完”和“重启后导出”的 JSON 一致 |
 | 取消语义 | 可用 | `MatchError::Cancelled` 在 pipeline 边界映射回 `PipelineError::Cancelled`，取消不再显示为参数错误 |
+| 指纹配对 | 可用 | `count_matches` 按时间戳取最近样本配对，网格漂移不再把真副本判成不相关 |
+| 阶段进度 | 可用 | 读取指纹、音频匹配、嵌入投票、画面确认、聚类各自上报 Stage；进度事件携带当前文件 |
+| 暂停语义 | 可用 | worker 循环开头检查 `PauseToken`，暂停立即生效，不再等有界通道填满 |
 | 发布包 | 可用 | `scripts/package.sh` → `EXE/ClipSieve-<version>.zip`（单个 exe + 使用说明，不内置 ffmpeg/模型） |
 
-## 8. 七个必踩的坑（都已修，别改回去）
+## 8. 九个必踩的坑（都已修，别改回去）
 
 1. **PDQ 质量分必须是标准差，不是梯度。**
    32×32 是面积加权降采样，邻域差极小，梯度度量会把所有真实帧判为低质（<50），
@@ -224,7 +227,7 @@ clip90、noaudio25、unrelated。
   每条消息一个提交，提交信息写清：改了什么、怎么验证的、是否偏离设计文档。
 * 推送前必须先过 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
   `cargo test --workspace`；有失败就不提交。
-* 版本号随每次发布递增 0.0.1（`Cargo.toml` 的 `workspace.package.version` 与
+* 版本号随每次发布递增 0.1（`Cargo.toml` 的 `workspace.package.version` 与
   `scripts/package.sh` 的默认版本一起改）。
 * 改算法语义必须同时 bump `settings_key` 或 `fingerprint_key`
 * 设计文档与实现冲突时，改实现的同时**同步修正文档**
