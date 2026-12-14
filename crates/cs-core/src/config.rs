@@ -9,9 +9,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 
+// Unknown keys are ignored rather than rejected. `deny_unknown_fields` made a file
+// written by a newer build refuse to load after a downgrade, which then fell back to
+// defaults and wrote them back: the user lost every setting to a single extra key. A
+// misspelled key now silently keeps its default, which is the cheaper failure.
 /// Top level configuration.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Config {
     /// External tool discovery and process control.
     pub media: MediaConfig,
@@ -75,7 +79,7 @@ impl Config {
 
 /// External binary discovery and process limits.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct MediaConfig {
     /// Explicit ffmpeg path; None means search PATH.
     pub ffmpeg_path: Option<PathBuf>,
@@ -112,7 +116,7 @@ impl Default for MediaConfig {
 
 /// Frame sampling and perceptual hashing parameters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct VisualConfig {
     /// Samples taken per file, spread over the sampling window.
     pub sample_count: usize,
@@ -219,7 +223,7 @@ impl VisualConfig {
 
 /// Audio fingerprint and segment matching parameters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct AudioConfig {
     /// PCM sample rate handed to the chroma extractor.
     pub sample_rate: u32,
@@ -256,6 +260,12 @@ pub struct AudioConfig {
     /// Minimum shared share of the shorter file.
     pub min_share: f32,
     /// Words present in more than this many files are not searched.
+    ///
+    /// This is the absolute gate and it dominates the share gate in small libraries:
+    /// with the default of 25 a library of fewer than 25 files can never trigger the
+    /// scaled share test, so the absolute value is what decides. That is deliberate —
+    /// in a folder of duplicates the shared audio legitimately appears in most files —
+    /// but it means raising this number is only meaningful on a large library.
     pub common_limit: u32,
     /// Shared length above which a match is kept unconditionally.
     pub long_shared_secs: u32,
@@ -365,7 +375,7 @@ impl AudioConfig {
 
 /// Dense embedding sub-clip detection parameters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct AiConfig {
     /// Master switch; the AI pass is skipped when false.
     pub enabled: bool,
@@ -526,7 +536,7 @@ impl AiConfig {
 
 /// Burst frame confirmation and grouping parameters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct MatchConfig {
     /// Search window around each check timestamp, in milliseconds.
     pub burst_lead_ms: u64,
@@ -593,7 +603,7 @@ impl MatchConfig {
 
 /// Database placement and write policy.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct StoreConfig {
     /// Explicit database path; None means the per-user data directory.
     pub db_path: Option<PathBuf>,
@@ -797,8 +807,12 @@ mod tests {
     }
 
     #[test]
-    fn unknown_keys_are_rejected() {
-        let err = Config::from_toml("[visual]\nsample_count = 5\nnope = 1\n");
-        assert!(err.is_err());
+    fn an_unknown_key_is_ignored_instead_of_rejected() {
+        // A file written by a newer build may carry keys this build does not know. Refusing
+        // to load it would send the user to the defaults, and the settings page would then
+        // write those defaults back: one extra key would cost every setting.
+        let text = "[visual]\nsample_count = 7\na_key_from_the_future = 3\n";
+        let cfg = Config::from_toml(text).expect("unknown keys are tolerated");
+        assert_eq!(cfg.visual.sample_count, 7, "the known key still applies");
     }
 }

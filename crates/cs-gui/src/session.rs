@@ -165,6 +165,11 @@ pub fn session_path() -> PathBuf {
 
 /// Tracks whether the session needs writing and throttles the write.
 ///
+/// Only one window is expected to own the data directory. Two instances writing the same
+/// file would each apply their own view of the layout on exit and the later one would win;
+/// a lock file would turn that into an error the user cannot act on, so the assumption is
+/// stated here instead. The atomic replace still guarantees the file is never truncated.
+///
 /// Saving on every keystroke of the search field would rewrite the file dozens of
 /// times a second; saving only on exit would lose everything if the window is
 /// killed. A short timer between the two is the right compromise.
