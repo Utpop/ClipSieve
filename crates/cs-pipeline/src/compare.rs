@@ -300,7 +300,16 @@ fn ai_pairs(
         .collect();
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let min_clip_ms = (f64::from(cfg.ai.min_clip_secs) * 1000.0) as u64;
-    let candidates = containment_pairs(&timed, min_clip_ms, 200_000);
+    // The cap lives in the configuration because a library larger than it silently loses
+    // long file pairs; hitting it is worth a log line rather than a quiet truncation.
+    let candidates = containment_pairs(&timed, min_clip_ms, cfg.ai.max_pairs);
+    if candidates.len() >= cfg.ai.max_pairs {
+        tracing::warn!(
+            pairs = candidates.len(),
+            limit = cfg.ai.max_pairs,
+            "embedding candidate cap reached; some pairs were not voted on"
+        );
+    }
     let vote_cfg = cs_ai::VoteConfig {
         hit_threshold: cfg.ai.hit_percent,
         min_hits: cfg.ai.min_consistent_hits,
@@ -310,6 +319,7 @@ fn ai_pairs(
         overlap_ratio: cfg.ai.overlap_ratio,
         min_covered_share: cfg.ai.min_covered_share,
         max_gap_frames: cfg.ai.max_gap_frames,
+        tolerance_grid_steps: cfg.ai.tolerance_grid_steps,
     };
     let by_id: HashMap<FileId, &CompareInput> = with_dense.iter().map(|f| (f.id, *f)).collect();
     let mut out = Vec::new();

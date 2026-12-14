@@ -103,6 +103,7 @@ fn main() -> anyhow::Result<()> {
                 overlap_ratio: cfg.ai.overlap_ratio,
                 min_covered_share: cfg.ai.min_covered_share,
                 max_gap_frames: cfg.ai.max_gap_frames,
+                tolerance_grid_steps: cfg.ai.tolerance_grid_steps,
             };
             println!(
                 "src dense={} interval={} | na dense={} interval={}",

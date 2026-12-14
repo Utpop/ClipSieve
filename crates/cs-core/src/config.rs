@@ -391,6 +391,8 @@ pub struct AiConfig {
     pub overlap_ratio: f32,
     /// Above this many audio-less files the AI pass asks to split the run.
     pub pure_visual_max_files: usize,
+    /// Upper bound on the candidate pairs the embedding pass votes on.
+    pub max_pairs: usize,
     /// Model input side length in pixels.
     pub input_side: u32,
     /// Embedding dimensionality.
@@ -403,6 +405,14 @@ pub struct AiConfig {
     pub min_covered_share: f32,
     /// Largest gap in clip frames tolerated inside one covered stretch.
     pub max_gap_frames: u32,
+    /// Grid steps the offset tolerance may span.
+    ///
+    /// The effective tolerance is `min(offset_tolerance_secs, tolerance_grid_steps ×
+    /// base_interval_secs)`: a window wider than a few slots would merge two genuinely
+    /// different alignments into one cluster. A configured `offset_tolerance_secs` above
+    /// this product has no effect, which is why the value is validated instead of being
+    /// silently clamped at use time.
+    pub tolerance_grid_steps: u32,
 }
 
 impl Default for AiConfig {
@@ -415,17 +425,22 @@ impl Default for AiConfig {
             max_batch: 16,
             hit_percent: 0.89,
             min_consistent_hits: 3,
-            offset_tolerance_secs: 30.0,
+            // Two grid steps on the five second default grid. The value used to be
+            // thirty seconds while the voter capped it at two steps, so the setting did
+            // nothing; the default now states the tolerance that is actually applied.
+            offset_tolerance_secs: 10.0,
             max_frames_per_file: 400,
             base_interval_secs: 5.0,
             overlap_ratio: 0.33,
             pure_visual_max_files: 500,
+            max_pairs: 200_000,
             input_side: 224,
             dimensions: 384,
             min_clip_secs: 8.0,
             max_consistent_hits: 8,
             min_covered_share: 0.5,
             max_gap_frames: 1,
+            tolerance_grid_steps: 2,
         }
     }
 }
@@ -479,6 +494,30 @@ impl AiConfig {
                 field: "ai.dimensions",
                 value: format!("{}x{}", self.input_side, self.dimensions),
                 expected: "the DINOv2-small shape 224x384",
+            });
+        }
+        if self.max_pairs == 0 {
+            return Err(CoreError::InvalidConfig {
+                field: "ai.max_pairs",
+                value: "0".into(),
+                expected: ">= 1",
+            });
+        }
+        if self.tolerance_grid_steps == 0 {
+            return Err(CoreError::InvalidConfig {
+                field: "ai.tolerance_grid_steps",
+                value: "0".into(),
+                expected: ">= 1",
+            });
+        }
+        // A configured tolerance above the grid cap would be silently ignored, which is
+        // exactly the kind of setting a user would spend an hour debugging.
+        let effective = f64::from(self.tolerance_grid_steps) * f64::from(self.base_interval_secs);
+        if f64::from(self.offset_tolerance_secs) > effective + 1e-6 {
+            return Err(CoreError::InvalidConfig {
+                field: "ai.offset_tolerance_secs",
+                value: self.offset_tolerance_secs.to_string(),
+                expected: "<= tolerance_grid_steps * base_interval_secs",
             });
         }
         Ok(())
@@ -679,7 +718,13 @@ mod tests {
         assert_eq!(a.max_batch, 16);
         assert!((a.hit_percent - 0.89).abs() < 1e-6);
         assert_eq!(a.min_consistent_hits, 3);
-        assert!((a.offset_tolerance_secs - 30.0).abs() < 1e-6);
+        assert!((a.offset_tolerance_secs - 10.0).abs() < 1e-6);
+        assert_eq!(a.tolerance_grid_steps, 2);
+        assert!(
+            f64::from(a.offset_tolerance_secs)
+                <= f64::from(a.tolerance_grid_steps) * f64::from(a.base_interval_secs),
+            "the default tolerance must be reachable under the grid cap"
+        );
         assert_eq!(a.max_frames_per_file, 400);
         assert!((a.base_interval_secs - 5.0).abs() < 1e-6);
         assert!((a.overlap_ratio - 0.33).abs() < 1e-6);

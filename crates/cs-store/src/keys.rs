@@ -29,21 +29,65 @@ pub fn fingerprint_key(cfg: &Config, ffmpeg_version: &str) -> String {
 #[must_use]
 pub fn settings_key(cfg: &Config) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"clipsieve-settings-v1");
-    hasher.update(&[cfg.match_cfg.burst_fps as u8]);
-    hasher.update(&cfg.match_cfg.burst_count.to_le_bytes());
-    hasher.update(&cfg.match_cfg.burst_lead_ms.to_le_bytes());
-    hasher.update(&cfg.match_cfg.min_checks.to_le_bytes());
-    hasher.update(&cfg.match_cfg.confirm_similarity.to_bits().to_le_bytes());
-    hasher.update(&cfg.match_cfg.cluster_similarity.to_bits().to_le_bytes());
-    hasher.update(&cfg.match_cfg.chain_min_support.to_bits().to_le_bytes());
-    hasher.update(&cfg.audio.min_share.to_bits().to_le_bytes());
-    hasher.update(&cfg.audio.min_votes.to_le_bytes());
-    hasher.update(&cfg.audio.match_similarity.to_bits().to_le_bytes());
-    hasher.update(&cfg.ai.hit_percent.to_bits().to_le_bytes());
-    hasher.update(&cfg.ai.overlap_ratio.to_bits().to_le_bytes());
-    hasher.update(&cfg.ai.base_interval_secs.to_bits().to_le_bytes());
+    // v2: every threshold the comparison reads is now part of the key. Version one
+    // covered roughly a third of them, so editing the audio window, the vote spread or
+    // the embedding quorum left the stored pairs in place and they were presented as
+    // results of the new configuration.
+    hasher.update(b"clipsieve-settings-v2");
+    hash_match(&mut hasher, &cfg.match_cfg);
+    hash_audio_match(&mut hasher, &cfg.audio);
+    hash_ai_match(&mut hasher, &cfg.ai);
     hasher.finalize().to_hex().to_string()
+}
+
+fn hash_match(hasher: &mut blake3::Hasher, cfg: &cs_core::MatchConfig) {
+    hasher.update(&[u8::try_from(cfg.burst_fps.min(255)).unwrap_or(255)]);
+    hasher.update(&cfg.burst_count.to_le_bytes());
+    hasher.update(&cfg.burst_lead_ms.to_le_bytes());
+    hasher.update(&cfg.min_checks.to_le_bytes());
+    hasher.update(&cfg.confirm_similarity.to_bits().to_le_bytes());
+    hasher.update(&cfg.skip_dark_ratio.to_bits().to_le_bytes());
+    hasher.update(&cfg.still_max_distance.to_le_bytes());
+    hasher.update(&cfg.cluster_similarity.to_bits().to_le_bytes());
+    hasher.update(&cfg.chain_min_support.to_bits().to_le_bytes());
+}
+
+fn hash_audio_match(hasher: &mut blake3::Hasher, cfg: &AudioConfig) {
+    // The fingerprint parameters are already in the fingerprint key; what belongs here
+    // is everything the matcher itself interprets.
+    hasher.update(&cfg.index_step.to_le_bytes());
+    hasher.update(&cfg.common_word_share.to_bits().to_le_bytes());
+    hasher.update(&cfg.window_words.to_le_bytes());
+    hasher.update(&cfg.window_step.to_le_bytes());
+    hasher.update(&cfg.vote_spread.to_le_bytes());
+    hasher.update(&cfg.min_votes.to_le_bytes());
+    hasher.update(&cfg.refine_words.to_le_bytes());
+    hasher.update(&cfg.match_similarity.to_bits().to_le_bytes());
+    hasher.update(&cfg.merge_offset_words.to_le_bytes());
+    hasher.update(&cfg.edge_block_words.to_le_bytes());
+    hasher.update(&cfg.edge_similarity.to_bits().to_le_bytes());
+    hasher.update(&cfg.min_share.to_bits().to_le_bytes());
+    hasher.update(&cfg.common_limit.to_le_bytes());
+    hasher.update(&cfg.long_shared_secs.to_le_bytes());
+    hasher.update(&cfg.candidate_step.to_le_bytes());
+    hasher.update(&cfg.candidate_min_shared.to_le_bytes());
+    hasher.update(&cfg.max_pairs.to_le_bytes());
+}
+
+fn hash_ai_match(hasher: &mut blake3::Hasher, cfg: &AiConfig) {
+    hasher.update(&cfg.hit_percent.to_bits().to_le_bytes());
+    hasher.update(&cfg.min_consistent_hits.to_le_bytes());
+    hasher.update(&cfg.max_consistent_hits.to_le_bytes());
+    hasher.update(&cfg.offset_tolerance_secs.to_bits().to_le_bytes());
+    hasher.update(&cfg.tolerance_grid_steps.to_le_bytes());
+    hasher.update(&cfg.overlap_ratio.to_bits().to_le_bytes());
+    hasher.update(&cfg.min_covered_share.to_bits().to_le_bytes());
+    hasher.update(&cfg.max_gap_frames.to_le_bytes());
+    hasher.update(&cfg.min_clip_secs.to_bits().to_le_bytes());
+    hasher.update(&cfg.base_interval_secs.to_bits().to_le_bytes());
+    hasher.update(&cfg.max_frames_per_file.to_le_bytes());
+    hasher.update(&cfg.max_pairs.to_le_bytes());
+    hasher.update(&[u8::from(cfg.enabled)]);
 }
 
 fn hash_visual(hasher: &mut blake3::Hasher, cfg: &VisualConfig) {
@@ -136,6 +180,71 @@ mod tests {
         changed.audio.min_share = 0.55;
         assert_eq!(fingerprint_key(&base, V6), fingerprint_key(&changed, V6));
         assert_ne!(settings_key(&base), settings_key(&changed));
+    }
+
+    #[test]
+    fn every_comparison_threshold_changes_the_settings_key() {
+        // Version one hashed a third of the values the comparison reads, so editing the
+        // audio window or the embedding quorum left the stored pairs untouched. Each
+        // case below must produce a different key.
+        macro_rules! key_after {
+            ($name:expr, $edit:expr) => {{
+                let base = Config::default();
+                let baseline = settings_key(&base);
+                let mut cfg = Config::default();
+                #[allow(clippy::redundant_closure_call)]
+                ($edit)(&mut cfg);
+                assert_ne!(
+                    settings_key(&cfg),
+                    baseline,
+                    "{} must invalidate stored pairs",
+                    $name
+                );
+            }};
+        }
+        key_after!("audio.window_words", |c: &mut Config| c
+            .audio
+            .window_words =
+            61);
+        key_after!("audio.window_step", |c: &mut Config| c.audio.window_step =
+            20);
+        key_after!("audio.vote_spread", |c: &mut Config| c.audio.vote_spread =
+            3);
+        key_after!("audio.refine_words", |c: &mut Config| c
+            .audio
+            .refine_words = 6);
+        key_after!("audio.edge_similarity", |c: &mut Config| c
+            .audio
+            .edge_similarity =
+            0.7);
+        key_after!("audio.merge_offset_words", |c: &mut Config| c
+            .audio
+            .merge_offset_words =
+            8);
+        key_after!("audio.index_step", |c: &mut Config| c.audio.index_step = 2);
+        key_after!("audio.edge_block_words", |c: &mut Config| c
+            .audio
+            .edge_block_words =
+            8);
+        key_after!("match.still_max_distance", |c: &mut Config| c
+            .match_cfg
+            .still_max_distance =
+            9);
+        key_after!("match.skip_dark_ratio", |c: &mut Config| c
+            .match_cfg
+            .skip_dark_ratio =
+            0.6);
+        key_after!("ai.offset_tolerance_secs", |c: &mut Config| c
+            .ai
+            .offset_tolerance_secs =
+            5.0);
+        key_after!("ai.min_covered_share", |c: &mut Config| c
+            .ai
+            .min_covered_share =
+            0.7);
+        key_after!("ai.max_gap_frames", |c: &mut Config| c.ai.max_gap_frames =
+            2);
+        key_after!("ai.enabled", |c: &mut Config| c.ai.enabled = true);
     }
 
     #[test]

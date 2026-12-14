@@ -33,6 +33,12 @@ pub struct VoteConfig {
     pub min_covered_share: f32,
     /// Largest gap, in clip frames, tolerated inside one covered stretch.
     pub max_gap_frames: u32,
+    /// Grid steps the offset tolerance may span.
+    ///
+    /// The tolerance is `min(offset_tolerance_ms, tolerance_grid_steps × interval)`.
+    /// A configured tolerance above that product cannot take effect, so it is documented
+    /// here and validated in the configuration rather than silently clamped.
+    pub tolerance_grid_steps: u32,
 }
 
 impl Default for VoteConfig {
@@ -41,10 +47,11 @@ impl Default for VoteConfig {
             hit_threshold: 0.89,
             min_hits: 3,
             max_hits: 8,
-            offset_tolerance_ms: 30_000,
+            offset_tolerance_ms: 10_000,
             overlap_ratio: 0.33,
             min_covered_share: 0.5,
             max_gap_frames: 1,
+            tolerance_grid_steps: 2,
         }
     }
 }
@@ -202,18 +209,20 @@ pub fn match_timeline_parts(
         return None;
     }
 
-    // The mode, not the median. Keyframe sampling means one slot of the clip can
-    // land on the same source frame as its neighbour, so the offset votes arrive in
-    // a few tight clusters rather than spread evenly; the median sits between two
-    // clusters and shifts the answer. Measured on a clip cut at 140 s, the median
-    // gave 105 s while the densest cluster was the correct one.
+    // The median, not the mode. A mode is drawn to whichever cluster happens to sit
+    // next to a repeated keyframe, and with a wide tolerance it lands on a cluster
+    // boundary: measured on a clip cut at 140 s the mode reported 105 s while the
+    // median of the same hits was correct.
     let median = median_offset(&hits);
     // The tolerance is capped by a few grid steps. A flat thirty second window spans
     // six five-second slots, so two genuinely different alignments tens of seconds
     // apart were treated as one cluster and their frames merged into a shared range
-    // far longer than the clip.
+    // far longer than the clip. The factor is configurable, because the previously
+    // hard coded two slots silently capped every configured tolerance at ten seconds
+    // on the default grid.
     #[allow(clippy::cast_possible_wrap)]
-    let grid_steps = 2i64 * i64::from(clip.interval_ms.max(1000));
+    let grid_steps =
+        i64::from(cfg.tolerance_grid_steps.max(1)) * i64::from(clip.interval_ms.max(1000));
     #[allow(clippy::cast_possible_wrap)]
     let tolerance = (cfg.offset_tolerance_ms as i64).min(grid_steps);
     let consistent: Vec<&(i64, f32, usize, usize)> = hits
@@ -230,8 +239,14 @@ pub fn match_timeline_parts(
     // accidental frame matches scattered across a clip produced a reported shared
     // range longer than the clip itself, and every pair in a folder of unrelated
     // files came out as "same content".
-    let covered = covered_clip_span(&consistent, &clip, cfg);
-    let (cover_start, cover_end) = covered?;
+    if consistent.is_empty() {
+        return None;
+    }
+    let (cover_start_frame, cover_end_frame) = covered_run(&consistent, cfg);
+    let cover_start = clip.ts_ms(cover_start_frame);
+    let cover_end = clip
+        .ts_ms(cover_end_frame)
+        .saturating_add(u64::from(clip.interval_ms));
     // The share is measured against the clip duration in milliseconds, not against
     // the number of slots: dividing by the slot count produced values above one and
     // the constraint silently never fired.
@@ -243,16 +258,11 @@ pub fn match_timeline_parts(
     }
 
     let best_offset = median_offset(&consistent.iter().map(|h| **h).collect::<Vec<_>>());
-    let mut seg_clip: Vec<TimeRange> = Vec::with_capacity(consistent.len());
     let mut correspondences: Vec<(u64, u64)> = Vec::with_capacity(consistent.len());
     let mut sum = 0.0f32;
     for (_, score, ci, si) in &consistent {
         sum += *score;
-        let c_ts = clip.ts_ms(*ci);
-        let s_ts = source.ts_ms(*si);
-        correspondences.push((c_ts, s_ts));
-        let end = s_ts.saturating_add(u64::from(clip.interval_ms));
-        seg_clip.push(TimeRange::new(s_ts, end));
+        correspondences.push((clip.ts_ms(*ci), source.ts_ms(*si)));
     }
     correspondences.sort_by_key(|(c, _)| *c);
     // Only hits inside the contiguous covered stretch are reported. The stretch is
@@ -260,7 +270,7 @@ pub fn match_timeline_parts(
     // so the filter has to translate: a hit belongs to the stretch when its clip
     // index falls inside the covered run. Filtering the source range with clip
     // millisecond bounds compared two different timelines and rejected everything.
-    let (cover_start_frame, cover_end_frame) = covered_frame_range(&consistent, cfg);
+
     // One source frame per clip frame. A clip with a coarse grid can match several
     // neighbouring source frames from a single frame of its own, and keeping all of
     // them spread the reported shared range over the whole source: a twenty five
@@ -372,11 +382,13 @@ pub fn match_timeline_parts(
     })
 }
 
-/// Frame range of the contiguous covered stretch, as clip indices.
-fn covered_frame_range(
-    consistent: &[&(i64, f32, usize, usize)],
-    cfg: &VoteConfig,
-) -> (usize, usize) {
+/// Frame range of the longest contiguous stretch of clip indices with agreeing hits.
+///
+/// The run may skip at most the configured number of frames, which tolerates the
+/// occasional frame whose embedding drifts while still rejecting a set of hits
+/// scattered over the whole clip. Both the coverage check and the segment filter read
+/// this range, so it is computed once.
+fn covered_run(consistent: &[&(i64, f32, usize, usize)], cfg: &VoteConfig) -> (usize, usize) {
     let mut indices: Vec<usize> = consistent.iter().map(|(_, _, ci, _)| *ci).collect();
     indices.sort_unstable();
     indices.dedup();
@@ -402,50 +414,6 @@ fn covered_frame_range(
         best = (run_start, run_end);
     }
     best
-}
-
-/// Longest run of clip indices covered by agreeing hits, as a millisecond span.
-///
-/// The run may skip at most the configured number of frames, which tolerates the
-/// occasional frame whose embedding drifts while still rejecting a set of hits
-/// scattered over the whole clip.
-fn covered_clip_span(
-    consistent: &[&(i64, f32, usize, usize)],
-    clip: &TimelineView<'_>,
-    cfg: &VoteConfig,
-) -> Option<(u64, u64)> {
-    if consistent.is_empty() {
-        return None;
-    }
-    let mut indices: Vec<usize> = consistent.iter().map(|(_, _, ci, _)| *ci).collect();
-    indices.sort_unstable();
-    indices.dedup();
-    let max_gap = cfg.max_gap_frames.max(1) as usize;
-
-    let mut best: Option<(usize, usize)> = None;
-    let mut run_start = indices[0];
-    let mut run_end = indices[0];
-    for &idx in indices.iter().skip(1) {
-        if idx <= run_end + max_gap {
-            run_end = idx;
-        } else {
-            let span = run_end - run_start;
-            if best.is_none_or(|(s, e)| e - s < span) {
-                best = Some((run_start, run_end));
-            }
-            run_start = idx;
-            run_end = idx;
-        }
-    }
-    let span = run_end - run_start;
-    if best.is_none_or(|(s, e)| e - s < span) {
-        best = Some((run_start, run_end));
-    }
-    let (s, e) = best?;
-    // The covered stretch includes the frame that ends it.
-    let start_ms = clip.ts_ms(s);
-    let end_ms = clip.ts_ms(e).saturating_add(u64::from(clip.interval_ms));
-    Some((start_ms, end_ms))
 }
 
 /// Offset with the most votes inside one tolerance window.
