@@ -376,13 +376,17 @@ fn ai_pairs(
         } else {
             RelationKind::SubClip
         };
-        #[cfg(debug_assertions)]
-        if std::env::var_os("CS_DEBUG_VOTE").is_some() {
-            eprintln!(
-                "ai pair: {} vs {} offset={} shared={} ratio={:.3}",
-                short.id, long.id, m.offset_ms, shared, ratio
-            );
-        }
+        // A trace rather than a debug print: the vote detail is useful when a specific pair
+        // misbehaves, and it belongs in the log the user can filter, not on a console a
+        // release build does not have.
+        tracing::trace!(
+            clip = %short.id,
+            source = %long.id,
+            offset_ms = m.offset_ms,
+            shared,
+            ratio,
+            "ai pair"
+        );
         out.push(PairMatch {
             a: short.id.min(long.id),
             b: short.id.max(long.id),

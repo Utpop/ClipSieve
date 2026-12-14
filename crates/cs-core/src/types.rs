@@ -253,6 +253,8 @@ impl TimeRange {
     /// Builds a range, normalizing inverted bounds.
     #[must_use]
     pub fn new(start_ms: u64, end_ms: u64) -> Self {
+        // Reversing the bounds is normalised rather than rejected: some callers build a range
+        // from two independently computed ends and the order is not known in advance.
         if end_ms < start_ms {
             Self {
                 start_ms: end_ms,

@@ -30,7 +30,15 @@ pub fn build_samples(
             continue;
         };
         let (phash, quality) = pdq_from_gray32(frame);
-        let phash_flipped = pdq_from_gray32(&frame.flipped()).0;
+        // The mirrored hash is only useful when the comparison looks at it; computing it
+        // for every sample of every file costs a second hash per frame for nothing when
+        // mirror detection is turned off. The stored value is the plain hash in that case,
+        // which is what a comparison that ignores it expects.
+        let phash_flipped = if cfg.compare_flipped {
+            pdq_from_gray32(&frame.flipped()).0
+        } else {
+            phash
+        };
         let (phash_cropped, border_value) = match (detector.as_ref(), border) {
             (Some(_), Some(b)) => match crop_to_gray32_from_gray32(frame, &b) {
                 Some(cropped) => {
