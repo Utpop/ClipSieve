@@ -16,6 +16,11 @@ scripts/_*.ps1
 # Upstream projects cloned for research; they carry their own repositories.
 /_research/
 
+# Local agent-skill installation artefacts; not part of this project.
+RUST_SKILLS_PROVENANCE.md
+rust-skills-install*.sh
+rust-skills-install-manifest.json
+
 # Editor and OS noise.
 .vscode/
 .idea/
