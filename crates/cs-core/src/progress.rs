@@ -166,8 +166,11 @@ pub struct Progress {
     /// Work units expected in this stage; zero means unknown.
     pub total: u64,
     /// File currently being processed.
+    ///
+    /// Filled in by the stage that knows it; the desktop forwards the name on its own
+    /// event so the status line can show it without re reading progress.
     pub current: Option<PathBuf>,
-    /// Estimated time remaining, when it can be estimated.
+    /// Estimated time remaining, when the stage can estimate it.
     pub eta: Option<Duration>,
 }
 

@@ -93,6 +93,8 @@ pub enum Event {
         done: u64,
         /// Units expected, zero when unknown.
         total: u64,
+        /// File the progress belongs to, when the stage reports one.
+        current: Option<PathBuf>,
     },
     /// The walk finished and scanning is about to start.
     Planned {
@@ -770,7 +772,17 @@ impl EngineThread {
 fn translate(event: RunEvent) -> Option<Event> {
     match event {
         RunEvent::Stage(stage) => Some(Event::Stage(stage)),
-        RunEvent::Progress { stage, done, total } => Some(Event::Progress { stage, done, total }),
+        RunEvent::Progress {
+            stage,
+            done,
+            total,
+            current,
+        } => Some(Event::Progress {
+            stage,
+            done,
+            total,
+            current,
+        }),
         RunEvent::WalkDone {
             found,
             cached,
@@ -804,12 +816,19 @@ mod tests {
             stage: Stage::Hashing,
             done: 3,
             total: 10,
+            current: Some(PathBuf::from("a.mp4")),
         });
         match e {
-            Some(Event::Progress { stage, done, total }) => {
+            Some(Event::Progress {
+                stage,
+                done,
+                total,
+                current,
+            }) => {
                 assert_eq!(stage, Stage::Hashing);
                 assert_eq!(done, 3);
                 assert_eq!(total, 10);
+                assert_eq!(current, Some(PathBuf::from("a.mp4")));
             }
             other => panic!("unexpected event: {other:?}"),
         }

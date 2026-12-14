@@ -108,7 +108,7 @@ pub fn download(
     mut progress: impl FnMut(DownloadProgress),
 ) -> Result<ComponentPaths, PipelineError> {
     cancel.check().map_err(|_| PipelineError::Cancelled)?;
-    let client = HttpClient::new()?;
+    let client = HttpClient::new();
     let mut paths = ComponentPaths::default();
     match kind {
         ComponentKind::Ffmpeg => {
@@ -162,7 +162,7 @@ struct HttpClient {
 }
 
 impl HttpClient {
-    fn new() -> Result<Self, PipelineError> {
+    fn new() -> Self {
         // The proxy is read from the environment the same way the rest of the
         // ecosystem does it (ALL_PROXY / HTTPS_PROXY / HTTP_PROXY), which is what a
         // user behind a corporate proxy has already set.
@@ -175,9 +175,9 @@ impl HttpClient {
             .timeout_per_read(Some(Duration::from_secs(45)))
             .proxy(ureq::Proxy::try_from_env())
             .build();
-        Ok(Self {
+        Self {
             agent: ureq::Agent::new_with_config(config),
-        })
+        }
     }
 
     /// Opens a request asking for the bytes after `have`.

@@ -36,6 +36,8 @@ pub enum RunEvent {
         done: u64,
         /// Units expected, zero when unknown.
         total: u64,
+        /// File the progress belongs to, when the stage knows one.
+        current: Option<PathBuf>,
     },
     /// The walk finished; scanning is about to start.
     WalkDone {
@@ -338,6 +340,9 @@ pub fn run_scan(
                     stage: Stage::Hashing,
                     done: u64::try_from(done).unwrap_or(0),
                     total: u64::try_from(total).unwrap_or(0),
+                    // The finished file moved its path into the stored event, so the
+                    // status line keeps the name it already received from Started.
+                    current: None,
                 },
             );
         }
@@ -382,6 +387,7 @@ impl ProgressSink for ForwardSink<'_> {
                 stage: progress.stage,
                 done: progress.done,
                 total: progress.total,
+                current: progress.current,
             },
         );
     }
@@ -435,6 +441,7 @@ pub fn run_compare(
                     stage: Stage::AudioMatch,
                     done: u64::try_from(index).unwrap_or(0),
                     total: load_total,
+                    current: Some(row.path.clone()),
                 },
             );
         }
@@ -481,6 +488,7 @@ pub fn run_compare(
             stage: Stage::AudioMatch,
             done: load_total,
             total: load_total,
+            current: None,
         },
     );
     cancel.check().map_err(|_| PipelineError::Cancelled)?;

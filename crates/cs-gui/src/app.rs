@@ -410,12 +410,23 @@ impl ClipSieveApp {
                         task.stage = stage;
                     }
                 }
-                Event::Progress { stage, done, total } => {
+                Event::Progress {
+                    stage,
+                    done,
+                    total,
+                    current,
+                } => {
                     if let Some(task) = &mut self.state.task {
                         task.stage = stage;
                         task.done = done;
                         if total > 0 {
                             task.total = total;
+                        }
+                        // The stage that reads files names the one it is on; the ones
+                        // that only count leave the previous name in place so the status
+                        // line does not blank out between stages.
+                        if current.is_some() {
+                            task.current = current;
                         }
                     }
                 }

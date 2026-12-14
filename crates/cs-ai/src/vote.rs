@@ -286,9 +286,9 @@ pub fn match_timeline_parts(
     // Whether the clip and source grids differ, the mapping must stay one source
     // frame per clip frame. A dense pair of full-length copies keeps that identity
     // naturally; a coarse pair needs it imposed.
-    let coarse_clip = source_step <= clip_step;
+    let clip_not_finer = source_step <= clip_step;
     let mut segments: Vec<TimeRange> = Vec::with_capacity(consistent.len());
-    if coarse_clip {
+    if clip_not_finer {
         let mut best_per_clip: std::collections::HashMap<usize, (f32, usize)> =
             std::collections::HashMap::new();
         for (_, score, ci, si) in &consistent {
