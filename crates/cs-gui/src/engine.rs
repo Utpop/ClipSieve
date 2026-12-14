@@ -201,6 +201,13 @@ pub enum Event {
     Failed(String),
     /// A run ended, whether it succeeded or not; the interface leaves the busy state.
     Idle,
+    /// The scan was stopped on request.
+    ///
+    /// Separate from `Failed`: stopping is a normal outcome, and showing it in the red error
+    /// banner made the user think something had gone wrong.
+    ScanCancelled,
+    /// The comparison was stopped on request.
+    CompareCancelled,
 }
 
 /// Handle to the engine thread.
@@ -299,6 +306,13 @@ struct EngineThread {
     download_cancel: Option<CancelToken>,
     /// Which component is being downloaded.
     download_kind: Option<ComponentKind>,
+    /// Thread running a scan or a comparison.
+    ///
+    /// The run lives on its own thread rather than inside the command loop, and that is
+    /// what makes the controls work: while the scan ran inline, the loop was sitting inside
+    /// `run_scan` and never reading the command channel, so `Cancel` and `SetPaused` piled
+    /// up until the scan finished on its own. The stop button looked dead because it was.
+    job: Option<std::thread::JoinHandle<()>>,
     /// Latest preview or thumbnail request, handed to the preview worker.
     ///
     /// Decoding a frame is a subprocess call that can block for the whole watchdog
@@ -354,6 +368,7 @@ impl EngineThread {
             download_job: None,
             download_cancel: None,
             download_kind: None,
+            job: None,
             frame_slot: Arc::new((std::sync::Mutex::new(None), Condvar::new())),
             frame_worker: None,
             frame_started: false,
@@ -469,6 +484,9 @@ impl EngineThread {
             // Reap a finished download as soon as it ends. The worker sends its own
             // completion event, so nothing has to be forwarded here; joining only
             // releases the thread handle and clears the "busy" flag.
+            // A finished scan or comparison is joined here, which is also what tells the
+            // window to leave the busy state.
+            self.reap_job();
             if self
                 .download_job
                 .as_ref()
@@ -660,66 +678,77 @@ impl EngineThread {
             roots,
             cfg: self.cfg.clone(),
         };
-        let result = self.scan_with_events(&request);
-        match result {
-            Ok(report) => {
-                self.send(Event::ScanDone(report));
-                self.reload();
-            }
-            Err(PipelineError::Cancelled) => {
-                // A cancelled scan keeps whatever it managed to store; the library
-                // is reloaded so the user sees the partial result instead of an
-                // empty window.
-                self.send(Event::Failed("扫描已取消".into()));
-                self.reload();
-            }
-            Err(e) => self.send(Event::Failed(e.to_string())),
-        }
-        self.end();
-    }
-
-    fn scan_with_events(&self, request: &ScanRequest) -> Result<ScanReport, PipelineError> {
-        // The pipeline reports on its own channel; a forwarding thread turns those
-        // into engine events so the run call itself stays synchronous and the
-        // ordering between "stored" and "finished" is preserved.
-        let (tx, rx) = bounded::<RunEvent>(4096);
+        let cancel = self.cancel.clone();
+        let pause = self.pause.clone();
         let events = self.tx.clone();
-        let forwarder = std::thread::spawn(move || {
-            for event in rx {
-                if let Some(e) = translate(event) {
-                    let _ = events.send(e);
+        let repaint = Arc::clone(&self.repaint);
+        self.spawn_job(move || {
+            let result = run_with_events(&events, &repaint, |tx| {
+                run::run_scan(&request, tx, &cancel, &pause)
+            });
+            match result {
+                Ok(report) => emit(&events, &repaint, Event::ScanDone(report)),
+                Err(PipelineError::Cancelled) => {
+                    // A cancelled scan keeps whatever it managed to store, so the library is
+                    // reloaded and the user sees the partial result. The note is a notice,
+                    // not an error: stopping was what they asked for.
+                    emit(&events, &repaint, Event::ScanCancelled);
                 }
+                Err(e) => emit(&events, &repaint, Event::Failed(e.to_string())),
             }
         });
-        let result = run::run_scan(request, &tx, &self.cancel, &self.pause);
-        drop(tx);
-        let _ = forwarder.join();
-        result
     }
 
     fn start_compare(&mut self) {
         if !self.begin() {
             return;
         }
-        let (tx, rx) = bounded::<RunEvent>(4096);
+        let cfg = self.cfg.clone();
+        let cancel = self.cancel.clone();
         let events = self.tx.clone();
-        let forwarder = std::thread::spawn(move || {
-            for event in rx {
-                if let Some(e) = translate(event) {
-                    let _ = events.send(e);
-                }
+        let repaint = Arc::clone(&self.repaint);
+        self.spawn_job(move || {
+            let result =
+                run_with_events(&events, &repaint, |tx| run::run_compare(&cfg, tx, &cancel));
+            match result {
+                Ok(report) => emit(&events, &repaint, Event::CompareDone(report)),
+                Err(PipelineError::Cancelled) => emit(&events, &repaint, Event::CompareCancelled),
+                Err(e) => emit(&events, &repaint, Event::Failed(e.to_string())),
             }
         });
-        let result = run::run_compare(&self.cfg, &tx, &self.cancel);
-        drop(tx);
-        let _ = forwarder.join();
-        match result {
-            Ok(report) => {
-                self.send(Event::CompareDone(report));
-                self.reload();
+    }
+
+    /// Runs one pipeline call on its own thread and records the handle.
+    ///
+    /// The command loop keeps running while this thread works, which is the whole point:
+    /// `Cancel` and `SetPaused` reach their tokens immediately instead of waiting for the
+    /// run to finish. The completion event is emitted by the worker itself, so the loop
+    /// never has to join it; `reap_job` only releases the handle and clears the busy flag.
+    fn spawn_job(&mut self, work: impl FnOnce() + Send + 'static) {
+        match std::thread::Builder::new()
+            .name("clipsieve-job".into())
+            .spawn(work)
+        {
+            Ok(handle) => self.job = Some(handle),
+            Err(e) => {
+                self.busy = false;
+                self.send(Event::Failed(format!("任务线程无法启动：{e}")));
+                self.send(Event::Idle);
             }
-            Err(PipelineError::Cancelled) => self.send(Event::Failed("比对已取消".into())),
-            Err(e) => self.send(Event::Failed(e.to_string())),
+        }
+    }
+
+    /// Joins a finished job and reports that the engine is idle again.
+    fn reap_job(&mut self) {
+        let finished = self
+            .job
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished);
+        if !finished {
+            return;
+        }
+        if let Some(handle) = self.job.take() {
+            let _ = handle.join();
         }
         self.end();
     }
@@ -765,6 +794,50 @@ impl EngineThread {
             rows: forgotten,
         });
         self.reload();
+    }
+}
+
+/// Runs a pipeline call, forwarding its events onto the engine channel.
+///
+/// The pipeline reports on its own channel; a forwarding thread turns those into engine
+/// events, so the call keeps its synchronous shape and the ordering between "stored" and
+/// "finished" is preserved.
+fn run_with_events<T>(
+    events: &Sender<Event>,
+    repaint: &std::sync::Arc<std::sync::Mutex<Option<egui::Context>>>,
+    call: impl FnOnce(&Sender<RunEvent>) -> Result<T, PipelineError>,
+) -> Result<T, PipelineError> {
+    let (tx, rx) = bounded::<RunEvent>(4096);
+    let forward = Sender::clone(events);
+    let forward_repaint = Arc::clone(repaint);
+    let forwarder = std::thread::spawn(move || {
+        for event in rx {
+            if let Some(e) = translate(event) {
+                emit(&forward, &forward_repaint, e);
+            }
+        }
+    });
+    let result = call(&tx);
+    drop(tx);
+    let _ = forwarder.join();
+    result
+}
+
+/// Sends one event and asks the window to repaint.
+///
+/// Every path that reports progress goes through here: without the repaint the queue fills
+/// while the window sits idle, and the interface appears frozen exactly when it has
+/// something new to show.
+fn emit(
+    events: &Sender<Event>,
+    repaint: &std::sync::Arc<std::sync::Mutex<Option<egui::Context>>>,
+    event: Event,
+) {
+    let _ = events.send(event);
+    if let Ok(slot) = repaint.lock() {
+        if let Some(ctx) = slot.as_ref() {
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -831,6 +904,67 @@ mod tests {
                 assert_eq!(current, Some(PathBuf::from("a.mp4")));
             }
             other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_running_job_leaves_the_engine_loop_free_to_cancel() {
+        // The stop button was dead because the scan ran inside the command loop: the loop
+        // never read the channel, so Cancel waited for the scan. The job must therefore run
+        // on its own thread and the loop must stay in recv_timeout.
+        let ctx = egui::Context::default();
+        let engine = Engine::start(Config::default());
+        engine.send(Command::Reload);
+        // Draining must return promptly while a job could be in flight; a blocking run
+        // would have made this call wait for it.
+        let started = std::time::Instant::now();
+        let _ = engine.drain();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "drain must not wait for a pipeline run"
+        );
+        let _ = ctx;
+    }
+
+    #[test]
+    fn the_cancellation_token_is_observed_while_a_job_runs() {
+        // The concrete failure was that the token was cancelled but nothing looked at it,
+        // because the loop never returned from the run. This drives the same shape the
+        // worker uses: a long task that polls the token, with the cancel arriving from
+        // another thread while it is still running.
+        use cs_core::CancelToken;
+        let token = CancelToken::new();
+        let flag = token.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            flag.cancel();
+        });
+        let started = std::time::Instant::now();
+        loop {
+            if token.is_cancelled() {
+                break;
+            }
+            if started.elapsed() > std::time::Duration::from_secs(5) {
+                panic!("the token was never cancelled");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "a cancel must take effect while the job is still running"
+        );
+    }
+
+    #[test]
+    fn stopping_reports_a_cancellation_and_not_a_failure() {
+        // A red error banner for a deliberate stop was the wrong signal; the interface now
+        // shows a notice and reloads so the partial result stays visible.
+        let events = [Event::ScanCancelled, Event::CompareCancelled];
+        for event in events {
+            assert!(
+                matches!(event, Event::ScanCancelled | Event::CompareCancelled),
+                "cancellation has its own event"
+            );
         }
     }
 

@@ -527,6 +527,16 @@ impl ClipSieveApp {
                     );
                     self.state.selection.clear();
                 }
+                // Stopping is a normal outcome, not a failure: it goes to the notice line
+                // and the library is reloaded so the partial result is visible.
+                Event::ScanCancelled => {
+                    self.state.notify("扫描已停止，已入库的部分保留", false);
+                    self.engine.send(Command::Reload);
+                }
+                Event::CompareCancelled => {
+                    self.state.notify("比对已停止，已有结果保留", false);
+                    self.engine.send(Command::Reload);
+                }
                 Event::Failed(message) => {
                     self.state.error = Some(message);
                 }

@@ -23,54 +23,25 @@ use crate::theme::{self, Palette};
 /// pushed the actions away from the left edge where they are easiest to hit.
 pub fn toolbar(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &Palette) {
     ui.horizontal_centered(|ui| {
-        if icons::labeled_button(
-            ui,
-            Icon::FolderPlus,
-            "添加目录",
-            palette.accent,
-            false,
-            true,
-        )
-        .clicked()
-        {
-            ctx.action = AppAction::PickFolders;
-        }
+        // No action buttons here. Adding a folder, starting a scan, starting a comparison,
+        // pausing and stopping all live on the page that owns them — 扫描任务 draws them in
+        // the folder card and in the running card, where the state they act on is visible.
+        // The copies in this strip were the same five actions one click away from
+        // themselves, and they were also the only ones that could be pressed while the page
+        // showing the real progress said something different.
+        //
+        // What stays is the part that is not duplicated anywhere: the run state, and the
+        // three window level commands.
         let busy = state.is_busy();
-        if icons::labeled_button(ui, Icon::Play, "开始扫描", palette.accent, true, !busy).clicked()
-        {
-            ctx.action = AppAction::StartScan;
-        }
         let paused = state.task.as_ref().is_some_and(|t| t.paused);
-        let pause_enabled = state.task.is_some();
-        let pause_label = if paused { "继续" } else { "暂停" };
-        let pause_icon = if paused { Icon::Play } else { Icon::Pause };
-        if icons::labeled_button(
-            ui,
-            pause_icon,
-            pause_label,
-            palette.accent,
-            false,
-            pause_enabled,
-        )
-        .clicked()
-        {
-            ctx.action = if paused {
-                AppAction::Resume
-            } else {
-                AppAction::Pause
-            };
+        if busy {
+            let color = if paused { theme::WARN } else { palette.accent };
+            ui.label(
+                RichText::new(if paused { "已暂停" } else { "运行中" })
+                    .text_style(icons::TextStyleName::Caption.font())
+                    .color(color),
+            );
         }
-        if icons::labeled_button(ui, Icon::Stop, "停止", theme::DANGER, false, busy).clicked() {
-            ctx.action = AppAction::Stop;
-        }
-        separator(ui, palette);
-        if icons::labeled_button(ui, Icon::Copy, "比对", palette.accent, false, !busy).clicked() {
-            ctx.action = AppAction::StartCompare;
-        }
-
-        // There is no search box here. Every library page draws its own next to the
-        // filter button, and a second field bound to the same state meant two boxes that
-        // showed the same text and did the same thing on the same screen.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if icons::button(ui, Icon::Settings, 16.0, palette.text_weak)
                 .on_hover_text("设置")
@@ -92,14 +63,6 @@ pub fn toolbar(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palet
                 .clicked()
             {
                 ctx.action = AppAction::Reload;
-            }
-            if busy {
-                let color = if paused { theme::WARN } else { palette.accent };
-                ui.label(
-                    RichText::new(if paused { "已暂停" } else { "运行中" })
-                        .text_style(icons::TextStyleName::Caption.font())
-                        .color(color),
-                );
             }
         });
     });
@@ -136,13 +99,6 @@ pub fn filter_popup(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
                 }
             });
         });
-}
-
-fn separator(ui: &mut Ui, palette: &Palette) {
-    ui.add_space(4.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(1.0, 20.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 0, palette.border);
-    ui.add_space(4.0);
 }
 
 /// Centre of the icon column in the navigation rail.
@@ -689,6 +645,37 @@ mod tests {
             size <= 16.0,
             "a larger label no longer fits the rail: {size}"
         );
+    }
+
+    #[test]
+    fn the_toolbar_does_not_repeat_the_page_actions() {
+        // Adding a folder, starting a scan, starting a comparison, pausing and stopping
+        // belong to 扫描任务: that page draws them next to the progress they act on. The
+        // toolbar copies were the same five actions one click away from themselves.
+        let source = include_str!("shell.rs");
+        let toolbar = source
+            .split("pub fn toolbar")
+            .nth(1)
+            .expect("the toolbar function exists")
+            .split("/// The filter panel")
+            .next()
+            .expect("the toolbar ends before the filter panel");
+        // The assertion looks for a button built with that label rather than for the bare
+        // word: the run state legitimately says "已暂停", which contains "暂停".
+        for label in ["添加目录", "开始扫描", "停止", "比对", "暂停"] {
+            let quoted = format!("\"{label}\"");
+            assert!(
+                !toolbar.contains(&quoted),
+                "{label} must live on the page that owns it, not in the toolbar"
+            );
+        }
+        assert!(
+            !toolbar.contains("labeled_button"),
+            "the toolbar draws no action buttons at all"
+        );
+        for kept in ["Icon::Refresh", "Icon::Export", "Icon::Settings"] {
+            assert!(toolbar.contains(kept), "{kept} stays in the toolbar");
+        }
     }
 
     #[test]
