@@ -428,7 +428,7 @@ pub fn run_compare(
     let files = cs_store::list_files(&conn)?;
     let mut inputs: Vec<CompareInput> = Vec::with_capacity(files.len());
 
-    send(tx, RunEvent::Stage(Stage::AudioMatch));
+    send(tx, RunEvent::Stage(Stage::Loading));
     // Loading the fingerprints is the first thing a comparison does and on a large
     // library it is not instant: without progress here the window would sit at zero
     // percent for the whole load and then jump.
@@ -438,7 +438,7 @@ pub fn run_compare(
             send(
                 tx,
                 RunEvent::Progress {
-                    stage: Stage::AudioMatch,
+                    stage: Stage::Loading,
                     done: u64::try_from(index).unwrap_or(0),
                     total: load_total,
                     current: Some(row.path.clone()),
@@ -485,7 +485,7 @@ pub fn run_compare(
     send(
         tx,
         RunEvent::Progress {
-            stage: Stage::AudioMatch,
+            stage: Stage::Loading,
             done: load_total,
             total: load_total,
             current: None,

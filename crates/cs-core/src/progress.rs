@@ -125,6 +125,8 @@ pub enum Stage {
     Embedding,
     /// Computing sample grids for a file.
     DenseSampling,
+    /// Loading stored fingerprints for a comparison.
+    Loading,
     /// Audio segment matching.
     AudioMatch,
     /// Dense embedding offset voting.
@@ -147,6 +149,7 @@ impl Stage {
             Self::AudioFp => "audio-fp",
             Self::Embedding => "embedding",
             Self::DenseSampling => "dense-sampling",
+            Self::Loading => "loading",
             Self::AudioMatch => "audio-match",
             Self::AiMatch => "ai-match",
             Self::VisualVerify => "visual-verify",

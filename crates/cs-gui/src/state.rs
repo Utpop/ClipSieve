@@ -130,6 +130,7 @@ impl TaskState {
             Stage::AudioFp => "计算音频指纹",
             Stage::Embedding => "计算嵌入",
             Stage::DenseSampling => "采样关键帧",
+            Stage::Loading => "读取指纹",
             Stage::AudioMatch => "音频段匹配",
             Stage::AiMatch => "嵌入偏移投票",
             Stage::VisualVerify => "画面确认",

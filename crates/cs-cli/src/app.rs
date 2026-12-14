@@ -38,7 +38,7 @@ pub fn probe(paths: &[PathBuf], cfg: &Config) -> Result<()> {
 
 /// Walks the folders, fingerprints every file and stores the result.
 pub fn scan(roots: &[PathBuf], cfg: &Config) -> Result<()> {
-    let (tx, rx) = crossbeam_channel::unbounded();
+    let (tx, rx) = crossbeam_channel::bounded(4096);
     let request = ScanRequest {
         roots: roots.to_vec(),
         cfg: cfg.clone(),
@@ -108,7 +108,7 @@ fn print_scan(report: &ScanReport) {
 
 /// Loads stored fingerprints, compares them and writes pairs and groups.
 pub fn compare_all(cfg: &Config) -> Result<()> {
-    let (tx, rx) = crossbeam_channel::unbounded();
+    let (tx, rx) = crossbeam_channel::bounded(4096);
     let cfg = cfg.clone();
     let cancel = CancelToken::new();
     install_interrupt(cancel.clone());
