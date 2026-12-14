@@ -112,6 +112,10 @@ clipsieve init-config [PATH]          # 写默认配置
 | 控件文字居中 | 可用 | `icons::ink_bounds` 按字形墨迹居中：`labeled_button`、`badge`、缩略图角色胶囊 |
 | 缩略图卡片 | 可用 | 整卡画一次底色，缩略图裁进内边距，文字截断在 `text_rect` 内；行尾分数按实测宽度预留 |
 | 双轨时间轴 | 可用 | 刻度右端留 18 px，首末刻度标签改用 LEFT/RIGHT 对齐，不再溢出控件 |
+| 全窗边距统一 | 可用 | `theme::PANE_PAD_X = 12` 用于工具栏/状态栏/错误条/详情栏/中央区；卡片两栏用 `(available - item_spacing.x)/2`，不叠加 `add_space` |
+| 刷新图标 | 可用 | 300° 圆弧 + 由终点切向算出的箭头两臂（`icons::rotate`） |
+| 工具栏精简 | 可用 | 工具栏不再有搜索框（页面搜索框才是唯一入口）；产品名、重复筛选按钮同样移除；`比对` 按钮 = 对已入库指纹跑 `run_compare`，不重新解码 |
+| 筛选面板位置 | 可用 | `filter_popup` 由库页面在 `library_toolbar` 下方绘制，工具栏与 `app.rs` 不再有 top 筛选面板；筛选按钮只在页面搜索框旁 |
 | 设置重置 | 可用 | 设置页表头「恢复默认值」：`Config::default()` 覆盖全部参数，保留仍存在的组件路径；失效路径丢弃后走 `adopt_downloaded` |
 | 无控制台闪烁 | 可用 | `cs-media::proc::hide_console` 统一设 `CREATE_NO_WINDOW`，probe / 缩略图 / 预览不再弹黑框 |
 | 组件按需下载 | 可用 | 设置页「外部组件」：FFmpeg / ONNX Runtime / DINOv2 模型一键下载、解压、写配置；Range 续传 + 重试，代理读环境变量 |

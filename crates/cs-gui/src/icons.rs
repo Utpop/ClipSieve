@@ -58,6 +58,12 @@ pub enum Icon {
     Download,
 }
 
+/// Rotates a 2D vector by `(cos, sin)`.
+#[must_use]
+fn rotate(v: (f32, f32), cos: f32, sin: f32) -> (f32, f32) {
+    (v.0 * cos - v.1 * sin, v.0 * sin + v.1 * cos)
+}
+
 /// Size of the icons in a toolbar button.
 pub const TOOLBAR_SIZE: f32 = 18.0;
 /// Size of the icons in the navigation rail.
@@ -214,30 +220,41 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(p(0.50, 0.30), p(0.50, 0.33));
         }
         Icon::Refresh => {
-            // A broken circle with an arrow head: an arc drawn as short segments, then
-            // the head. The previous version was a full circle with two stray lines at
-            // the top right, which read as a scratched circle rather than as "reload".
+            // A clockwise arc of 300 degrees with an arrow head whose tip is the arc's
+            // own end point and whose arms are computed from the tangent there. The
+            // previous version drew the arc ending bottom left and placed a hard coded
+            // head top right, so the two pieces pointed at unrelated places.
+            let centre = p(0.50, 0.50);
+            let radius = 0.28 * s;
+            let start = -std::f32::consts::TAU / 24.0; // -15 degrees
+            let sweep = 5.0 * std::f32::consts::PI / 3.0; // 300 degrees clockwise
+            let steps = 36;
             let mut previous: Option<Pos2> = None;
-            let steps = 26;
             for k in 0..=steps {
                 #[allow(clippy::cast_precision_loss)]
                 let t = k as f32 / steps as f32;
-                // Three quarters of a turn, starting at the top right.
-                let angle = -std::f32::consts::FRAC_PI_2 + t * std::f32::consts::TAU * 0.78;
+                let angle = start + sweep * t;
                 let (sin, cos) = angle.sin_cos();
-                let centre = p(0.50, 0.50);
-                let radius = 0.30 * s;
                 let point = pos2(centre.x + cos * radius, centre.y + sin * radius);
                 if let Some(from) = previous {
                     line(from, point);
                 }
                 previous = Some(point);
             }
-            // The head sits at the end of the arc: two short strokes forming a chevron
-            // that points the way the circle turns.
-            let head = p(0.78, 0.24);
-            line(head, pos2(head.x - 0.20 * s, head.y));
-            line(head, pos2(head.x, head.y + 0.20 * s));
+            // At the end of the arc the tangent of a clockwise sweep is (-sin, cos).
+            // The head is a chevron opening from the tip back along -tangent.
+            let end = start + sweep;
+            let (sin, cos) = end.sin_cos();
+            let tip = pos2(centre.x + cos * radius, centre.y + sin * radius);
+            let tangent = (-sin, cos);
+            let arm = 0.20 * s;
+            let spread = 0.55_f32; // ~32 degrees each side of the tangent
+            for sign in [-1.0_f32, 1.0_f32] {
+                let phi = std::f32::consts::PI + sign * spread;
+                let (sphi, cphi) = phi.sin_cos();
+                let (bx, by) = rotate(tangent, cphi, sphi);
+                line(tip, pos2(tip.x + bx * arm, tip.y + by * arm));
+            }
         }
         Icon::Alert => {
             line(p(0.50, 0.16), p(0.90, 0.82));

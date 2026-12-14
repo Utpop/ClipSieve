@@ -794,30 +794,23 @@ impl eframe::App for ClipSieveApp {
             .frame(
                 egui::Frame::new()
                     .fill(palette.surface)
-                    .inner_margin(egui::Margin::symmetric(10, 6)),
+                    .inner_margin(egui::Margin::symmetric(theme::PANE_PAD_X, 6)),
             )
             .show(ui, |ui| {
                 shell::toolbar(ui, &mut ctx_action, &mut self.state, &palette);
             });
 
-        if self.state.flags.filter_open {
-            egui::Panel::top("filter")
-                .frame(
-                    egui::Frame::new()
-                        .fill(palette.surface)
-                        .inner_margin(egui::Margin::symmetric(10, 4)),
-                )
-                .show(ui, |ui| {
-                    shell::filter_popup(ui, &mut self.state, &palette);
-                });
-        }
+        // The filter panel is no longer a top strip between the toolbar and the page:
+        // it was rendered above the navigation rail and the page header, which reads as
+        // window chrome rather than as part of the library view. The library pages draw
+        // it themselves, directly under the search row that owns the button.
 
         egui::Panel::bottom("status")
             .exact_size(theme::STATUS_HEIGHT)
             .frame(
                 egui::Frame::new()
                     .fill(palette.surface)
-                    .inner_margin(egui::Margin::symmetric(10, 3)),
+                    .inner_margin(egui::Margin::symmetric(theme::PANE_PAD_X, 3)),
             )
             .show(ui, |ui| {
                 shell::status_bar(ui, &mut self.state, &palette);
@@ -828,7 +821,7 @@ impl eframe::App for ClipSieveApp {
                 .frame(
                     egui::Frame::new()
                         .fill(palette.surface)
-                        .inner_margin(egui::Margin::symmetric(10, 4)),
+                        .inner_margin(egui::Margin::symmetric(theme::PANE_PAD_X, 4)),
                 )
                 .show(ui, |ui| {
                     shell::error_banner(ui, &mut self.state, &palette);
@@ -870,7 +863,7 @@ impl eframe::App for ClipSieveApp {
                 .frame(
                     egui::Frame::new()
                         .fill(palette.surface)
-                        .inner_margin(egui::Margin::symmetric(10, 8)),
+                        .inner_margin(egui::Margin::symmetric(theme::PANE_PAD_X, 8)),
                 )
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
@@ -896,7 +889,7 @@ impl eframe::App for ClipSieveApp {
             .frame(
                 egui::Frame::new()
                     .fill(palette.canvas)
-                    .inner_margin(egui::Margin::symmetric(12, 10)),
+                    .inner_margin(egui::Margin::symmetric(theme::PANE_PAD_X, 10)),
             )
             .show(ui, |ui| {
                 pages::show(ui, &mut ctx_action, &mut self.state, &palette);

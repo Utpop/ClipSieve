@@ -64,6 +64,11 @@ pub const RADIUS: u8 = 6;
 pub const RADIUS_SMALL: u8 = 4;
 /// Padding inside a card.
 pub const CARD_PADDING: f32 = 12.0;
+/// Horizontal padding of every pane: toolbar, status bar, detail panel and central area.
+///
+/// One constant for all of them, because two panes with 10 and 12 px respectably make
+/// the page's content edge and the detail panel's content edge visibly disagree.
+pub const PANE_PAD_X: i8 = 12;
 
 /// Palette of one theme.
 #[derive(Clone, Copy, Debug)]

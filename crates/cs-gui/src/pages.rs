@@ -680,17 +680,14 @@ fn pair_card(
             ui.add_space(6.0);
             // Both halves are given an explicit width. ui.available_width() inside the
             // loop is the running remainder, so measuring from it made the second column
-            // narrower than the first and pushed its metadata out of the card.
-            let half = ((ui.available_width() - 8.0) * 0.5).max(120.0);
+            // narrower than the first and pushed its metadata out of the card. The gap
+            // between the columns is the layout's own item spacing: an explicit add_space
+            // on top of it made the row eight pixels wider than the card, and the frame
+            // grew to the right around the overflow, leaving a wider margin on that side.
+            let spacing = ui.spacing().item_spacing.x;
+            let half = ((ui.available_width() - spacing) * 0.5).max(120.0);
             ui.horizontal(|ui| {
-                for (index, (entry, role)) in
-                    [(&source, MemberRole::Source), (&clip, MemberRole::Clip)]
-                        .into_iter()
-                        .enumerate()
-                {
-                    if index > 0 {
-                        ui.add_space(8.0);
-                    }
+                for (entry, role) in [(&source, MemberRole::Source), (&clip, MemberRole::Clip)] {
                     let selected = state.selection.contains(&entry.id);
                     let thumb = state.images.thumbnail(
                         ctx.ctx,
@@ -1315,8 +1312,12 @@ pub fn library_toolbar(
             }
         });
     });
-    // The popup itself lives in the window chrome (shell::filter_popup) so that the
-    // toolbar button works from every page, including the ones with no library list.
+    // The filter panel opens right below this row, inside the page, so it reads as part
+    // of the library view instead of as a strip of window chrome above the sidebar.
+    if state.flags.filter_open {
+        ui.add_space(4.0);
+        crate::shell::filter_popup(ui, state, palette);
+    }
 }
 
 #[cfg(test)]
@@ -1498,6 +1499,135 @@ mod tests {
         assert!(
             text.contains("恢复默认值"),
             "the reset button is drawn: {text}"
+        );
+    }
+
+    #[test]
+    fn the_filter_panel_opens_inside_the_library_page() {
+        // The panel belongs under the search row of the library page, not in the strip
+        // between the toolbar and the sidebar: that strip was above the page header and
+        // above the navigation rail, so it read as window chrome.
+        let mut state = sample_state();
+        state.flags.filter_open = true;
+        let text = render_page(Page::Duplicates, &mut state);
+        assert!(
+            text.contains("最短秒数"),
+            "the filter panel is drawn with the page: {text}"
+        );
+        // The page owns it: no toolbar-level filter control may bring it back.
+        let ctx = egui::Context::default();
+        crate::theme::install_style(&ctx);
+        let engine = crate::engine::Engine::start(Config::default());
+        let palette = Palette::light();
+        let mut action = AppAction::None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut ctx_action = UiContext {
+                ctx: &ctx,
+                engine: &engine,
+                action: AppAction::None,
+            };
+            crate::shell::toolbar(ui, &mut ctx_action, &mut state, &palette);
+            action = ctx_action.action;
+        });
+        output.textures_delta.clear();
+        let _ = action;
+        let text: String = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(shape) => Some(shape.galley.text().to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("最短秒数"),
+            "the toolbar must not draw the filter panel: {text}"
+        );
+    }
+
+    #[test]
+    fn the_clip_card_keeps_equal_left_and_right_margins() {
+        // The row of source and clip tokens used to add an explicit 8 px gap on top of
+        // the layout's own item spacing, so it was wider than the card. The frame grew
+        // around the overflow and the right margin came out 8 px wider than the left.
+        let mut state = sample_state();
+        state.page = Page::Clips;
+        let ctx = egui::Context::default();
+        crate::theme::install_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let engine = crate::engine::Engine::start(Config::default());
+        let palette = Palette::light();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(900.0);
+            let mut ctx_action = UiContext {
+                ctx: &ctx,
+                engine: &engine,
+                action: AppAction::None,
+            };
+            show(ui, &mut ctx_action, &mut state, &palette);
+        });
+        output.textures_delta.clear();
+        let mut card: Option<egui::Rect> = None;
+        let mut timeline: Option<egui::Rect> = None;
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Rect(rect) = &clipped.shape {
+                if rect.stroke.width > 0.0 && rect.stroke.color == palette.border {
+                    // The outermost bordered rectangle on the page is the card.
+                    card = Some(match card {
+                        Some(old) if old.width() >= rect.rect.width() => old,
+                        _ => rect.rect,
+                    });
+                }
+                if rect.fill == palette.surface_raised && rect.stroke.width == 0.0 {
+                    // The timeline background is the widest raised, borderless rect.
+                    if timeline.is_none_or(|old| old.width() < rect.rect.width()) {
+                        timeline = Some(rect.rect);
+                    }
+                }
+            }
+        }
+        let card = card.expect("the clip card is drawn");
+        let timeline = timeline.expect("the timeline is drawn");
+        let left = timeline.left() - card.left();
+        let right = card.right() - timeline.right();
+        assert!(
+            (left - right).abs() < 0.5,
+            "card margins differ: left {left}, right {right}"
+        );
+    }
+
+    #[test]
+    fn the_toolbar_does_not_repeat_the_page_search() {
+        // Both boxes bound the same state: typing in one mirrored into the other. The
+        // library pages own the search field; the toolbar has none.
+        let ctx = egui::Context::default();
+        crate::theme::install_style(&ctx);
+        let engine = crate::engine::Engine::start(Config::default());
+        let palette = Palette::light();
+        let mut state = sample_state();
+        state.search = "unique-needle".into();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut ctx_action = UiContext {
+                ctx: &ctx,
+                engine: &engine,
+                action: AppAction::None,
+            };
+            crate::shell::toolbar(ui, &mut ctx_action, &mut state, &palette);
+        });
+        output.textures_delta.clear();
+        let text: String = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(shape) => Some(shape.galley.text().to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("unique-needle"),
+            "the toolbar must not draw a search field: {text}"
         );
     }
 

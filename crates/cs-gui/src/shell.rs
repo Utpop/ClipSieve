@@ -68,19 +68,9 @@ pub fn toolbar(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palet
             ctx.action = AppAction::StartCompare;
         }
 
-        // Search sits next to the actions rather than in the page toolbar so it is
-        // reachable from every page, including the ones that do not list files.
-        let search_width = 200.0_f32.min((ui.available_width() - 220.0).max(120.0));
-        let response = ui.add_sized(
-            [search_width, 24.0],
-            egui::TextEdit::singleline(&mut state.search)
-                .hint_text("搜索")
-                .desired_width(search_width),
-        );
-        if response.changed() {
-            state.filter.query.clone_from(&state.search);
-        }
-
+        // There is no search box here. Every library page draws its own next to the
+        // filter button, and a second field bound to the same state meant two boxes that
+        // showed the same text and did the same thing on the same screen.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if icons::button(ui, Icon::Settings, 16.0, palette.text_weak)
                 .on_hover_text("设置")
@@ -115,10 +105,10 @@ pub fn toolbar(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palet
     });
 }
 
-/// The filter popup, drawn under the toolbar while it is open.
+/// The filter panel, drawn directly under the library toolbar while it is open.
 ///
 /// It is a separate function rather than part of the toolbar row because the toolbar
-/// is laid out horizontally at a fixed height: a popup inside it would be clipped to
+/// is laid out horizontally at a fixed height: a panel inside it would be clipped to
 /// the toolbar strip.
 pub fn filter_popup(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
     if !state.flags.filter_open {
