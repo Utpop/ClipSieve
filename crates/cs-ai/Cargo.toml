@@ -1,0 +1,21 @@
+[package]
+name = "cs-ai"
+description = "ClipSieve dense embeddings, Sign-LSH prefilter and offset voting"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["onnx"]
+onnx = ["dep:ort"]
+
+[dependencies]
+cs-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+ort = { workspace = true, optional = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "cs-store"
+description = "ClipSieve SQLite persistence and cache version keys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cs-core.workspace = true
+thiserror.workspace = true
+blake3.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

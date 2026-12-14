@@ -1,0 +1,22 @@
+//! SQLite persistence for ClipSieve.
+//!
+//! The schema, its migrations, the cache version keys and the typed row helpers
+//! all live here so that nothing else in the workspace depends on rusqlite.
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod error;
+pub mod keys;
+pub mod paths;
+pub mod repo;
+pub mod schema;
+
+pub use error::StoreError;
+pub use keys::{combined_key, fingerprint_key, settings_key};
+pub use paths::{per_drive_db, DataDirs};
+pub use repo::{
+    find_file, fingerprint_stats, get_audio, get_dense, get_dense_interval, get_visual_samples,
+    list_files, list_groups, list_pairs, put_audio, put_dense, put_visual_samples, replace_groups,
+    replace_pairs, upsert_file, FileRow, FileStatus, FingerprintStat,
+};
+pub use schema::{meta_get, meta_set, migrate, open, open_memory, CURRENT_VERSION};

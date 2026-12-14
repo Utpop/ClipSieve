@@ -1,0 +1,30 @@
+[package]
+name = "cs-cli"
+description = "ClipSieve command line interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "clipsieve"
+path = "src/main.rs"
+
+[dependencies]
+cs-core.workspace = true
+cs-ai.workspace = true
+cs-media.workspace = true
+cs-pipeline.workspace = true
+cs-store.workspace = true
+anyhow = "1"
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rusqlite.workspace = true
+crossbeam-channel.workspace = true
+
+[lints]
+workspace = true

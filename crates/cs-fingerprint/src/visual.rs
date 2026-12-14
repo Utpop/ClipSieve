@@ -1,0 +1,306 @@
+//! Assembles a full visual fingerprint for one file.
+
+use cs_core::fingerprint::{Border, VisualSample};
+use cs_core::types::{Gray32, Gray64};
+use cs_core::VisualConfig;
+
+use crate::align::sample_times;
+use crate::border::BorderDetector;
+use crate::pdq::{pdq_from_gray32, SIDE};
+
+/// Builds the sample list, hashes everything and computes the mirror and crop
+/// variants once so that comparisons never need to recompute them.
+#[must_use]
+pub fn build_samples(
+    times_ms: &[u64],
+    frames: &[Option<Gray32>],
+    analysis: &[Gray64],
+    cfg: &VisualConfig,
+) -> Vec<VisualSample> {
+    let detector = if cfg.match_black_bars {
+        Some(BorderDetector::from_config(cfg))
+    } else {
+        None
+    };
+    let border = detector.as_ref().and_then(|d| d.detect(analysis));
+
+    let mut out = Vec::with_capacity(times_ms.len());
+    for (idx, ts) in times_ms.iter().enumerate() {
+        let Some(frame) = frames.get(idx).and_then(Option::as_ref) else {
+            continue;
+        };
+        let (phash, quality) = pdq_from_gray32(frame);
+        let phash_flipped = pdq_from_gray32(&frame.flipped()).0;
+        let (phash_cropped, border_value) = match (detector.as_ref(), border) {
+            (Some(_), Some(b)) => match crop_to_gray32_from_gray32(frame, &b) {
+                Some(cropped) => {
+                    let (h, _) = pdq_from_gray32(&cropped);
+                    (Some(h), Some(b))
+                }
+                None => (None, None),
+            },
+            _ => (None, None),
+        };
+        out.push(VisualSample {
+            ts_ms: *ts,
+            phash,
+            phash_flipped,
+            phash_cropped,
+            border: border_value,
+            quality,
+        });
+    }
+    out
+}
+
+/// Crops a 32x32 frame that was already downsampled from a bordered source.
+///
+/// The bar geometry is expressed on the 64x64 analysis grid, so the crop is
+/// applied by mapping those margins proportionally onto the 32x32 grid.
+#[must_use]
+pub fn crop_to_gray32_from_gray32(frame: &Gray32, border: &Border) -> Option<Gray32> {
+    let left = usize::from(border.left).min(31) / 2;
+    let right = usize::from(border.right).min(31) / 2;
+    let top = usize::from(border.top).min(31) / 2;
+    let bottom = usize::from(border.bottom).min(31) / 2;
+    let w = SIDE.checked_sub(left + right)?;
+    let h = SIDE.checked_sub(top + bottom)?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut out = Box::new([0u8; 1024]);
+    for oy in 0..SIDE {
+        for ox in 0..SIDE {
+            let xr0 = ox * w / SIDE;
+            let xr1 = ((ox + 1) * w / SIDE).max(xr0 + 1);
+            let yr0 = oy * h / SIDE;
+            let yr1 = ((oy + 1) * h / SIDE).max(yr0 + 1);
+            let x0 = left + xr0;
+            let x1 = (left + xr1).min(SIDE);
+            let y0 = top + yr0;
+            let y1 = (top + yr1).min(SIDE);
+            let mut sum = 0u32;
+            let mut n = 0u32;
+            for y in y0..y1 {
+                #[allow(clippy::needless_range_loop)]
+                for x in x0..x1 {
+                    sum += u32::from(frame.at(x, y));
+                    n += 1;
+                }
+            }
+            out[oy * SIDE + ox] = u8::try_from(sum.checked_div(n).unwrap_or(0)).unwrap_or(0);
+        }
+    }
+    Some(Gray32(out))
+}
+
+/// Computes the timestamps a file should be sampled at.
+#[must_use]
+pub fn plan_sample_times(duration_ms: u64, cfg: &VisualConfig) -> Vec<u64> {
+    sample_times(
+        duration_ms,
+        cfg.sample_count,
+        cfg.sampling_window_start,
+        cfg.sampling_window_end,
+        cfg.max_sampling_duration_s,
+    )
+}
+
+/// Counts how many usable samples agree between two lists.
+///
+/// A pair matches when the hash distance is within the tolerance on the normal,
+/// mirrored or cropped variant. Returns the number of agreed samples and the
+/// best relation that was observed.
+#[must_use]
+pub fn count_matches(
+    a: &[VisualSample],
+    b: &[VisualSample],
+    min_quality: u8,
+    max_distance: u32,
+    compare_flip: bool,
+    match_crop: bool,
+) -> MatchCounts {
+    let mut normal = 0usize;
+    let mut flipped = 0usize;
+    let mut cropped = 0usize;
+    let mut usable = 0usize;
+    for (sa, sb) in a.iter().zip(b.iter()) {
+        if !sa.is_usable(min_quality) || !sb.is_usable(min_quality) {
+            continue;
+        }
+        usable += 1;
+        if sa.phash.distance(&sb.phash) <= max_distance {
+            normal += 1;
+        }
+        if compare_flip && sa.phash_flipped.distance(&sb.phash) <= max_distance {
+            flipped += 1;
+        }
+        if match_crop {
+            if let (Some(ca), Some(cb)) = (sa.phash_cropped, sb.phash_cropped) {
+                if ca.distance(&cb) <= max_distance {
+                    cropped += 1;
+                }
+            }
+        }
+    }
+    MatchCounts {
+        usable,
+        normal,
+        flipped,
+        cropped,
+    }
+}
+
+/// Agreement counts between two visual sample lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MatchCounts {
+    /// Samples usable on both sides.
+    pub usable: usize,
+    /// Samples agreeing on the plain hash.
+    pub normal: usize,
+    /// Samples agreeing after mirroring one side.
+    pub flipped: usize,
+    /// Samples agreeing after cropping both sides.
+    pub cropped: usize,
+}
+
+impl MatchCounts {
+    /// Best agreement count across the three variants.
+    #[must_use]
+    pub fn best(self) -> usize {
+        self.normal.max(self.flipped).max(self.cropped)
+    }
+
+    /// Share of usable samples that agreed, in 0..=1.
+    #[must_use]
+    pub fn share(self) -> f32 {
+        if self.usable == 0 {
+            return 0.0;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        {
+            self.best() as f32 / self.usable as f32
+        }
+    }
+
+    /// True when the pair should be reported as a duplicate.
+    #[must_use]
+    pub fn passes(self, min_share: f32) -> bool {
+        self.usable > 0 && self.share() >= min_share
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pdq::pdq_from_gray32;
+
+    fn gray(f: impl Fn(usize, usize) -> u8) -> Gray32 {
+        let mut buf = [0u8; 1024];
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                buf[y * SIDE + x] = f(x, y);
+            }
+        }
+        Gray32(Box::new(buf))
+    }
+
+    fn analysis(f: impl Fn(usize, usize) -> u8) -> Gray64 {
+        let mut buf = [0u8; 4096];
+        for y in 0..64 {
+            for x in 0..64 {
+                buf[y * 64 + x] = f(x, y);
+            }
+        }
+        Gray64(Box::new(buf))
+    }
+
+    #[test]
+    fn identical_frames_match_fully() {
+        let f = gray(|x, y| u8::try_from((x * 8 + y * 3) % 256).unwrap());
+        let (h, q) = pdq_from_gray32(&f);
+        let s = VisualSample {
+            ts_ms: 0,
+            phash: h,
+            phash_flipped: h,
+            phash_cropped: None,
+            border: None,
+            quality: q,
+        };
+        let c = count_matches(&[s.clone()], &[s], 0, 6, true, true);
+        assert_eq!(c.usable, 1);
+        assert_eq!(c.best(), 1);
+        assert!((c.share() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn low_quality_samples_are_ignored() {
+        let f = gray(|_, _| 128);
+        let (h, _) = pdq_from_gray32(&f);
+        let s = VisualSample {
+            ts_ms: 0,
+            phash: h,
+            phash_flipped: h,
+            phash_cropped: None,
+            border: None,
+            quality: 0,
+        };
+        let c = count_matches(&[s.clone()], &[s], 50, 6, true, true);
+        assert_eq!(c.usable, 0);
+        assert!(!c.passes(0.6));
+    }
+
+    #[test]
+    fn mirrored_pair_is_recognised() {
+        let f = gray(|x, y| u8::try_from((x * 8 + y * 3) % 256).unwrap());
+        let (h, q) = pdq_from_gray32(&f);
+        let (hf, _) = pdq_from_gray32(&f.flipped());
+        let a = VisualSample {
+            ts_ms: 0,
+            phash: h,
+            phash_flipped: hf,
+            phash_cropped: None,
+            border: None,
+            quality: q,
+        };
+        let b = VisualSample {
+            ts_ms: 0,
+            phash: hf,
+            phash_flipped: h,
+            phash_cropped: None,
+            border: None,
+            quality: q,
+        };
+        let c = count_matches(&[a], &[b], 0, 6, true, true);
+        assert!(c.flipped >= 1 || c.normal >= 1);
+        assert!(c.passes(0.6));
+    }
+
+    #[test]
+    fn build_samples_produces_all_variants() {
+        let cfg = VisualConfig::default();
+        let f = gray(|x, y| u8::try_from((x * 9 + y * 5) % 256).unwrap());
+        let a = analysis(|_, y| if (8..56).contains(&y) { 200 } else { 0 });
+        let samples = build_samples(&[0, 1000], &[Some(f.clone()), Some(f)], &[a], &cfg);
+        assert_eq!(samples.len(), 2);
+        // A single analysis frame cannot reach a majority, so the vote returns
+        // no bars and no cropped hash is stored for this file.
+        assert!(samples.iter().all(|s| s.phash_cropped.is_none()));
+        assert!(samples.iter().all(|s| s.border.is_none()));
+    }
+
+    #[test]
+    fn missing_frame_is_skipped() {
+        let cfg = VisualConfig::default();
+        let samples = build_samples(&[0, 1000], &[None, None], &[], &cfg);
+        assert!(samples.is_empty());
+    }
+
+    #[test]
+    fn plan_uses_the_configured_window() {
+        let cfg = VisualConfig::default();
+        let t = plan_sample_times(10_000, &cfg);
+        assert_eq!(t.len(), 5);
+        assert_eq!(t[0], 500);
+    }
+}

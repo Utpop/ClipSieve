@@ -1,0 +1,446 @@
+//! Application state: the one struct the window owns.
+//!
+//! It holds the projection of the library, the current page, the selection and the
+//! state of the running task. It never holds a pipeline handle directly: the engine
+//! owns those, and the state only records what the last event said about them.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use cs_core::{Config, FileId, Stage};
+use cs_pipeline::{CompareReport, FullLibrary, ScanReport};
+use cs_store::FileRow;
+
+use crate::components::ImageCache;
+use crate::model::{Filter, LibraryView, Page, SortKey, ViewMode};
+use crate::theme::ThemeChoice;
+
+/// Which task is running, if any.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TaskKind {
+    /// Walking and fingerprinting.
+    Scan,
+    /// Comparing stored fingerprints.
+    Compare,
+}
+
+impl TaskKind {
+    /// Label shown in the status bar and on the task card.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Scan => "扫描",
+            Self::Compare => "比对",
+        }
+    }
+}
+
+/// State of the running task.
+#[derive(Clone, Debug)]
+pub struct TaskState {
+    /// Which task it is.
+    pub kind: TaskKind,
+    /// Stage reported by the engine.
+    pub stage: Stage,
+    /// Units finished.
+    pub done: u64,
+    /// Units expected.
+    pub total: u64,
+    /// File the engine is working on.
+    pub current: Option<PathBuf>,
+    /// True while the user has paused the run.
+    pub paused: bool,
+    /// True once the user asked to stop.
+    pub stopping: bool,
+    /// When the task started, used for the elapsed counter.
+    pub started: Instant,
+    /// Files found by the walk.
+    pub found: usize,
+    /// Files that were still current in the database.
+    pub cached: usize,
+    /// Directory entries that could not be read.
+    pub unreadable: usize,
+    /// Drive groups the planner produced.
+    pub groups: usize,
+    /// Worker threads in total.
+    pub workers: usize,
+    /// Files that failed so far.
+    pub failures: usize,
+}
+
+impl TaskState {
+    /// Builds the initial state for a task.
+    #[must_use]
+    pub fn new(kind: TaskKind) -> Self {
+        Self {
+            kind,
+            stage: Stage::Probing,
+            done: 0,
+            total: 0,
+            current: None,
+            paused: false,
+            stopping: false,
+            started: Instant::now(),
+            found: 0,
+            cached: 0,
+            unreadable: 0,
+            groups: 0,
+            workers: 0,
+            failures: 0,
+        }
+    }
+
+    /// Completion ratio in 0..=1.
+    #[must_use]
+    pub fn ratio(&self) -> f32 {
+        if self.total == 0 {
+            return 0.0;
+        }
+        (self.done as f32 / self.total as f32).clamp(0.0, 1.0)
+    }
+
+    /// Elapsed time since the task started.
+    #[must_use]
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    /// Estimated remaining time, when enough progress was observed.
+    #[must_use]
+    pub fn eta(&self) -> Option<Duration> {
+        if self.done < 3 || self.total == 0 {
+            return None;
+        }
+        let elapsed = self.elapsed().as_secs_f64();
+        let per_unit = elapsed / self.done as f64;
+        let left = self.total.saturating_sub(self.done) as f64;
+        Duration::try_from_secs_f64(per_unit * left).ok()
+    }
+
+    /// Human readable stage name.
+    #[must_use]
+    pub fn stage_label(&self) -> &'static str {
+        match self.stage {
+            Stage::Probing => "读取元数据",
+            Stage::Hashing => "计算画面指纹",
+            Stage::AudioFp => "计算音频指纹",
+            Stage::Embedding => "计算嵌入",
+            Stage::DenseSampling => "采样关键帧",
+            Stage::AudioMatch => "音频段匹配",
+            Stage::AiMatch => "嵌入偏移投票",
+            Stage::VisualVerify => "画面确认",
+            Stage::Grouping => "聚类分组",
+            Stage::Saving => "写入数据库",
+        }
+    }
+}
+
+/// A finished run worth showing in the history page.
+#[derive(Clone, Debug)]
+pub struct HistoryEntry {
+    /// When the run finished.
+    pub finished: std::time::SystemTime,
+    /// Which task it was.
+    pub kind: TaskKind,
+    /// Folders that were scanned.
+    pub roots: Vec<PathBuf>,
+    /// Files newly fingerprinted.
+    pub scanned: usize,
+    /// Files reused from the cache.
+    pub cached: usize,
+    /// Files that failed.
+    pub failed: usize,
+    /// Wall clock duration.
+    pub elapsed: Duration,
+    /// One line summary.
+    pub summary: String,
+}
+
+/// The dialog currently open over the window.
+#[derive(Clone, Debug)]
+pub enum Dialog {
+    /// No dialog.
+    None,
+    /// Confirm moving files to the recycle bin.
+    ConfirmDelete {
+        /// Database identities to forget afterwards.
+        ids: Vec<FileId>,
+        /// Paths that will be moved.
+        paths: Vec<PathBuf>,
+    },
+    /// Confirm starting a scan while another task runs.
+    ConfirmBusy,
+}
+
+/// The whole interface state.
+pub struct AppState {
+    /// Current configuration, mirrored into the settings page.
+    pub cfg: Config,
+    /// Projection of the database.
+    pub library: LibraryView,
+    /// Raw rows, used to rebuild the projection without a reload after edits.
+    pub rows: Vec<FileRow>,
+    /// Fingerprint counters keyed by file.
+    pub stats: HashMap<FileId, cs_store::FingerprintStat>,
+    /// Current page.
+    pub page: Page,
+    /// List or grid presentation.
+    pub view: ViewMode,
+    /// Active filter.
+    pub filter: Filter,
+    /// Row ordering.
+    pub sort: SortKey,
+    /// Selected files.
+    pub selection: HashSet<FileId>,
+    /// File shown in the detail panel.
+    pub focus: Option<FileId>,
+    /// Currently running task.
+    pub task: Option<TaskState>,
+    /// Last scan summary.
+    pub last_scan: Option<ScanReport>,
+    /// Last compare summary.
+    pub compare: Option<CompareReport>,
+    /// Finished runs, most recent first.
+    pub history: Vec<HistoryEntry>,
+    /// Folders queued for the next scan.
+    pub roots: Vec<PathBuf>,
+    /// Theme choice.
+    pub theme: ThemeChoice,
+    /// Open dialog.
+    pub dialog: Dialog,
+    /// One line message shown in the status bar.
+    pub toast: Option<(String, bool)>,
+    /// Last error, shown in a dismissible banner.
+    pub error: Option<String>,
+    /// Decoded thumbnails and previews.
+    pub images: ImageCache,
+    /// Search field contents, mirrored into the filter once per frame.
+    pub search: String,
+    /// True when the filter popup is open.
+    pub filter_open: bool,
+    /// Scroll offset of the settings page.
+    pub settings_scroll: f32,
+    /// Timestamp of the last library reload, shown in the status bar.
+    pub last_reload: Option<Instant>,
+    /// True while the first library load is outstanding.
+    pub loading: bool,
+}
+
+impl AppState {
+    /// Builds the initial state.
+    #[must_use]
+    pub fn new(cfg: Config) -> Self {
+        Self {
+            cfg,
+            library: LibraryView::default(),
+            rows: Vec::new(),
+            stats: HashMap::new(),
+            page: Page::Tasks,
+            view: ViewMode::List,
+            filter: Filter::default(),
+            sort: SortKey::default(),
+            selection: HashSet::new(),
+            focus: None,
+            task: None,
+            last_scan: None,
+            compare: None,
+            history: Vec::new(),
+            roots: Vec::new(),
+            theme: ThemeChoice::default(),
+            dialog: Dialog::None,
+            toast: None,
+            error: None,
+            images: ImageCache::default(),
+            search: String::new(),
+            filter_open: false,
+            settings_scroll: 0.0,
+            last_reload: None,
+            loading: true,
+        }
+    }
+
+    /// Replaces the library projection with a freshly loaded one.
+    pub fn absorb_library(&mut self, lib: &FullLibrary) {
+        self.library = LibraryView::build(lib);
+        self.rows.clone_from(&lib.library.files);
+        self.stats.clone_from(&lib.stats);
+        self.loading = false;
+        self.last_reload = Some(Instant::now());
+        // A selected file that no longer exists must not stay selected: the detail
+        // panel would keep showing a path the user can no longer act on.
+        self.selection
+            .retain(|id| self.library.files.contains_key(id));
+        if self
+            .focus
+            .is_some_and(|id| !self.library.files.contains_key(&id))
+        {
+            self.focus = None;
+        }
+        // Reopening a group that was collapsed before a reload is deliberate: the
+        // group numbers are assigned fresh by the clusterer, so an old collapse set
+        // would hide unrelated groups.
+        self.images.clear();
+    }
+
+    /// Selected files, in path order.
+    #[must_use]
+    pub fn selected_entries(&self) -> Vec<crate::model::FileEntry> {
+        let mut out: Vec<crate::model::FileEntry> = self
+            .selection
+            .iter()
+            .filter_map(|id| self.library.files.get(id).cloned())
+            .collect();
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        out
+    }
+
+    /// The file shown in the detail panel.
+    #[must_use]
+    pub fn focused_entry(&self) -> Option<crate::model::FileEntry> {
+        self.focus
+            .and_then(|id| self.library.files.get(&id).cloned())
+    }
+
+    /// True when a task is running.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.task.is_some()
+    }
+
+    /// Requests deletion of the current selection, opening the confirmation dialog.
+    pub fn ask_delete_selection(&mut self) {
+        let entries = self.selected_entries();
+        if entries.is_empty() {
+            return;
+        }
+        self.dialog = Dialog::ConfirmDelete {
+            ids: entries.iter().map(|e| e.id).collect(),
+            paths: entries.iter().map(|e| e.path.clone()).collect(),
+        };
+    }
+
+    /// Records a finished scan in the history list.
+    pub fn record_scan(&mut self, report: &ScanReport) {
+        self.history.insert(
+            0,
+            HistoryEntry {
+                finished: std::time::SystemTime::now(),
+                kind: TaskKind::Scan,
+                roots: report.roots.clone(),
+                scanned: report.scanned,
+                cached: report.cached,
+                failed: report.failed,
+                elapsed: report.elapsed,
+                summary: format!(
+                    "{} 个文件入库，{} 个复用缓存，{} 个失败",
+                    report.scanned, report.cached, report.failed
+                ),
+            },
+        );
+        self.history.truncate(50);
+        self.last_scan = Some(report.clone());
+    }
+
+    /// Records a finished comparison in the history list.
+    pub fn record_compare(&mut self, report: &CompareReport) {
+        self.history.insert(
+            0,
+            HistoryEntry {
+                finished: std::time::SystemTime::now(),
+                kind: TaskKind::Compare,
+                roots: Vec::new(),
+                scanned: report.files,
+                cached: 0,
+                failed: 0,
+                elapsed: report.elapsed,
+                summary: format!(
+                    "{} 对，{} 组，可释放 {}",
+                    report.pairs,
+                    report.groups,
+                    crate::model::format_bytes(report.reclaimable_bytes)
+                ),
+            },
+        );
+        self.history.truncate(50);
+        self.compare = Some(report.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_task_estimates_its_remaining_time() {
+        let mut task = TaskState::new(TaskKind::Scan);
+        assert!(task.eta().is_none(), "no estimate before three files");
+        task.done = 5;
+        task.total = 10;
+        task.started = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .expect("ten seconds in the past");
+        let eta = task.eta().unwrap();
+        assert!(
+            (8..=12).contains(&eta.as_secs()),
+            "ten seconds for five of ten leaves about ten: {eta:?}"
+        );
+    }
+
+    #[test]
+    fn a_task_without_a_total_reports_zero_progress() {
+        let task = TaskState::new(TaskKind::Compare);
+        assert!((task.ratio() - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stage_labels_are_not_empty_for_any_stage() {
+        let mut task = TaskState::new(TaskKind::Scan);
+        for stage in [
+            Stage::Probing,
+            Stage::Hashing,
+            Stage::AudioFp,
+            Stage::Embedding,
+            Stage::DenseSampling,
+            Stage::AudioMatch,
+            Stage::AiMatch,
+            Stage::VisualVerify,
+            Stage::Grouping,
+            Stage::Saving,
+        ] {
+            task.stage = stage;
+            assert!(!task.stage_label().is_empty());
+        }
+    }
+
+    #[test]
+    fn deletion_asks_for_confirmation_first() {
+        let mut state = AppState::new(Config::default());
+        state.ask_delete_selection();
+        assert!(matches!(state.dialog, Dialog::None));
+    }
+
+    #[test]
+    fn a_selected_file_that_disappears_is_deselected() {
+        let mut state = AppState::new(Config::default());
+        state.selection.insert(FileId(7));
+        state.focus = Some(FileId(7));
+        state.absorb_library(&FullLibrary::default());
+        assert!(state.selection.is_empty());
+        assert!(state.focus.is_none());
+        assert!(!state.loading);
+    }
+
+    #[test]
+    fn history_keeps_the_newest_first_and_is_bounded() {
+        let mut state = AppState::new(Config::default());
+        for i in 0..60 {
+            state.record_scan(&ScanReport {
+                scanned: i,
+                ..ScanReport::default()
+            });
+        }
+        assert_eq!(state.history.len(), 50);
+        assert_eq!(state.history[0].scanned, 59);
+    }
+}

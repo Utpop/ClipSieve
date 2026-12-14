@@ -1,0 +1,30 @@
+//! Orchestration for ClipSieve: walking, scanning, comparing and reporting.
+//!
+//! Both front ends use this crate and nothing below it: the CLI drives the
+//! functions directly, the GUI runs them on a worker thread and reads the event
+//! channel. Keeping the orchestration here is what lets the GUI stay free of
+//! ffmpeg and ONNX types.
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod compare;
+pub mod concurrency;
+pub mod error;
+pub mod events;
+pub mod report;
+pub mod run;
+pub mod scan;
+pub mod walker;
+
+pub use compare::{compare, compare_with_confirm, CompareInput, CompareOutput};
+pub use concurrency::{count_planned, is_cached, plan_groups, scan_all, DriveGroup, ScanResult};
+pub use cs_ai::{grid_intervals, match_timelines, VoteConfig};
+pub use error::PipelineError;
+pub use events::{channel, drain, short_path, ChannelSink, EngineEvent};
+pub use run::{
+    database_path, export_report, forget_files, load_full_library, load_library, open_database,
+    preview_frame, preview_thumbnail, run_compare, run_scan, stored_report, CompareReport,
+    FullLibrary, Library, RunEvent, ScanReport, ScanRequest,
+};
+pub use scan::{scan_file, ScannedFile};
+pub use walker::{mtime_ns, walk, WalkOptions, WalkedFile, VIDEO_EXTENSIONS};

@@ -1,0 +1,32 @@
+[package]
+name = "cs-gui"
+description = "ClipSieve egui desktop application"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "clipsieve-gui"
+path = "src/main.rs"
+
+[dependencies]
+cs-core.workspace = true
+cs-pipeline.workspace = true
+cs-store.workspace = true
+anyhow = "1"
+crossbeam-channel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+eframe = "0.38"
+egui = "0.38"
+egui_extras = "0.38"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+rfd = "0.18"
+trash = "5.4"
+
+[lints]
+workspace = true

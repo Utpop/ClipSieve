@@ -1,0 +1,31 @@
+[package]
+name = "cs-pipeline"
+description = "ClipSieve scan and compare orchestration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cs-core.workspace = true
+cs-media.workspace = true
+cs-fingerprint.workspace = true
+cs-ai.workspace = true
+cs-index.workspace = true
+cs-match.workspace = true
+cs-store.workspace = true
+thiserror.workspace = true
+rayon.workspace = true
+crossbeam-channel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+anyhow = "1"
+
+[lints]
+workspace = true

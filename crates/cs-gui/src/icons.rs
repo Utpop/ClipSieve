@@ -1,0 +1,444 @@
+//! Line icons drawn with the egui painter.
+//!
+//! The icon set is a small subset of Lucide's geometry, re-expressed as stroke
+//! paths: consistent one and a half pixel strokes, round caps, a twenty pixel box.
+//! Drawing them here rather than loading an icon font keeps one font family in the
+//! binary and lets an icon take the colour of the widget it sits in.
+
+use egui::{pos2, Align2, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
+
+/// The icons the interface uses.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Icon {
+    /// Folder with a plus, used for adding a scan root.
+    FolderPlus,
+    /// Play triangle, used to start a scan.
+    Play,
+    /// Two vertical bars, used to pause a run.
+    Pause,
+    /// Square, used to stop a run.
+    Stop,
+    /// Magnifier, used for search.
+    Search,
+    /// Sliders, used for the filter popup.
+    Filter,
+    /// Gear, used for settings.
+    Settings,
+    /// Stack of layers, used for the duplicate groups page.
+    Layers,
+    /// Two overlapping rectangles, used for similar pairs.
+    Copy,
+    /// Scissors over a strip, used for sub-clip containment.
+    Scissors,
+    /// Clock with an arrow, used for history.
+    History,
+    /// List of lines, used for the file list.
+    List,
+    /// Four squares, used for the thumbnail grid.
+    Grid,
+    /// Downward chevron, used for expand and collapse.
+    ChevronDown,
+    /// Rightward chevron, used for a collapsed group.
+    ChevronRight,
+    /// Trash can, used for deletion.
+    Trash,
+    /// Arrow leaving a tray, used for export.
+    Export,
+    /// Folder, used for revealing a file.
+    Folder,
+    /// Cross, used to dismiss a dialog.
+    Close,
+    /// Info circle, used in the detail panel headings.
+    Info,
+    /// Refresh arrows, used to rescan the library.
+    Refresh,
+    /// Warning triangle.
+    Alert,
+}
+
+/// Size of the icons in a toolbar button.
+pub const TOOLBAR_SIZE: f32 = 18.0;
+/// Size of the icons in the navigation rail.
+pub const NAV_SIZE: f32 = 16.0;
+/// Size of the icons in a row action.
+pub const ROW_SIZE: f32 = 14.0;
+
+/// Draws an icon into a rectangle, tinted with one colour.
+///
+/// Every path is expressed in a normalised 0..1 box and mapped onto the target
+/// rectangle, so the same geometry stays crisp at any size.
+pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
+    let s = rect.width().min(rect.height());
+    let stroke = Stroke::new((s * 0.085).clamp(1.1, 1.8), color);
+    let p = |x: f32, y: f32| pos2(rect.left() + x * s, rect.top() + y * s);
+    let line = |a: Pos2, b: Pos2| painter.line_segment([a, b], stroke);
+    let circle = |c: Pos2, r: f32| painter.circle_stroke(c, r * s, stroke);
+    let rrect = |a: Pos2, b: Pos2, radius: f32| {
+        let r = Rect::from_two_pos(a, b);
+        painter.rect_stroke(
+            r,
+            egui::CornerRadius::same((radius * s).max(1.0) as u8),
+            stroke,
+            egui::StrokeKind::Middle,
+        );
+    };
+
+    match icon {
+        Icon::FolderPlus => {
+            line(p(0.12, 0.28), p(0.40, 0.28));
+            line(p(0.40, 0.28), p(0.48, 0.38));
+            line(p(0.48, 0.38), p(0.88, 0.38));
+            line(p(0.88, 0.38), p(0.88, 0.80));
+            line(p(0.88, 0.80), p(0.12, 0.80));
+            line(p(0.12, 0.80), p(0.12, 0.28));
+            line(p(0.50, 0.50), p(0.50, 0.70));
+            line(p(0.40, 0.60), p(0.60, 0.60));
+        }
+        Icon::Play => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![p(0.30, 0.18), p(0.82, 0.50), p(0.30, 0.82)],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Pause => {
+            line(p(0.36, 0.20), p(0.36, 0.80));
+            line(p(0.64, 0.20), p(0.64, 0.80));
+        }
+        Icon::Stop => {
+            rrect(p(0.24, 0.24), p(0.76, 0.76), 0.06);
+        }
+        Icon::Search => {
+            circle(p(0.44, 0.44), 0.26);
+            line(p(0.64, 0.64), p(0.84, 0.84));
+        }
+        Icon::Filter => {
+            line(p(0.14, 0.30), p(0.86, 0.30));
+            line(p(0.14, 0.52), p(0.66, 0.52));
+            line(p(0.14, 0.74), p(0.46, 0.74));
+        }
+        Icon::Settings => {
+            circle(p(0.50, 0.50), 0.18);
+            for k in 0..8 {
+                #[allow(clippy::cast_precision_loss)]
+                let angle = std::f32::consts::TAU * (k as f32) / 8.0;
+                let (sin, cos) = angle.sin_cos();
+                line(
+                    pos2(
+                        p(0.50, 0.50).x + cos * 0.28 * s,
+                        p(0.50, 0.50).y + sin * 0.28 * s,
+                    ),
+                    pos2(
+                        p(0.50, 0.50).x + cos * 0.40 * s,
+                        p(0.50, 0.50).y + sin * 0.40 * s,
+                    ),
+                );
+            }
+        }
+        Icon::Layers => {
+            line(p(0.50, 0.16), p(0.86, 0.34));
+            line(p(0.86, 0.34), p(0.50, 0.52));
+            line(p(0.50, 0.52), p(0.14, 0.34));
+            line(p(0.14, 0.34), p(0.50, 0.16));
+            line(p(0.14, 0.54), p(0.50, 0.72));
+            line(p(0.50, 0.72), p(0.86, 0.54));
+        }
+        Icon::Copy => {
+            rrect(p(0.14, 0.14), p(0.62, 0.62), 0.06);
+            rrect(p(0.38, 0.38), p(0.86, 0.86), 0.06);
+        }
+        Icon::Scissors => {
+            circle(p(0.28, 0.24), 0.12);
+            circle(p(0.28, 0.76), 0.12);
+            line(p(0.38, 0.31), p(0.84, 0.72));
+            line(p(0.38, 0.69), p(0.84, 0.28));
+        }
+        Icon::History => {
+            circle(p(0.52, 0.52), 0.32);
+            line(p(0.52, 0.52), p(0.52, 0.32));
+            line(p(0.52, 0.52), p(0.66, 0.60));
+        }
+        Icon::List => {
+            for y in [0.26_f32, 0.50, 0.74] {
+                line(p(0.14, y), p(0.86, y));
+            }
+        }
+        Icon::Grid => {
+            rrect(p(0.14, 0.14), p(0.44, 0.44), 0.05);
+            rrect(p(0.56, 0.14), p(0.86, 0.44), 0.05);
+            rrect(p(0.14, 0.56), p(0.44, 0.86), 0.05);
+            rrect(p(0.56, 0.56), p(0.86, 0.86), 0.05);
+        }
+        Icon::ChevronDown => {
+            line(p(0.26, 0.40), p(0.50, 0.64));
+            line(p(0.50, 0.64), p(0.74, 0.40));
+        }
+        Icon::ChevronRight => {
+            line(p(0.40, 0.26), p(0.64, 0.50));
+            line(p(0.64, 0.50), p(0.40, 0.74));
+        }
+        Icon::Trash => {
+            line(p(0.14, 0.28), p(0.86, 0.28));
+            line(p(0.38, 0.28), p(0.40, 0.16));
+            line(p(0.40, 0.16), p(0.60, 0.16));
+            line(p(0.60, 0.16), p(0.62, 0.28));
+            line(p(0.22, 0.28), p(0.28, 0.86));
+            line(p(0.78, 0.28), p(0.72, 0.86));
+            line(p(0.28, 0.86), p(0.72, 0.86));
+        }
+        Icon::Export => {
+            line(p(0.50, 0.14), p(0.50, 0.62));
+            line(p(0.32, 0.32), p(0.50, 0.14));
+            line(p(0.68, 0.32), p(0.50, 0.14));
+            line(p(0.16, 0.66), p(0.16, 0.86));
+            line(p(0.16, 0.86), p(0.84, 0.86));
+            line(p(0.84, 0.86), p(0.84, 0.66));
+        }
+        Icon::Folder => {
+            line(p(0.12, 0.28), p(0.40, 0.28));
+            line(p(0.40, 0.28), p(0.48, 0.38));
+            line(p(0.48, 0.38), p(0.88, 0.38));
+            line(p(0.88, 0.38), p(0.88, 0.80));
+            line(p(0.88, 0.80), p(0.12, 0.80));
+            line(p(0.12, 0.80), p(0.12, 0.28));
+        }
+        Icon::Close => {
+            line(p(0.26, 0.26), p(0.74, 0.74));
+            line(p(0.74, 0.26), p(0.26, 0.74));
+        }
+        Icon::Info => {
+            circle(p(0.50, 0.50), 0.34);
+            line(p(0.50, 0.44), p(0.50, 0.70));
+            line(p(0.50, 0.30), p(0.50, 0.33));
+        }
+        Icon::Refresh => {
+            circle(p(0.50, 0.50), 0.30);
+            line(p(0.80, 0.50), p(0.80, 0.24));
+            line(p(0.80, 0.24), p(0.56, 0.24));
+        }
+        Icon::Alert => {
+            line(p(0.50, 0.16), p(0.90, 0.82));
+            line(p(0.90, 0.82), p(0.10, 0.82));
+            line(p(0.10, 0.82), p(0.50, 0.16));
+            line(p(0.50, 0.42), p(0.50, 0.62));
+            line(p(0.50, 0.72), p(0.50, 0.75));
+        }
+    }
+}
+
+/// Draws an icon inside a square box in the current layout, without interaction.
+pub fn show(ui: &mut Ui, size: f32, icon: Icon, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    paint(ui.painter(), rect, icon, color);
+}
+
+/// A flat icon button: an icon with an optional hover background.
+///
+/// Returns the response so the caller can attach a tooltip or a context menu. The
+/// button is deliberately bigger than the icon so it stays clickable at 100 per cent
+/// scaling without turning into a pill.
+pub fn button(ui: &mut Ui, icon: Icon, size: f32, tint: Color32) -> Response {
+    let side = (size + 12.0).max(26.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+    let palette = ui.visuals();
+    if response.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(crate::theme::RADIUS_SMALL),
+            palette.widgets.hovered.weak_bg_fill,
+        );
+    }
+    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(size));
+    let color = if response.enabled() {
+        tint
+    } else {
+        palette
+            .widgets
+            .noninteractive
+            .fg_stroke
+            .color
+            .gamma_multiply(0.4)
+    };
+    paint(ui.painter(), icon_rect, icon, color);
+    response
+}
+
+/// A button with a leading icon and a label, drawn as one unit.
+///
+/// Using an icon plus text for the primary actions keeps them legible: an icon
+/// alone for "start scan" would need a tooltip to be discoverable, and this is the
+/// one action the whole application exists for.
+pub fn labeled_button(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    tint: Color32,
+    emphasised: bool,
+    enabled: bool,
+) -> Response {
+    let font = FontId::new(13.0, egui::FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER);
+    let icon_side = 16.0;
+    let padding = egui::vec2(10.0, 5.0);
+    let size = Vec2::new(
+        galley.size().x + icon_side + 7.0 + padding.x * 2.0,
+        (galley.size().y + padding.y * 2.0).max(28.0),
+    );
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let visuals = ui.visuals();
+    // A disabled action is drawn flat and greyed rather than merely unclickable: the
+    // toolbar has six buttons and the user has to be able to tell at a glance which of
+    // them can do something right now.
+    let (bg, border, fg) = if !enabled {
+        (
+            visuals.widgets.noninteractive.weak_bg_fill,
+            visuals.widgets.noninteractive.bg_stroke.color,
+            visuals
+                .widgets
+                .noninteractive
+                .fg_stroke
+                .color
+                .gamma_multiply(0.45),
+        )
+    } else if emphasised {
+        let base = tint;
+        let hovered = if response.hovered() {
+            base.gamma_multiply(1.15)
+        } else {
+            base
+        };
+        (hovered, hovered, Color32::WHITE)
+    } else if response.hovered() {
+        (
+            visuals.widgets.hovered.weak_bg_fill,
+            visuals.widgets.hovered.bg_stroke.color,
+            visuals.widgets.hovered.fg_stroke.color,
+        )
+    } else {
+        (
+            visuals.widgets.inactive.weak_bg_fill,
+            visuals.widgets.inactive.bg_stroke.color,
+            visuals.widgets.inactive.fg_stroke.color,
+        )
+    };
+    let radius = egui::CornerRadius::same(crate::theme::RADIUS_SMALL);
+    ui.painter().rect_filled(rect, radius, bg);
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.left() + padding.x + icon_side * 0.5, rect.center().y),
+        Vec2::splat(icon_side),
+    );
+    paint(ui.painter(), icon_rect, icon, fg);
+    ui.painter().galley(
+        pos2(
+            icon_rect.right() + 7.0,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        fg,
+    );
+    response
+}
+
+/// Pagination footer used under long lists.
+pub fn caption(ui: &mut Ui, text: &str, color: Color32) {
+    ui.label(
+        egui::RichText::new(text)
+            .text_style(TextStyleName::Caption.font())
+            .color(color),
+    );
+}
+
+/// Names of the extra text styles declared in the theme.
+pub enum TextStyleName {
+    /// Small caption text.
+    Caption,
+    /// Section heading inside a page.
+    SectionTitle,
+    /// Page heading.
+    PageTitle,
+}
+
+impl TextStyleName {
+    /// The egui text style this name resolves to.
+    #[must_use]
+    pub fn font(self) -> egui::TextStyle {
+        match self {
+            Self::Caption => egui::TextStyle::Name("Caption".into()),
+            Self::SectionTitle => egui::TextStyle::Name("SectionTitle".into()),
+            Self::PageTitle => egui::TextStyle::Name("PageTitle".into()),
+        }
+    }
+}
+
+/// Centres a glyph inside a rectangle, used for the small badges.
+pub fn glyph(painter: &Painter, rect: Rect, text: &str, size: f32, color: Color32) {
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::new(size, egui::FontFamily::Proportional),
+        color,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_icon_is_listed_once() {
+        // A duplicate variant would make the palette ambiguous in the UI, and the
+        // compiler cannot catch it because the enum values are distinct paths.
+        let all = [
+            Icon::FolderPlus,
+            Icon::Play,
+            Icon::Pause,
+            Icon::Stop,
+            Icon::Search,
+            Icon::Filter,
+            Icon::Settings,
+            Icon::Layers,
+            Icon::Copy,
+            Icon::Scissors,
+            Icon::History,
+            Icon::List,
+            Icon::Grid,
+            Icon::ChevronDown,
+            Icon::ChevronRight,
+            Icon::Trash,
+            Icon::Export,
+            Icon::Folder,
+            Icon::Close,
+            Icon::Info,
+            Icon::Refresh,
+            Icon::Alert,
+        ];
+        let unique: std::collections::HashSet<Icon> = all.iter().copied().collect();
+        assert_eq!(unique.len(), all.len());
+    }
+
+    #[test]
+    fn text_style_names_resolve() {
+        assert_eq!(
+            TextStyleName::Caption.font(),
+            egui::TextStyle::Name("Caption".into())
+        );
+        assert_eq!(
+            TextStyleName::PageTitle.font(),
+            egui::TextStyle::Name("PageTitle".into())
+        );
+    }
+}

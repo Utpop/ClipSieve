@@ -1,0 +1,112 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+default-members = ["crates/cs-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Utpop/ClipSieve"
+
+[workspace.dependencies]
+cs-core = { path = "crates/cs-core" }
+cs-media = { path = "crates/cs-media" }
+cs-fingerprint = { path = "crates/cs-fingerprint" }
+cs-ai = { path = "crates/cs-ai" }
+cs-index = { path = "crates/cs-index" }
+cs-match = { path = "crates/cs-match" }
+cs-store = { path = "crates/cs-store" }
+cs-pipeline = { path = "crates/cs-pipeline" }
+
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+rayon = "1"
+crossbeam-channel = "0.5"
+blake3 = "1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+rustfft = "6"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+todo = "warn"
+# String building in report rendering is clearer with format! than with write!.
+format_push_string = "allow"
+# Assertions in tests read better as assert!(x.is_empty()) than with combinators,
+# and the whole workspace is written that way consistently.
+manual_assert = "allow"
+assert_is_empty = "allow"
+# Test fixtures clone small single-element slices; the copy is irrelevant there.
+cloned_ref_to_slice_refs = "allow"
+# Range checks over media timestamps are written as explicit inequalities.
+manual_range_contains = "allow"
+# The walker takes a path buffer because it stores and returns an owned path.
+ptr_arg = "allow"
+dbg_macro = "warn"
+pedantic = { level = "warn", priority = -1 }
+# Numeric domain code converts freely between index types; the casts are bounded
+# and reviewed, and annotating every one of them hides the ones that matter.
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+doc_markdown = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_lossless = "allow"
+cast_possible_wrap = "allow"
+similar_names = "allow"
+many_single_char_names = "allow"
+# Loop bodies that touch several parallel arrays read better with an index.
+needless_range_loop = "allow"
+# Tables of numeric constants are more readable as literal groups.
+unreadable_literal = "allow"
+# A large frame buffer belongs on the heap, which the type already encodes.
+large_stack_arrays = "allow"
+# Anchors are written as explicit ranges for clarity.
+manual_is_multiple_of = "allow"
+# Midpoint arithmetic here is over media timestamps that fit comfortably.
+manual_midpoint = "allow"
+# Builder methods intentionally return Self without must_use.
+return_self_not_must_use = "allow"
+# Channel, slice and iterator sugar is written explicitly on purpose.
+redundant_closure_for_method_calls = "allow"
+map_unwrap_or = "allow"
+option_if_let_else = "allow"
+items_after_statements = "allow"
+too_many_arguments = "allow"
+too_many_lines = "allow"
+suboptimal_flops = "allow"
+manual_clamp = "allow"
+assign_op_pattern = "allow"
+significant_drop_tightening = "allow"
+struct_field_names = "allow"
+trivially_copy_pass_by_ref = "allow"
+explicit_iter_loop = "allow"
+implicit_hasher = "allow"
+needless_pass_by_value = "allow"
+unnecessary_wraps = "allow"
+match_same_arms = "allow"
+if_not_else = "allow"
+wildcard_imports = "allow"
+case_sensitive_file_extension_comparisons = "allow"
+inline_always = "allow"
+inherent_to_string = "allow"
+new_without_default = "allow"
+should_implement_trait = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

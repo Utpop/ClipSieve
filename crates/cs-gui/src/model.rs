@@ -1,0 +1,1061 @@
+//! Interface data model: what the pages show and how it is filtered.
+//!
+//! The model is a projection of the pipeline's library, never a second source of
+//! truth. Everything here is derived from a [cs_pipeline::FullLibrary] plus the
+//! user's current filter and selection, so a reload rebuilds it wholesale instead
+//! of trying to patch it in place.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use cs_core::{FileId, MemberRole, RelationKind, TimeRange};
+use cs_pipeline::FullLibrary;
+use cs_store::{FileRow, FileStatus, FingerprintStat};
+
+/// The pages the navigation rail can show.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Page {
+    /// Scan tasks and their progress.
+    Tasks,
+    /// Full-length duplicate groups.
+    Duplicates,
+    /// Pairs that are similar but not containment.
+    Similar,
+    /// Sub-clip containment.
+    Clips,
+    /// What previous runs did.
+    History,
+    /// Settings.
+    Settings,
+}
+
+impl Page {
+    /// Pages in rail order.
+    pub const ALL: [Self; 6] = [
+        Self::Tasks,
+        Self::Duplicates,
+        Self::Similar,
+        Self::Clips,
+        Self::History,
+        Self::Settings,
+    ];
+
+    /// Label shown in the rail.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tasks => "扫描任务",
+            Self::Duplicates => "重复视频",
+            Self::Similar => "相似视频",
+            Self::Clips => "重复片段",
+            Self::History => "扫描历史",
+            Self::Settings => "设置",
+        }
+    }
+
+    /// Icon shown beside the label.
+    #[must_use]
+    pub fn icon(self) -> crate::icons::Icon {
+        use crate::icons::Icon;
+        match self {
+            Self::Tasks => Icon::Play,
+            Self::Duplicates => Icon::Layers,
+            Self::Similar => Icon::Copy,
+            Self::Clips => Icon::Scissors,
+            Self::History => Icon::History,
+            Self::Settings => Icon::Settings,
+        }
+    }
+
+    /// Which relation kinds the page lists.
+    #[must_use]
+    pub fn kinds(self) -> &'static [RelationKind] {
+        match self {
+            Self::Duplicates => &[
+                RelationKind::Identical,
+                RelationKind::SameContent,
+                RelationKind::Cropped,
+                RelationKind::Flipped,
+            ],
+            Self::Similar => &[RelationKind::Similar],
+            Self::Clips => &[RelationKind::SubClip],
+            _ => &[],
+        }
+    }
+
+    /// True when the page lists video content rather than tasks or settings.
+    #[must_use]
+    pub fn is_library(self) -> bool {
+        matches!(self, Self::Duplicates | Self::Similar | Self::Clips)
+    }
+}
+
+/// List or thumbnail presentation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ViewMode {
+    /// One row per file, virtualised.
+    #[default]
+    List,
+    /// A grid of thumbnails.
+    Thumbnails,
+}
+
+/// How the file rows are ordered inside a group.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SortKey {
+    /// Longest first, then by path: the source ends up first.
+    #[default]
+    Duration,
+    /// Largest first.
+    Size,
+    /// Highest evidence score first.
+    Similarity,
+    /// Alphabetical by file name.
+    Name,
+}
+
+impl SortKey {
+    /// Values in the order the sort menu shows them.
+    pub const ALL: [Self; 4] = [Self::Duration, Self::Size, Self::Similarity, Self::Name];
+
+    /// Label shown in the menu.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Duration => "时长",
+            Self::Size => "大小",
+            Self::Similarity => "相似度",
+            Self::Name => "文件名",
+        }
+    }
+}
+
+/// User filter over the listed files.
+#[derive(Clone, Debug, Default)]
+pub struct Filter {
+    /// Free text matched against the file name and the folder path.
+    pub query: String,
+    /// Minimum duration in seconds, zero for no bound.
+    pub min_secs: f64,
+    /// Maximum duration in seconds, zero for no bound.
+    pub max_secs: f64,
+    /// Hide files whose decode failed.
+    pub hide_failed: bool,
+    /// Keep only files that share audio.
+    pub require_audio: bool,
+}
+
+impl Filter {
+    /// True when the filter would hide nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.query.trim().is_empty()
+            && self.min_secs <= 0.0
+            && self.max_secs <= 0.0
+            && !self.hide_failed
+            && !self.require_audio
+    }
+
+    /// True when a file passes the filter.
+    #[must_use]
+    pub fn accepts(&self, row: &FileRow, stat: Option<&FingerprintStat>) -> bool {
+        if self.hide_failed && row.status == FileStatus::DecodeFailed {
+            return false;
+        }
+        if self.require_audio {
+            let has_audio = stat.is_some_and(|s| s.words > 0);
+            if !has_audio {
+                return false;
+            }
+        }
+        let secs = row.duration_ms.unwrap_or(0) as f64 / 1000.0;
+        if self.min_secs > 0.0 && secs < self.min_secs {
+            return false;
+        }
+        if self.max_secs > 0.0 && secs > self.max_secs {
+            return false;
+        }
+        let query = self.query.trim().to_lowercase();
+        if query.is_empty() {
+            return true;
+        }
+        let name = row
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if name.contains(&query) {
+            return true;
+        }
+        row.path
+            .parent()
+            .map(|p| p.to_string_lossy().to_lowercase().contains(&query))
+            .unwrap_or(false)
+    }
+}
+
+/// One file as a page renders it.
+#[derive(Clone, Debug)]
+pub struct FileEntry {
+    /// Database identity.
+    pub id: FileId,
+    /// Absolute path.
+    pub path: PathBuf,
+    /// Size in bytes.
+    pub size: u64,
+    /// Duration in milliseconds.
+    pub duration_ms: u64,
+    /// Frame size, when known.
+    pub resolution: Option<(u32, u32)>,
+    /// Codec name, when known.
+    pub codec: String,
+    /// Lifecycle state.
+    pub status: FileStatus,
+    /// Fingerprint counters.
+    pub stat: FingerprintStat,
+}
+
+impl FileEntry {
+    /// File name without its folder.
+    #[must_use]
+    pub fn name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
+
+    /// Folder that contains the file.
+    #[must_use]
+    pub fn folder(&self) -> String {
+        self.path
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Duration formatted as H:MM:SS, or an em dash when unknown.
+    #[must_use]
+    pub fn duration_text(&self) -> String {
+        if self.duration_ms == 0 {
+            return "—".to_string();
+        }
+        format_clock(self.duration_ms)
+    }
+
+    /// Resolution formatted as WxH, or an em dash when unknown.
+    #[must_use]
+    pub fn resolution_text(&self) -> String {
+        match self.resolution {
+            Some((w, h)) => format!("{w}×{h}"),
+            None => "—".to_string(),
+        }
+    }
+}
+
+/// A member of a displayed group.
+#[derive(Clone, Debug)]
+pub struct MemberView {
+    /// The file.
+    pub entry: FileEntry,
+    /// Role inside the group.
+    pub role: MemberRole,
+    /// Offset inside the source, for clips.
+    pub offset_ms: Option<u64>,
+    /// Intervals shared with the source.
+    pub shared: Vec<TimeRange>,
+    /// Evidence score of this member against the source.
+    pub score: f32,
+}
+
+/// One duplicate group ready to render.
+#[derive(Clone, Debug)]
+pub struct GroupView {
+    /// Group number from the database.
+    pub id: u32,
+    /// Dominant relation.
+    pub kind: RelationKind,
+    /// The source file.
+    pub source: FileId,
+    /// Members, source first.
+    pub members: Vec<MemberView>,
+    /// Bytes that deleting every non-source member would free.
+    pub reclaimable_bytes: u64,
+    /// True when the group header is expanded.
+    pub expanded: bool,
+}
+
+impl GroupView {
+    /// Highest evidence score inside the group.
+    #[must_use]
+    pub fn best_score(&self) -> f32 {
+        self.members.iter().map(|m| m.score).fold(0.0_f32, f32::max)
+    }
+
+    /// Total shared length with the source, over all members.
+    #[must_use]
+    pub fn shared_ms(&self) -> u64 {
+        self.members
+            .iter()
+            .filter(|m| m.role != MemberRole::Source)
+            .flat_map(|m| m.shared.iter())
+            .map(TimeRange::len_ms)
+            .sum()
+    }
+}
+
+/// One pair of videos shown side by side.
+#[derive(Clone, Debug)]
+pub struct PairView {
+    /// Database identity of the pair.
+    pub a: FileId,
+    /// Database identity of the pair.
+    pub b: FileId,
+    /// Relation kind.
+    pub kind: RelationKind,
+    /// Which side holds the shorter file.
+    pub clip_is: cs_core::Side,
+    /// Offset of the clip inside the source.
+    pub offset_ms: u64,
+    /// Shared intervals on the source timeline.
+    pub segments: Vec<TimeRange>,
+    /// Visual score.
+    pub visual_score: f32,
+    /// Audio score.
+    pub audio_score: Option<f32>,
+    /// Embedding score.
+    pub ai_score: Option<f32>,
+    /// Algorithms that contributed.
+    pub algorithms: cs_core::AlgorithmFlags,
+}
+
+impl PairView {
+    /// Best available score.
+    #[must_use]
+    pub fn best_score(&self) -> f32 {
+        let mut best = self.visual_score;
+        if let Some(a) = self.audio_score {
+            best = best.max(a);
+        }
+        if let Some(a) = self.ai_score {
+            best = best.max(a);
+        }
+        best
+    }
+
+    /// Total shared length after merging overlaps.
+    #[must_use]
+    pub fn shared_ms(&self) -> u64 {
+        cs_core::types::total_len_ms(&self.segments)
+    }
+}
+
+/// The whole interface library projection.
+#[derive(Clone, Debug, Default)]
+pub struct LibraryView {
+    /// Files keyed by identity.
+    pub files: BTreeMap<FileId, FileEntry>,
+    /// Groups keyed by group number.
+    pub groups: BTreeMap<u32, GroupView>,
+    /// Pairs, one entry per unordered pair.
+    pub pairs: Vec<PairView>,
+    /// Number of rows the database holds, including files the filter hides.
+    pub total_files: usize,
+    /// Number of pairs the database holds.
+    pub total_pairs: usize,
+    /// Bytes that deleting every copy would free.
+    pub reclaimable_bytes: u64,
+}
+
+impl LibraryView {
+    /// Builds the projection from a freshly loaded library.
+    #[must_use]
+    pub fn build(lib: &FullLibrary) -> Self {
+        let mut files: BTreeMap<FileId, FileEntry> = BTreeMap::new();
+        for row in &lib.library.files {
+            let stat = lib.stats.get(&row.id).cloned().unwrap_or_default();
+            files.insert(
+                row.id,
+                FileEntry {
+                    id: row.id,
+                    path: row.path.clone(),
+                    size: row.size,
+                    duration_ms: row.duration_ms.unwrap_or(0),
+                    resolution: match (row.width, row.height) {
+                        (Some(w), Some(h)) => Some((w, h)),
+                        _ => None,
+                    },
+                    codec: row.codec.clone().unwrap_or_default(),
+                    status: row.status,
+                    stat,
+                },
+            );
+        }
+
+        let pairs: Vec<PairView> = lib
+            .library
+            .pairs
+            .iter()
+            .map(|p| PairView {
+                a: p.a,
+                b: p.b,
+                kind: p.kind,
+                clip_is: p.clip_is,
+                offset_ms: p.offset_ms,
+                segments: p.segments.clone(),
+                visual_score: p.evidence.visual_score,
+                audio_score: p.evidence.audio_score,
+                ai_score: p.evidence.ai_score,
+                algorithms: p.evidence.algorithms,
+            })
+            .collect();
+
+        // Scores are only stored per pair, so a member's score is the best score of
+        // any pair connecting it to the group's source. That is exactly what the
+        // report quotes, and it avoids inventing an aggregate the pipeline never
+        // computed.
+        let mut score_of: HashMap<(FileId, FileId), f32> = HashMap::new();
+        for p in &pairs {
+            let best = p.best_score();
+            for (x, y) in [(p.a, p.b), (p.b, p.a)] {
+                let slot = score_of.entry((x, y)).or_insert(0.0);
+                if best > *slot {
+                    *slot = best;
+                }
+            }
+        }
+
+        // The groups table records role and offset but not the shared intervals, so
+        // the intervals are recovered from the pairs. Doing it here rather than in the
+        // store keeps the schema unchanged and gives the same numbers the clip page
+        // reports, because both read the same pair rows.
+        let mut shared_of: HashMap<(FileId, FileId), Vec<TimeRange>> = HashMap::new();
+        for p in &lib.library.pairs {
+            if !p.kind.is_containment() {
+                continue;
+            }
+            let (clip, source) = (p.clip_id(), p.source_id());
+            shared_of.insert((clip, source), p.segments.clone());
+            shared_of.insert((source, clip), p.segments.clone());
+        }
+
+        let mut groups: BTreeMap<u32, GroupView> = BTreeMap::new();
+        let mut reclaimable_total = 0u64;
+        for g in &lib.library.groups {
+            let members: Vec<MemberView> =
+                g.members
+                    .iter()
+                    .filter_map(|m| {
+                        let entry = files.get(&m.file)?.clone();
+                        Some(MemberView {
+                            score: score_of.get(&(m.file, g.source)).copied().unwrap_or_else(
+                                || score_of.get(&(g.source, m.file)).copied().unwrap_or(0.0),
+                            ),
+                            entry,
+                            role: m.role,
+                            offset_ms: m.offset_ms,
+                            shared: shared_of
+                                .get(&(m.file, g.source))
+                                .cloned()
+                                .unwrap_or_default(),
+                        })
+                    })
+                    .collect();
+            let reclaimable: u64 = members
+                .iter()
+                .filter(|m| m.entry.id != g.source)
+                .map(|m| m.entry.size)
+                .sum();
+            reclaimable_total += reclaimable;
+            groups.insert(
+                g.id,
+                GroupView {
+                    id: g.id,
+                    kind: g.kind,
+                    source: g.source,
+                    members,
+                    reclaimable_bytes: reclaimable,
+                    expanded: true,
+                },
+            );
+        }
+
+        Self {
+            total_files: files.len(),
+            total_pairs: pairs.len(),
+            files,
+            groups,
+            pairs,
+            reclaimable_bytes: reclaimable_total,
+        }
+    }
+
+    /// True when there is nothing to show.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Number of entries a page lists, used for the counts on the navigation rail.
+    ///
+    /// Counting the unfiltered library rather than the filtered one is deliberate:
+    /// the rail is a map of what the database holds, and a count that dropped to zero
+    /// because of a search term would read as data loss.
+    #[must_use]
+    pub fn count_for(&self, page: Page) -> usize {
+        let kinds = page.kinds();
+        match page {
+            // Duplicate groups are counted the way they are listed, which is decided
+            // by their pairs rather than by the single kind the clusterer stored.
+            Page::Duplicates => self.duplicate_group_count(),
+            // Similar and clip entries are pairs: one source can contain several
+            // unrelated excerpts and each deserves its own comparison card.
+            Page::Similar | Page::Clips => self
+                .pairs
+                .iter()
+                .filter(|p| kinds.contains(&p.kind))
+                .count(),
+            Page::Tasks => self.total_files,
+            Page::History | Page::Settings => 0,
+        }
+    }
+
+    /// True when the pair is a full length duplicate rather than an excerpt.
+    #[must_use]
+    pub fn is_duplicate_pair(kind: RelationKind) -> bool {
+        matches!(
+            kind,
+            RelationKind::Identical
+                | RelationKind::SameContent
+                | RelationKind::Flipped
+                | RelationKind::Cropped
+        )
+    }
+
+    /// Groups that hold at least one full length duplicate.
+    ///
+    /// The clusterer stores one kind per group, and a set that contains both whole
+    /// copies and an excerpt of them is typed as containment. Reading only that kind
+    /// would hide the copies entirely, so the pairs are consulted instead: a group
+    /// belongs on the duplicate page when any two of its members are full length
+    /// copies of each other.
+    fn duplicate_groups(&self) -> Vec<&GroupView> {
+        let dup: HashSet<(FileId, FileId)> = self
+            .pairs
+            .iter()
+            .filter(|p| Self::is_duplicate_pair(p.kind))
+            .map(|p| (p.a.min(p.b), p.a.max(p.b)))
+            .collect();
+        self.groups
+            .values()
+            .filter(|g| {
+                if Self::is_duplicate_pair(g.kind) {
+                    return true;
+                }
+                let ids: Vec<FileId> = g.members.iter().map(|m| m.entry.id).collect();
+                ids.iter().enumerate().any(|(i, a)| {
+                    ids.iter()
+                        .skip(i + 1)
+                        .any(|b| dup.contains(&((*a).min(*b), (*a).max(*b))))
+                })
+            })
+            .collect()
+    }
+
+    fn duplicate_group_count(&self) -> usize {
+        self.duplicate_groups().len()
+    }
+
+    /// Files on a page, filtered, as a flat list.
+    #[must_use]
+    pub fn files_for(&self, filter: &Filter, sort: SortKey) -> Vec<FileEntry> {
+        let mut out: Vec<FileEntry> = self
+            .files
+            .values()
+            .filter(|e| filter.accepts_row(e))
+            .cloned()
+            .collect();
+        sort_entries(&mut out, sort);
+        out
+    }
+
+    /// Groups on a page, filtered, sorted by best score or size.
+    #[must_use]
+    pub fn groups_for(&self, page: Page, filter: &Filter, sort: SortKey) -> Vec<GroupView> {
+        let kinds = page.kinds();
+        let selected: Vec<&GroupView> = if page == Page::Duplicates {
+            self.duplicate_groups()
+        } else {
+            self.groups
+                .values()
+                .filter(|g| kinds.contains(&g.kind))
+                .collect()
+        };
+        let mut out: Vec<GroupView> = selected
+            .into_iter()
+            .map(|g| {
+                let mut g = g.clone();
+                g.members.retain(|m| filter.accepts_row(&m.entry));
+                sort_members(&mut g.members, sort);
+                g
+            })
+            .filter(|g| g.members.len() >= 2)
+            .collect();
+        match sort {
+            SortKey::Size => out.sort_by(|a, b| {
+                b.reclaimable_bytes
+                    .cmp(&a.reclaimable_bytes)
+                    .then(a.id.cmp(&b.id))
+            }),
+            SortKey::Name => out.sort_by(|a, b| {
+                let an = a.members.first().map_or(String::new(), |m| m.entry.name());
+                let bn = b.members.first().map_or(String::new(), |m| m.entry.name());
+                an.cmp(&bn).then(a.id.cmp(&b.id))
+            }),
+            SortKey::Duration => out.sort_by(|a, b| {
+                let ad = a.members.first().map_or(0, |m| m.entry.duration_ms);
+                let bd = b.members.first().map_or(0, |m| m.entry.duration_ms);
+                bd.cmp(&ad).then(a.id.cmp(&b.id))
+            }),
+            SortKey::Similarity => out.sort_by(|a, b| {
+                b.best_score()
+                    .partial_cmp(&a.best_score())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.id.cmp(&b.id))
+            }),
+        }
+        out
+    }
+
+    /// Pairs on a page, filtered.
+    #[must_use]
+    pub fn pairs_for(&self, page: Page, filter: &Filter) -> Vec<PairView> {
+        let kinds = page.kinds();
+        self.pairs
+            .iter()
+            .filter(|p| kinds.contains(&p.kind))
+            .filter(|p| {
+                let a_ok = self.files.get(&p.a).is_none_or(|e| filter.accepts_row(e));
+                let b_ok = self.files.get(&p.b).is_none_or(|e| filter.accepts_row(e));
+                a_ok && b_ok
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Files that take part in any pair on the given page.
+    #[must_use]
+    pub fn involved_in(&self, page: Page) -> Vec<FileEntry> {
+        let mut seen: HashSet<FileId> = HashSet::new();
+        for p in self.pairs_for(page, &Filter::default()) {
+            seen.insert(p.a);
+            seen.insert(p.b);
+        }
+        let mut out: Vec<FileEntry> = seen
+            .into_iter()
+            .filter_map(|id| self.files.get(&id).cloned())
+            .collect();
+        out.sort_by(|a, b| b.duration_ms.cmp(&a.duration_ms).then(a.path.cmp(&b.path)));
+        out
+    }
+}
+
+/// Applies the file filter to an already projected entry.
+impl Filter {
+    /// True when a projected file passes the filter.
+    #[must_use]
+    pub fn accepts_row(&self, entry: &FileEntry) -> bool {
+        if self.hide_failed && entry.status == FileStatus::DecodeFailed {
+            return false;
+        }
+        if self.require_audio && entry.stat.words == 0 {
+            return false;
+        }
+        let secs = entry.duration_ms as f64 / 1000.0;
+        if self.min_secs > 0.0 && secs < self.min_secs {
+            return false;
+        }
+        if self.max_secs > 0.0 && secs > self.max_secs {
+            return false;
+        }
+        let query = self.query.trim().to_lowercase();
+        if query.is_empty() {
+            return true;
+        }
+        entry.name().to_lowercase().contains(&query)
+            || entry.folder().to_lowercase().contains(&query)
+    }
+}
+
+fn sort_entries(entries: &mut [FileEntry], sort: SortKey) {
+    match sort {
+        SortKey::Duration => entries.sort_by(|a, b| {
+            b.duration_ms
+                .cmp(&a.duration_ms)
+                .then_with(|| a.path.cmp(&b.path))
+        }),
+        SortKey::Size => {
+            entries.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+        }
+        SortKey::Name => entries.sort_by(|a, b| a.path.cmp(&b.path)),
+        SortKey::Similarity => entries.sort_by(|a, b| a.path.cmp(&b.path)),
+    }
+}
+
+fn sort_members(members: &mut [MemberView], sort: SortKey) {
+    // The source always sorts first: it is the file the others were derived from and
+    // the one the user keeps, so burying it under a duration sort would invert the
+    // meaning of the group.
+    match sort {
+        SortKey::Duration => members.sort_by(|a, b| {
+            b.entry
+                .duration_ms
+                .cmp(&a.entry.duration_ms)
+                .then_with(|| a.entry.path.cmp(&b.entry.path))
+        }),
+        SortKey::Size => {
+            members.sort_by(|a, b| {
+                b.entry
+                    .size
+                    .cmp(&a.entry.size)
+                    .then_with(|| a.entry.path.cmp(&b.entry.path))
+            });
+        }
+        SortKey::Similarity => members.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.entry.path.cmp(&b.entry.path))
+        }),
+        SortKey::Name => members.sort_by(|a, b| a.entry.path.cmp(&b.entry.path)),
+    }
+    members.sort_by_key(|m| m.role != MemberRole::Source);
+}
+
+/// Formats milliseconds as H:MM:SS, dropping the hours when they are zero.
+#[must_use]
+pub fn format_clock(ms: u64) -> String {
+    let total = ms / 1000;
+    let s = total % 60;
+    let m = (total / 60) % 60;
+    let h = total / 3600;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// Formats milliseconds as M:SS.mmm, used for clip offsets where a second of error
+/// is visible.
+#[must_use]
+pub fn format_clock_precise(ms: u64) -> String {
+    let total = ms / 1000;
+    let milli = ms % 1000;
+    let s = total % 60;
+    let m = (total / 60) % 60;
+    let h = total / 3600;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}.{milli:03}")
+    } else {
+        format!("{m}:{s:02}.{milli:03}")
+    }
+}
+
+/// Formats a byte count with a binary unit.
+#[must_use]
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.2} {}", UNITS[unit])
+    }
+}
+
+/// Formats a score in 0..=1 as a percentage.
+#[must_use]
+pub fn format_percent(score: f32) -> String {
+    format!("{:.1}%", score.clamp(0.0, 1.0) * 100.0)
+}
+
+/// Shortens a folder path for a table cell, keeping the tail.
+#[must_use]
+pub fn shorten_path(path: &Path, max_chars: usize) -> String {
+    let text = path.display().to_string();
+    if text.chars().count() <= max_chars {
+        return text;
+    }
+    let tail: String = text
+        .chars()
+        .rev()
+        .take(max_chars.saturating_sub(1))
+        .collect();
+    format!("…{}", tail.chars().rev().collect::<String>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cs_core::{Group, GroupMember, MatchEvidence, PairMatch, Side};
+
+    fn entry(id: u64, name: &str, secs: u64, size: u64) -> FileEntry {
+        FileEntry {
+            id: FileId(id),
+            path: PathBuf::from(name),
+            size,
+            duration_ms: secs * 1000,
+            resolution: Some((1920, 1080)),
+            codec: "h264".into(),
+            status: FileStatus::Ok,
+            stat: FingerprintStat {
+                samples: 5,
+                words: 100,
+                audio_state: Some("ok".into()),
+                dense_frames: 10,
+                dense_interval_ms: Some(5000),
+            },
+        }
+    }
+
+    #[test]
+    fn clock_formatting_drops_empty_hours() {
+        assert_eq!(format_clock(0), "0:00");
+        assert_eq!(format_clock(59_000), "0:59");
+        assert_eq!(format_clock(90_000), "1:30");
+        assert_eq!(format_clock(3_723_000), "1:02:03");
+        assert_eq!(format_clock_precise(100_038), "1:40.038");
+    }
+
+    #[test]
+    fn byte_and_percent_formatting() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1024), "1.00 KiB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.00 MiB");
+        assert_eq!(format_percent(0.9876), "98.8%");
+        assert_eq!(format_percent(1.5), "100.0%");
+    }
+
+    #[test]
+    fn the_filter_matches_name_and_folder() {
+        let mut f = Filter::default();
+        assert!(f.is_empty());
+        let e = entry(1, r"D:\movies\clip.mp4", 10, 1000);
+        f.query = "CLIP".into();
+        assert!(f.accepts_row(&e));
+        f.query = "movies".into();
+        assert!(f.accepts_row(&e));
+        f.query = "nothing".into();
+        assert!(!f.accepts_row(&e));
+    }
+
+    #[test]
+    fn the_filter_applies_duration_bounds() {
+        let e = entry(1, "a.mp4", 120, 1000);
+        let f = Filter {
+            min_secs: 60.0,
+            ..Filter::default()
+        };
+        assert!(f.accepts_row(&e));
+        let f = Filter {
+            min_secs: 180.0,
+            ..Filter::default()
+        };
+        assert!(!f.accepts_row(&e));
+        let f = Filter {
+            max_secs: 60.0,
+            ..Filter::default()
+        };
+        assert!(!f.accepts_row(&e));
+    }
+
+    #[test]
+    fn the_filter_can_require_audio() {
+        let mut e = entry(1, "a.mp4", 10, 1000);
+        let f = Filter {
+            require_audio: true,
+            ..Filter::default()
+        };
+        assert!(f.accepts_row(&e));
+        e.stat.words = 0;
+        assert!(!f.accepts_row(&e));
+    }
+
+    #[test]
+    fn the_source_always_sorts_first() {
+        let mut members = vec![
+            MemberView {
+                entry: entry(1, "clip.mp4", 30, 100),
+                role: MemberRole::Clip,
+                offset_ms: Some(1000),
+                shared: Vec::new(),
+                score: 0.99,
+            },
+            MemberView {
+                entry: entry(2, "source.mp4", 600, 10_000),
+                role: MemberRole::Source,
+                offset_ms: None,
+                shared: Vec::new(),
+                score: 0.0,
+            },
+        ];
+        sort_members(&mut members, SortKey::Similarity);
+        assert_eq!(members[0].role, MemberRole::Source);
+    }
+
+    #[test]
+    fn pages_declare_their_relation_kinds() {
+        assert!(Page::Clips.kinds().contains(&RelationKind::SubClip));
+        assert!(Page::Duplicates.kinds().contains(&RelationKind::Identical));
+        assert!(Page::Tasks.kinds().is_empty());
+        assert!(Page::Clips.is_library());
+        assert!(!Page::Settings.is_library());
+    }
+
+    #[test]
+    fn paths_are_shortened_from_the_head() {
+        let p = Path::new(r"D:\a\very\long\folder\structure\file.mp4");
+        let s = shorten_path(p, 12);
+        assert!(s.starts_with('…'));
+        assert_eq!(s.chars().count(), 12);
+    }
+
+    #[test]
+    fn a_containment_group_still_counts_as_a_duplicate_set() {
+        // The corpus is exactly this shape: source, reencode, crop and hflip are whole
+        // copies, and clip30 is an excerpt of the same source. The clusterer stores a
+        // single kind on the group and containment wins, so a group typed sub_clip must
+        // still appear on the duplicate page when any pair inside it is a full copy.
+        let files: Vec<FileRow> = ["source.mp4", "reencode.mp4", "clip30.mp4"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| FileRow {
+                id: FileId(i as u64 + 1),
+                path: PathBuf::from(name),
+                size: 1000,
+                mtime_ns: 0,
+                duration_ms: Some(if *name == "clip30.mp4" {
+                    30_000
+                } else {
+                    240_000
+                }),
+                width: Some(1920),
+                height: Some(1080),
+                fps: None,
+                codec: Some("h264".into()),
+                bitrate: None,
+                status: FileStatus::Ok,
+                audio_state: Some("ok".into()),
+                fingerprint_key: None,
+                indexed_at: None,
+            })
+            .collect();
+        let pair = |a: u64, b: u64, kind: RelationKind| PairMatch {
+            a: FileId(a),
+            b: FileId(b),
+            kind,
+            clip_is: Side::B,
+            offset_ms: 0,
+            segments: vec![TimeRange::new(0, 30_000)],
+            evidence: MatchEvidence::default(),
+        };
+        let lib = FullLibrary {
+            library: cs_pipeline::Library {
+                files,
+                pairs: vec![
+                    pair(1, 2, RelationKind::SameContent),
+                    pair(1, 3, RelationKind::SubClip),
+                ],
+                groups: vec![Group {
+                    id: 1,
+                    kind: RelationKind::SubClip,
+                    source: FileId(1),
+                    members: vec![
+                        GroupMember {
+                            file: FileId(1),
+                            role: MemberRole::Source,
+                            offset_ms: None,
+                            shared: Vec::new(),
+                        },
+                        GroupMember {
+                            file: FileId(2),
+                            role: MemberRole::Copy,
+                            offset_ms: None,
+                            shared: Vec::new(),
+                        },
+                        GroupMember {
+                            file: FileId(3),
+                            role: MemberRole::Clip,
+                            offset_ms: Some(90_000),
+                            shared: Vec::new(),
+                        },
+                    ],
+                }],
+            },
+            stats: HashMap::new(),
+        };
+        let view = LibraryView::build(&lib);
+        assert_eq!(view.count_for(Page::Duplicates), 1);
+        assert_eq!(view.count_for(Page::Clips), 1);
+        assert_eq!(
+            view.groups_for(Page::Duplicates, &Filter::default(), SortKey::Duration)
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_library_projection_pairs_members_with_their_scores() {
+        let lib = FullLibrary {
+            library: cs_pipeline::Library {
+                files: Vec::new(),
+                pairs: vec![PairMatch {
+                    a: FileId(1),
+                    b: FileId(2),
+                    kind: RelationKind::SubClip,
+                    clip_is: Side::B,
+                    offset_ms: 1000,
+                    segments: vec![TimeRange::new(1000, 2000)],
+                    evidence: MatchEvidence {
+                        visual_score: 0.0,
+                        audio_score: Some(0.92),
+                        ai_score: None,
+                        algorithms: cs_core::AlgorithmFlags::AUDIO,
+                    },
+                }],
+                groups: vec![Group {
+                    id: 1,
+                    kind: RelationKind::SubClip,
+                    source: FileId(1),
+                    members: vec![
+                        GroupMember {
+                            file: FileId(1),
+                            role: MemberRole::Source,
+                            offset_ms: None,
+                            shared: Vec::new(),
+                        },
+                        GroupMember {
+                            file: FileId(2),
+                            role: MemberRole::Clip,
+                            offset_ms: Some(1000),
+                            shared: vec![TimeRange::new(1000, 2000)],
+                        },
+                    ],
+                }],
+            },
+            stats: HashMap::new(),
+        };
+        let view = LibraryView::build(&lib);
+        // No file rows, so the group has no members and the pair is still listed.
+        assert_eq!(view.total_pairs, 1);
+        assert!(view.groups.contains_key(&1));
+        assert_eq!(view.pairs[0].shared_ms(), 1000);
+        assert!((view.pairs[0].best_score() - 0.92).abs() < 1e-6);
+    }
+}

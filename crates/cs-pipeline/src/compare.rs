@@ -1,0 +1,576 @@
+//! Compare stage: turn stored fingerprints into groups.
+//!
+//! The stage is deliberately split into cheap recall and expensive confirmation.
+//! Duration buckets find re-encodes, the audio index finds shared sound, and only
+//! the survivors are confirmed visually. Sub-clip containment uses the dense
+//! embedding timeline, which is the only pass that finds a short excerpt of a
+//! long recording without any shared audio.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use cs_core::fingerprint::DenseTimeline;
+use cs_core::types::{FileId, TimeRange};
+use cs_core::AudioConfig;
+use cs_core::{AlgorithmFlags, CancelToken, Config, MatchEvidence, PairMatch, RelationKind, Side};
+use cs_index::{containment_pairs, duration_pairs, TimedFile};
+use cs_match::{ClusterConfig, FileFacts, Track};
+use tracing::{debug, info};
+
+use crate::error::PipelineError;
+
+/// One file as the comparison stage sees it.
+#[derive(Clone, Debug)]
+pub struct CompareInput {
+    /// Database identity.
+    pub id: FileId,
+    /// Absolute path, needed for visual confirmation.
+    pub path: PathBuf,
+    /// Duration in milliseconds.
+    pub duration_ms: u64,
+    /// Size in bytes.
+    pub size: u64,
+    /// Frame rate, used for frame alignment.
+    pub fps: Option<f64>,
+    /// Visual samples.
+    pub samples: Vec<cs_core::VisualSample>,
+    /// Audio words, empty when the file has no usable audio.
+    pub words: Vec<u32>,
+    /// Audio words per second.
+    pub words_per_sec: f32,
+    /// True when the audio fingerprint may take part in matching.
+    pub audio_usable: bool,
+    /// Dense embedding slots, empty when the AI pass did not run.
+    pub dense: Vec<Option<cs_core::QuantEmbedding>>,
+    /// Dense grid spacing in milliseconds.
+    pub dense_interval_ms: u32,
+}
+
+impl CompareInput {
+    /// Builds the facts the clusterer needs.
+    #[must_use]
+    pub fn facts(&self) -> FileFacts {
+        FileFacts {
+            id: self.id,
+            duration_ms: self.duration_ms,
+            size: self.size,
+        }
+    }
+
+    /// Builds a dense timeline view for the voter.
+    #[must_use]
+    pub fn timeline(&self) -> DenseTimeline {
+        DenseTimeline {
+            interval_ms: self.dense_interval_ms,
+            frames: self.dense.clone(),
+        }
+    }
+}
+
+/// Everything the compare stage produces.
+#[derive(Clone, Debug, Default)]
+pub struct CompareOutput {
+    /// Confirmed pairs.
+    pub pairs: Vec<PairMatch>,
+    /// Groups derived from the pairs.
+    pub groups: Vec<cs_core::Group>,
+}
+
+/// Runs the whole comparison over the supplied files.
+pub fn compare(
+    files: &[CompareInput],
+    cfg: &Config,
+    cancel: &CancelToken,
+) -> Result<CompareOutput, PipelineError> {
+    compare_with_confirm(files, cfg, None, cancel)
+}
+
+/// Runs the comparison and optionally confirms each candidate with burst frames.
+///
+/// Confirmation costs one decode per check point on both files, so it is reserved
+/// for pairs whose evidence is weak enough that a false positive is plausible.
+/// When the verdict cannot be reached because frames fail to decode, the original
+/// evidence is kept rather than dropping a match to a decode problem.
+pub fn compare_with_confirm(
+    files: &[CompareInput],
+    cfg: &Config,
+    tools: Option<&cs_media::MediaTools>,
+    cancel: &CancelToken,
+) -> Result<CompareOutput, PipelineError> {
+    if files.len() < 2 {
+        return Ok(CompareOutput::default());
+    }
+    let mut pairs: Vec<PairMatch> = Vec::new();
+
+    // Stage one: re-encodes and full copies, gated by duration similarity.
+    let timed: Vec<TimedFile> = files
+        .iter()
+        .map(|f| TimedFile {
+            id: f.id,
+            duration_ms: f.duration_ms,
+        })
+        .collect();
+    let by_id: HashMap<FileId, &CompareInput> = files.iter().map(|f| (f.id, f)).collect();
+
+    for cand in duration_pairs(&timed, cfg.visual.duration_tolerance_pct) {
+        cancel.check().map_err(|_| PipelineError::Cancelled)?;
+        let (Some(a), Some(b)) = (by_id.get(&cand.short), by_id.get(&cand.long)) else {
+            continue;
+        };
+        let min_share = cfg.visual.min_matching_samples;
+        let max_dist = 24u32;
+        let counts = cs_fingerprint::count_matches(
+            &a.samples,
+            &b.samples,
+            cfg.visual.pdq_min_quality,
+            max_dist,
+            cfg.visual.compare_flipped,
+            cfg.visual.match_black_bars,
+        );
+        if !counts.passes(min_share) {
+            continue;
+        }
+        let kind = if counts.flipped > counts.normal && counts.flipped >= counts.cropped {
+            RelationKind::Flipped
+        } else if counts.cropped > counts.normal {
+            RelationKind::Cropped
+        } else if a.duration_ms == b.duration_ms {
+            RelationKind::Identical
+        } else {
+            RelationKind::SameContent
+        };
+        let mut flags = AlgorithmFlags::PDQ;
+        if kind == RelationKind::Flipped {
+            flags = flags.with(AlgorithmFlags::GRAY);
+        }
+        pairs.push(PairMatch {
+            a: a.id,
+            b: b.id,
+            kind,
+            clip_is: cs_match::clip_side(a.duration_ms, b.duration_ms),
+            offset_ms: 0,
+            segments: vec![TimeRange::new(0, b.duration_ms.min(a.duration_ms))],
+            evidence: MatchEvidence {
+                visual_score: counts.share(),
+                audio_score: None,
+                ai_score: None,
+                algorithms: flags,
+            },
+        });
+    }
+
+    // Stage two: shared audio, which also catches re-edits the visual pass misses.
+    pairs.extend(audio_pairs(files, cfg, cancel)?);
+
+    // Stage three: dense embeddings, the only pass that finds a short excerpt of a
+    // long recording that has been re-encoded or stripped of its audio.
+    pairs.extend(ai_pairs(files, cfg, cancel)?);
+
+    pairs = dedup_pairs(pairs);
+    if let Some(tools) = tools {
+        confirm_pairs(tools, files, &mut pairs, cfg, cancel)?;
+    }
+    info!(pairs = pairs.len(), "comparison finished");
+
+    let facts: Vec<FileFacts> = files.iter().map(CompareInput::facts).collect();
+    let cluster_cfg = ClusterConfig {
+        similarity: cfg.match_cfg.cluster_similarity,
+        min_support: cfg.match_cfg.chain_min_support,
+    };
+    let groups = cs_match::cluster(&pairs, &facts, &cluster_cfg);
+    Ok(CompareOutput { pairs, groups })
+}
+
+fn audio_pairs(
+    files: &[CompareInput],
+    cfg: &Config,
+    cancel: &CancelToken,
+) -> Result<Vec<PairMatch>, PipelineError> {
+    let usable: Vec<&CompareInput> = files.iter().filter(|f| f.audio_usable).collect();
+    if usable.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let tracks: Vec<Track<'_>> = usable
+        .iter()
+        .map(|f| Track {
+            id: f.id,
+            words: f.words.as_slice(),
+        })
+        .collect();
+    let audio_cfg: AudioConfig = cfg.audio.clone();
+    let matches = cs_match::find_shared_audio(&tracks, &audio_cfg);
+    let by_id: HashMap<FileId, &CompareInput> = files.iter().map(|f| (f.id, f)).collect();
+    let mut out = Vec::with_capacity(matches.len());
+    for m in matches {
+        cancel.check().map_err(|_| PipelineError::Cancelled)?;
+        let (Some(a), Some(b)) = (by_id.get(&m.a), by_id.get(&m.b)) else {
+            continue;
+        };
+        let (ra, rb) = cs_match::segments_to_ranges(&m.segments, cfg.audio.words_per_sec());
+        // The matcher reports segments on both timelines. The offset of the clip
+        // inside the source is the source start minus the clip start: the two
+        // timelines have different origins, so the source position alone is not the
+        // offset. Using the source position reported the absolute location instead,
+        // which is why a clip cut at ninety seconds was reported at ninety four.
+        let a_is_short = a.duration_ms <= b.duration_ms;
+        let (clip, source, src_ranges, clip_ranges) = if a_is_short {
+            (a, b, rb, ra)
+        } else {
+            (b, a, ra, rb)
+        };
+        // PairMatch always stores the smaller id first, so the short side has to be
+        // re-expressed against that ordering.
+        let clip_is = if a.id < b.id {
+            if a_is_short {
+                Side::A
+            } else {
+                Side::B
+            }
+        } else if a_is_short {
+            Side::B
+        } else {
+            Side::A
+        };
+        // The offsets are taken from the longest shared interval: a short spurious
+        // match positioned earlier would otherwise decide them for the whole pair.
+        let pick = src_ranges
+            .iter()
+            .zip(clip_ranges.iter())
+            .max_by_key(|(s, _)| s.len_ms());
+        let (offset, clip_start) = match pick {
+            Some((s, c)) => (s.start_ms.saturating_sub(c.start_ms), c.start_ms),
+            None => (0, 0),
+        };
+        let _ = clip;
+        let segments = src_ranges;
+        let longer_shared = segments.iter().map(TimeRange::len_ms).sum::<u64>();
+        let _ = clip_start;
+        let kind = if longer_shared * 100 >= source.duration_ms * 95 {
+            RelationKind::SameContent
+        } else {
+            RelationKind::SubClip
+        };
+        debug!(
+            clip = %clip.id,
+            source = %source.id,
+            offset_ms = offset,
+            shared_ms = longer_shared,
+            "audio match"
+        );
+        out.push(PairMatch {
+            a: a.id.min(b.id),
+            b: a.id.max(b.id),
+            kind,
+            clip_is,
+            offset_ms: offset,
+            segments,
+            evidence: MatchEvidence {
+                visual_score: 0.0,
+                audio_score: Some(mean_similarity(&m.segments)),
+                ai_score: None,
+                algorithms: AlgorithmFlags::AUDIO,
+            },
+        });
+    }
+    Ok(out)
+}
+
+fn ai_pairs(
+    files: &[CompareInput],
+    cfg: &Config,
+    cancel: &CancelToken,
+) -> Result<Vec<PairMatch>, PipelineError> {
+    if !cfg.ai.enabled {
+        return Ok(Vec::new());
+    }
+    let with_dense: Vec<&CompareInput> = files.iter().filter(|f| !f.dense.is_empty()).collect();
+    if with_dense.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let timed: Vec<TimedFile> = with_dense
+        .iter()
+        .map(|f| TimedFile {
+            id: f.id,
+            duration_ms: f.duration_ms,
+        })
+        .collect();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let min_clip_ms = (f64::from(cfg.ai.min_clip_secs) * 1000.0) as u64;
+    let candidates = containment_pairs(&timed, min_clip_ms, 200_000);
+    let vote_cfg = cs_ai::VoteConfig {
+        hit_threshold: cfg.ai.hit_percent,
+        min_hits: cfg.ai.min_consistent_hits,
+        max_hits: cfg.ai.max_consistent_hits,
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        offset_tolerance_ms: (f64::from(cfg.ai.offset_tolerance_secs) * 1000.0) as u64,
+        overlap_ratio: cfg.ai.overlap_ratio,
+        min_covered_share: cfg.ai.min_covered_share,
+        max_gap_frames: cfg.ai.max_gap_frames,
+    };
+    let by_id: HashMap<FileId, &CompareInput> = with_dense.iter().map(|f| (f.id, *f)).collect();
+    let mut out = Vec::new();
+    for cand in candidates {
+        cancel.check().map_err(|_| PipelineError::Cancelled)?;
+        let (Some(short), Some(long)) = (by_id.get(&cand.short), by_id.get(&cand.long)) else {
+            continue;
+        };
+        let long_tl = long.timeline();
+        let short_tl = short.timeline();
+        let Some(m) = cs_ai::match_timelines(&long_tl, &short_tl, &vote_cfg) else {
+            continue;
+        };
+        let first = short.duration_ms.min(long.duration_ms);
+        let segments = m.segments.clone();
+        let shared: u64 = segments.iter().map(TimeRange::len_ms).sum();
+        let ratio = if first == 0 {
+            0.0
+        } else {
+            shared as f64 / first as f64
+        };
+        let kind = if ratio >= 0.95 {
+            RelationKind::SameContent
+        } else {
+            RelationKind::SubClip
+        };
+        #[cfg(debug_assertions)]
+        if std::env::var_os("CS_DEBUG_VOTE").is_some() {
+            eprintln!(
+                "ai pair: {} vs {} offset={} shared={} ratio={:.3}",
+                short.id, long.id, m.offset_ms, shared, ratio
+            );
+        }
+        out.push(PairMatch {
+            a: short.id.min(long.id),
+            b: short.id.max(long.id),
+            kind,
+            clip_is: if short.id <= long.id {
+                Side::A
+            } else {
+                Side::B
+            },
+            offset_ms: m.offset_ms,
+            segments,
+            evidence: MatchEvidence {
+                visual_score: 0.0,
+                audio_score: None,
+                ai_score: Some(m.similarity),
+                algorithms: AlgorithmFlags::AI,
+            },
+        });
+    }
+    Ok(out)
+}
+
+/// Drops pairs whose visual confirmation contradicts a weak visual-only match.
+///
+/// Only perceptual-hash-only pairs are checked. A pair backed by shared audio is
+/// never vetoed here, and that is a deliberate limitation rather than an
+/// oversight: the burst search compares frames at the positions the audio pass
+/// reported, and a clip that was re-encoded does not share frame timing with its
+/// source. Measured on the corpus, requiring visual agreement rejected every
+/// genuine sub-clip, because the frames simply never line up even though the audio
+/// match was correct to within ten milliseconds. Audio agreement is the stronger
+/// evidence of the two here, so it wins.
+fn confirm_pairs(
+    tools: &cs_media::MediaTools,
+    files: &[CompareInput],
+    pairs: &mut Vec<PairMatch>,
+    cfg: &Config,
+    cancel: &CancelToken,
+) -> Result<(), PipelineError> {
+    let by_id: HashMap<FileId, &CompareInput> = files.iter().map(|f| (f.id, f)).collect();
+    let mut kept: Vec<PairMatch> = Vec::with_capacity(pairs.len());
+    for p in pairs.drain(..) {
+        let audio_backed = p.evidence.algorithms.contains(AlgorithmFlags::AUDIO)
+            || p.evidence.algorithms.contains(AlgorithmFlags::AI);
+        if audio_backed || p.evidence.algorithms.contains(AlgorithmFlags::GRAY) {
+            kept.push(p);
+            continue;
+        }
+        let (Some(clip), Some(source)) = (by_id.get(&p.clip_id()), by_id.get(&p.source_id()))
+        else {
+            kept.push(p);
+            continue;
+        };
+        // Three evenly spaced check points inside the shared region, mapped onto
+        // both timelines: the clip timestamp is the source timestamp minus the
+        // reported offset.
+        let lead = p.segments.iter().max_by_key(|s| s.len_ms());
+        let Some(lead) = lead else {
+            kept.push(p);
+            continue;
+        };
+        let checks: Vec<(u64, u64)> = [1u64, 2, 3]
+            .iter()
+            .map(|k| {
+                let s = lead.start_ms + lead.len_ms() * k / 4;
+                let c = s.saturating_sub(p.offset_ms);
+                (c, s)
+            })
+            .collect();
+        let verdict = cs_match::verify_pair(
+            tools,
+            &clip.path,
+            &source.path,
+            &checks,
+            clip.fps,
+            source.fps,
+            &cfg.match_cfg,
+            cancel,
+        )?;
+        if verdict.checks == 0 || verdict.confirmed {
+            kept.push(p);
+        } else {
+            debug!(
+                a = %p.a, b = %p.b, mean = verdict.mean_similarity, best = verdict.best_similarity,
+                "pair rejected by visual confirmation"
+            );
+        }
+    }
+    *pairs = kept;
+    Ok(())
+}
+
+fn mean_similarity(segments: &[cs_match::Segment]) -> f32 {
+    if segments.is_empty() {
+        return 0.0;
+    }
+    let sum: f32 = segments.iter().map(|s| s.sim).sum();
+    sum / segments.len() as f32
+}
+
+/// Keeps the strongest evidence per pair, merging algorithm flags.
+///
+/// The same pair usually arrives from more than one pass; a sub-clip confirmed by
+/// both audio and embeddings should report both, and the containment relation
+/// should win over a mere re-encode claim.
+fn dedup_pairs(pairs: Vec<PairMatch>) -> Vec<PairMatch> {
+    let mut merged: HashMap<(FileId, FileId), PairMatch> = HashMap::new();
+    for p in pairs {
+        let key = (p.a.min(p.b), p.a.max(p.b));
+        merged
+            .entry(key)
+            .and_modify(|existing| {
+                existing.evidence.algorithms = existing.evidence.algorithms | p.evidence.algorithms;
+                if p.evidence.audio_score.is_some() {
+                    existing.evidence.audio_score = p.evidence.audio_score;
+                }
+                if p.evidence.ai_score.is_some() {
+                    existing.evidence.ai_score = p.evidence.ai_score;
+                }
+                if p.evidence.best_score() > existing.evidence.best_score() {
+                    existing.evidence.visual_score =
+                        existing.evidence.visual_score.max(p.evidence.visual_score);
+                }
+                if p.kind.is_containment() && !existing.kind.is_containment() {
+                    existing.kind = p.kind;
+                    existing.clip_is = p.clip_is;
+                    existing.offset_ms = p.offset_ms;
+                    existing.segments.clone_from(&p.segments);
+                }
+            })
+            .or_insert(p);
+    }
+    let mut out: Vec<PairMatch> = merged.into_values().collect();
+    out.sort_by_key(|p| (p.a, p.b));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cs_core::types::PdqHash;
+
+    fn sample(ts: u64, bits: u64, quality: u8) -> cs_core::VisualSample {
+        let hash = PdqHash([bits, bits, bits, bits]);
+        cs_core::VisualSample {
+            ts_ms: ts,
+            phash: hash,
+            phash_flipped: hash,
+            phash_cropped: None,
+            border: None,
+            quality,
+        }
+    }
+
+    fn input(id: u64, duration_ms: u64, bits: u64) -> CompareInput {
+        CompareInput {
+            id: FileId(id),
+            path: PathBuf::from(format!("f{id}.mp4")),
+            duration_ms,
+            size: duration_ms * 1000,
+            fps: Some(25.0),
+            samples: (0..5).map(|i| sample(i * 1000, bits, 90)).collect(),
+            words: Vec::new(),
+            words_per_sec: 8.077,
+            audio_usable: false,
+            dense: Vec::new(),
+            dense_interval_ms: 5000,
+        }
+    }
+
+    #[test]
+    fn identical_samples_pair_up() {
+        let files = vec![input(1, 60_000, 0xAAAA), input(2, 60_000, 0xAAAA)];
+        let out = compare(&files, &Config::default(), &CancelToken::new()).unwrap();
+        assert_eq!(out.pairs.len(), 1);
+        assert_eq!(out.pairs[0].kind, RelationKind::Identical);
+        assert!(!out.groups.is_empty());
+    }
+
+    #[test]
+    fn different_samples_do_not_pair() {
+        let files = vec![
+            input(1, 60_000, 0xAAAA),
+            input(2, 60_000, 0x5555_5555_5555_5555),
+        ];
+        let out = compare(&files, &Config::default(), &CancelToken::new()).unwrap();
+        assert!(out.pairs.is_empty());
+    }
+
+    #[test]
+    fn a_single_file_yields_nothing() {
+        let files = vec![input(1, 60_000, 1)];
+        let out = compare(&files, &Config::default(), &CancelToken::new()).unwrap();
+        assert!(out.pairs.is_empty());
+        assert!(out.groups.is_empty());
+    }
+
+    #[test]
+    fn dedup_merges_flags_for_the_same_pair() {
+        let mk = |kind: RelationKind, flags: AlgorithmFlags| PairMatch {
+            a: FileId(1),
+            b: FileId(2),
+            kind,
+            clip_is: Side::B,
+            offset_ms: 0,
+            segments: vec![TimeRange::new(0, 1000)],
+            evidence: MatchEvidence {
+                visual_score: 0.9,
+                audio_score: None,
+                ai_score: None,
+                algorithms: flags,
+            },
+        };
+        let out = dedup_pairs(vec![
+            mk(RelationKind::SameContent, AlgorithmFlags::PDQ),
+            mk(RelationKind::SubClip, AlgorithmFlags::AI),
+        ]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, RelationKind::SubClip);
+        assert!(out[0].evidence.algorithms.contains(AlgorithmFlags::PDQ));
+        assert!(out[0].evidence.algorithms.contains(AlgorithmFlags::AI));
+    }
+
+    #[test]
+    fn mean_similarity_is_zero_for_no_segments() {
+        assert!(mean_similarity(&[]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ai_pass_is_skipped_when_disabled() {
+        let files = vec![input(1, 60_000, 1), input(2, 30_000, 2)];
+        let out = ai_pairs(&files, &Config::default(), &CancelToken::new()).unwrap();
+        assert!(out.is_empty());
+    }
+}

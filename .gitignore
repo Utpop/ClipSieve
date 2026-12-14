@@ -1,0 +1,23 @@
+# Build output. The workspace is built with CARGO_TARGET_DIR outside the tree on
+# Windows, but keep the default location ignored for other machines.
+/target/
+
+# Local run artefacts.
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Generated screenshots and one-off probe scripts.
+/shot*.png
+scripts/_*.py
+scripts/_*.ps1
+
+# Upstream projects cloned for research; they carry their own repositories.
+/_research/
+
+# Editor and OS noise.
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

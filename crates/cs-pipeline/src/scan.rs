@@ -1,0 +1,311 @@
+//! Scan stage: turn files on disk into stored fingerprints.
+//!
+//! One file is processed end to end before the next starts, so a crash loses at
+//! most the file in flight. Within a file the work is sequential on purpose: the
+//! optical drive, not the CPU, is the bottleneck for random seeks.
+
+use std::path::Path;
+use std::time::Duration;
+
+use cs_core::fingerprint::{AudioFingerprint, AudioState};
+use cs_core::types::{Gray32, Gray64, MediaInfo, QuantEmbedding, Rgb224};
+use cs_core::{CancelToken, Config, ProgressSink, Stage};
+use cs_fingerprint::{build_samples, classify, plan_sample_times, ChromaWordStream};
+use cs_media::{Frame, MediaTools, SampleKind};
+use cs_store::{FileRow, FileStatus};
+use tracing::{debug, info, warn};
+
+use crate::error::PipelineError;
+
+/// Everything a finished scan produced for one file.
+#[derive(Clone, Debug)]
+pub struct ScannedFile {
+    /// Row ready to be written to the files table.
+    pub row: FileRow,
+    /// Visual samples, already hashed.
+    pub samples: Vec<cs_core::VisualSample>,
+    /// Audio word stream.
+    pub audio: AudioFingerprint,
+    /// Dense timeline, when the AI pass ran.
+    pub dense: Option<Vec<Option<QuantEmbedding>>>,
+    /// Sampling interval of that timeline, in milliseconds.
+    pub dense_interval_ms: u32,
+}
+
+/// Probes, samples and fingerprints one file.
+///
+/// A decode failure is recorded rather than propagated: the row keeps the file
+/// visible so the next run does not retry a known bad file, and the caller can
+/// report it once.
+pub fn scan_file(
+    tools: &MediaTools,
+    path: &Path,
+    size: u64,
+    cfg: &Config,
+    sink: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<ScannedFile, PipelineError> {
+    cancel.check().map_err(|_| PipelineError::Cancelled)?;
+    let mtime_ns = crate::walker::mtime_ns(path);
+
+    let info = match tools.probe_with(path, cancel) {
+        Ok(i) => i,
+        Err(e) => {
+            warn!(path = %path.display(), error = %e, "probe failed");
+            return Ok(failed_row(path, size, mtime_ns, e.to_string(), cfg));
+        }
+    };
+
+    sink.report(cs_core::Progress::new(Stage::Hashing, 0, 1));
+    let duration_ms = cs_core::time::to_ms(info.duration);
+    let times_ms = plan_sample_times(duration_ms, &cfg.visual);
+    let frames = extract_gray32(tools, path, &times_ms, cancel)?;
+    let analysis = extract_gray64(tools, path, &times_ms, cancel)?;
+    let samples = build_samples(&times_ms, &frames, &analysis, &cfg.visual);
+
+    sink.report(cs_core::Progress::new(Stage::AudioFp, 0, 1));
+    let audio = fingerprint_audio(tools, path, &info, cfg, cancel)?;
+
+    let mut dense = None;
+    let mut dense_interval_ms = 5000u32;
+    if cfg.ai.enabled {
+        let (frames, interval) = sample_dense(tools, path, &info, cfg, cancel)?;
+        dense = Some(frames);
+        dense_interval_ms = u32::try_from(interval).unwrap_or(5000);
+    }
+
+    let status = match audio.state {
+        AudioState::NoAudio => FileStatus::NoAudio,
+        _ => FileStatus::Ok,
+    };
+    let row = FileRow {
+        id: cs_core::FileId(0),
+        path: path.to_path_buf(),
+        size,
+        mtime_ns,
+        duration_ms: Some(duration_ms),
+        width: Some(info.width),
+        height: Some(info.height),
+        fps: info.fps,
+        codec: Some(info.codec.clone()),
+        bitrate: info.bitrate,
+        status,
+        audio_state: Some(audio.state.as_str().to_string()),
+        fingerprint_key: None,
+        indexed_at: Some(now_secs()),
+    };
+    debug!(
+        path = %path.display(),
+        samples = samples.len(),
+        words = audio.words.len(),
+        state = audio.state.as_str(),
+        "file scanned"
+    );
+    Ok(ScannedFile {
+        row,
+        samples,
+        audio,
+        dense,
+        dense_interval_ms,
+    })
+}
+
+fn failed_row(path: &Path, size: u64, mtime_ns: i64, detail: String, cfg: &Config) -> ScannedFile {
+    info!(path = %path.display(), detail = %detail, "recording a failed file");
+    ScannedFile {
+        row: FileRow {
+            id: cs_core::FileId(0),
+            path: path.to_path_buf(),
+            size,
+            mtime_ns,
+            duration_ms: None,
+            width: None,
+            height: None,
+            fps: None,
+            codec: None,
+            bitrate: None,
+            status: FileStatus::DecodeFailed,
+            audio_state: Some(AudioState::Failed.as_str().to_string()),
+            fingerprint_key: None,
+            indexed_at: Some(now_secs()),
+        },
+        samples: Vec::new(),
+        // A decode failure is not the same as a missing audio track, so the state
+        // stays Failed even though the word stream is empty either way.
+        audio: AudioFingerprint {
+            words: Vec::new(),
+            words_per_sec: cfg.audio.words_per_sec(),
+            state: AudioState::Failed,
+        },
+        dense: None,
+        dense_interval_ms: 5000,
+    }
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+        .unwrap_or(0)
+}
+
+fn extract_gray32(
+    tools: &MediaTools,
+    path: &Path,
+    times_ms: &[u64],
+    cancel: &CancelToken,
+) -> Result<Vec<Option<Gray32>>, PipelineError> {
+    let durations: Vec<Duration> = times_ms
+        .iter()
+        .map(|ms| Duration::from_millis(*ms))
+        .collect();
+    let frames = tools.extract_samples(path, &durations, SampleKind::Gray32, cancel)?;
+    Ok(frames
+        .into_iter()
+        .map(|f| match f {
+            Some(Frame::Gray32(g)) => Some(g),
+            _ => None,
+        })
+        .collect())
+}
+
+fn extract_gray64(
+    tools: &MediaTools,
+    path: &Path,
+    times_ms: &[u64],
+    cancel: &CancelToken,
+) -> Result<Vec<Gray64>, PipelineError> {
+    let durations: Vec<Duration> = times_ms
+        .iter()
+        .map(|ms| Duration::from_millis(*ms))
+        .collect();
+    let frames = tools.extract_samples(path, &durations, SampleKind::Gray64, cancel)?;
+    Ok(frames
+        .into_iter()
+        .filter_map(|f| match f {
+            Some(Frame::Gray64(g)) => Some(g),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Streams the first audio track through the chroma extractor.
+fn fingerprint_audio(
+    tools: &MediaTools,
+    path: &Path,
+    info: &MediaInfo,
+    cfg: &Config,
+    cancel: &CancelToken,
+) -> Result<AudioFingerprint, PipelineError> {
+    if !info.has_audio {
+        return Ok(AudioFingerprint::no_audio(cfg.audio.words_per_sec()));
+    }
+    let mut stream = ChromaWordStream::new(
+        cfg.audio.sample_rate,
+        cfg.audio.frame_size,
+        cfg.audio.hop_size,
+    )?;
+    let has_audio = tools.stream_audio_pcm(
+        path,
+        cfg.audio.sample_rate,
+        info.duration,
+        &mut |chunk| stream.push(chunk),
+        cancel,
+    )?;
+    if !has_audio {
+        return Ok(AudioFingerprint::no_audio(cfg.audio.words_per_sec()));
+    }
+    let words = stream.finish();
+    let state = classify(
+        &words,
+        cfg.audio.silent_zero_share,
+        cfg.audio.repetitive_distinct_share,
+    );
+    Ok(AudioFingerprint {
+        words,
+        #[allow(clippy::cast_possible_truncation)]
+        words_per_sec: cfg.audio.words_per_sec(),
+        state,
+    })
+}
+
+/// Samples the dense embedding grid used by the sub-clip matcher.
+fn sample_dense(
+    tools: &MediaTools,
+    path: &Path,
+    info: &MediaInfo,
+    cfg: &Config,
+    cancel: &CancelToken,
+) -> Result<(Vec<Option<QuantEmbedding>>, u64), PipelineError> {
+    let duration_ms = cs_core::time::to_ms(info.duration);
+    let (source_interval, _clip_interval) = cs_ai::grid_intervals(
+        duration_ms,
+        cfg.ai.max_frames_per_file,
+        cfg.ai.base_interval_secs,
+    );
+    let slots = usize::try_from(duration_ms / source_interval.max(1)).unwrap_or(0) + 1;
+    let mut timeline: Vec<Option<QuantEmbedding>> =
+        vec![None; slots.min(cfg.ai.max_frames_per_file)];
+
+    let mut frames: Vec<(u64, Rgb224)> = Vec::new();
+    let interval = Duration::from_millis(source_interval);
+    tools.stream_dense_frames(
+        path,
+        interval,
+        cfg.ai.max_frames_per_file,
+        info.duration,
+        &mut |ts, frame| frames.push((ts, frame)),
+        cancel,
+    )?;
+
+    if frames.is_empty() {
+        return Ok((timeline, source_interval));
+    }
+    // The model path falls back to the cache directory. Passing an empty path when
+    // the configuration leaves it unset made the embedder report a missing file
+    // named "", which is unusable as a diagnostic.
+    let model = match &cfg.ai.model_path {
+        Some(p) => p.clone(),
+        None => cs_ai::default_model_path(&cs_store::DataDirs::platform_default().ai_dir()),
+    };
+    // The session is process wide, not per worker: ONNX Runtime allows one
+    // environment per process, so a per-thread load fails from the second worker
+    // onwards with "only one environment is allowed per process".
+    let refs: Vec<&Rgb224> = frames.iter().map(|(_, f)| f).collect();
+    let embeddings = cs_ai::embed_batch(
+        &model,
+        cfg.ai.runtime_path.as_deref(),
+        cfg.ai.intra_threads,
+        cfg.ai.max_batch,
+        &refs,
+    )?;
+    for ((ts, _), e) in frames.iter().zip(embeddings) {
+        let idx = usize::try_from(ts / source_interval.max(1)).unwrap_or(0);
+        if idx < timeline.len() {
+            timeline[idx] = Some(e);
+        }
+    }
+    Ok((timeline, source_interval))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_row_keeps_the_file_visible() {
+        let cfg = Config::default();
+        let row = failed_row(Path::new("bad.mp4"), 100, 5, "boom".into(), &cfg);
+        assert_eq!(row.row.status, FileStatus::DecodeFailed);
+        assert_eq!(row.row.size, 100);
+        assert!(row.samples.is_empty());
+        assert_eq!(row.audio.state, AudioState::Failed);
+    }
+
+    #[test]
+    fn a_file_without_audio_is_marked_no_audio() {
+        let fp = AudioFingerprint::no_audio(8.077);
+        assert_eq!(fp.state, AudioState::NoAudio);
+        assert!(fp.is_empty());
+    }
+}
