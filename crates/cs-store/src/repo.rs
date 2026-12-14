@@ -476,7 +476,12 @@ pub fn replace_pairs(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?;
         for p in pairs {
-            let segments = serde_json::to_vec(&p.segments).unwrap_or_default();
+            // A serialization failure must not be swallowed: writing an empty blob stores a
+            // pair whose shared intervals silently vanish, and every later read believes it.
+            let segments = serde_json::to_vec(&p.segments).map_err(|e| StoreError::Corrupt {
+                table: "pairs",
+                detail: e.to_string(),
+            })?;
             stmt.execute(params![
                 i64::try_from(p.a.0).unwrap_or(0),
                 i64::try_from(p.b.0).unwrap_or(0),

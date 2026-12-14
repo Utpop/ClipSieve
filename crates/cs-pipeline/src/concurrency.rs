@@ -149,11 +149,17 @@ fn run_group(
 ) {
     // A tiny work queue keeps the workers busy without spawning one thread per
     // file: on a library of thousands of files that would be thousands of stacks.
+    if files.is_empty() {
+        return;
+    }
     let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // The file list is shared rather than cloned per worker: a group of ten thousand files
+    // with six workers copied the whole vector six times before the first decode.
+    let files = std::sync::Arc::new(files.to_vec());
     let mut handles = Vec::with_capacity(workers);
-    for _ in 0..workers.min(files.len().max(1)) {
+    for _ in 0..workers.min(files.len()) {
         let next = std::sync::Arc::clone(&next);
-        let files = files.to_vec();
+        let files = std::sync::Arc::clone(&files);
         let tools = tools.clone();
         let cfg = cfg.clone();
         let cancel = cancel.clone();

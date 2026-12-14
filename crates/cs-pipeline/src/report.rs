@@ -155,6 +155,8 @@ pub fn build_report(
                     }
                 })
                 .collect();
+            // Sorted on the source-first order, not on the rendered role name: comparing
+            // strings meant a rename in \`as_str\` would silently reorder every group.
             members.sort_by_key(|m| (m.role != "source", std::cmp::Reverse(m.duration_ms)));
             let reclaimable: u64 = members
                 .iter()

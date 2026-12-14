@@ -361,6 +361,11 @@ pub fn run_scan(
             report: report.clone(),
         },
     );
+    // A cancelled run is not a successful one: reporting Ok made the caller tell the user
+    // the scan finished while it had stopped halfway.
+    if cancel.is_cancelled() {
+        return Err(PipelineError::Cancelled);
+    }
     Ok(report)
 }
 

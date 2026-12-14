@@ -104,6 +104,9 @@ pub fn dense_scan_args(
     max_frames: usize,
     threads: usize,
 ) -> Vec<std::ffi::OsString> {
+    // A non positive interval would make \`fps=1/0\` and ffmpeg would reject the graph with
+    // a message about an invalid filter argument, so it is clamped here and validated
+    // where the configuration is read.
     let interval = if interval_secs > 0.0 {
         interval_secs
     } else {
@@ -204,7 +207,7 @@ pub fn preview_rgb_args(
     threads: usize,
 ) -> Vec<std::ffi::OsString> {
     let filter = format!(
-        "scale={width}:{height}:force_original_aspect_ratio=decrease,         pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black"
+        "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black"
     );
     let mut args = base(threads);
     args.push("-ss".into());
@@ -231,7 +234,7 @@ pub fn preview_rgb_args(
 #[must_use]
 pub fn thumbnail_args(path: &Path, ts_ms: u64, width: u32, height: u32) -> Vec<std::ffi::OsString> {
     let filter = format!(
-        "scale={width}:{height}:force_original_aspect_ratio=decrease,         pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black"
+        "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black"
     );
     vec![
         "-hide_banner".into(),
