@@ -11,17 +11,6 @@
 
 结果落进 SQLite，GUI 与命令行共享同一份数据。
 
-## 下载与运行
-
-发布包在 [EXE/](EXE) 之外的 release 页：一个 `ClipSieve.exe` 加一份使用说明，不内置
-ffmpeg、ONNX Runtime 和模型。第一次启动后在「设置 → 外部组件」依次点三下，程序会自己
-下载、解压、写配置。已经装了 ffmpeg 6.0+ 的机器会自动从 PATH 找到它。
-
-> Windows 上启动会弹一次 UAC。数据目录在 `%LOCALAPPDATA%\ClipSieve`，窗口每次改动都要
-> 原子替换 `session.json` 与数据库；不提权时这一步会被扫描器或备份工具挡住，报
-> `Access is denied (os error 5)`，表现是「改了页面，重启后没记住」。拒绝提权程序照常
-> 运行，只是保存可能失败。
-
 ## 命令
 
 ```bash
