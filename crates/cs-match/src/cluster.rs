@@ -154,7 +154,7 @@ pub fn cluster(pairs: &[PairMatch], files: &[FileFacts], cfg: &ClusterConfig) ->
         // The group is a containment whenever any of its pairs is one: a source
         // with full copies and excerpts is still, first and foremost, the file the
         // excerpts were cut from.
-        let kind = dominant_kind(&pruned, &ordered, &durations);
+        let kind = dominant_kind(&pruned, &ordered);
         let group_members = pruned
             .iter()
             .map(|id| GroupMember {
@@ -264,17 +264,7 @@ fn role_of(id: FileId, source: FileId, durations: &HashMap<FileId, u64>) -> Memb
     }
 }
 
-fn dominant_kind(
-    members: &[FileId],
-    pairs: &[PairMatch],
-    durations: &HashMap<FileId, u64>,
-) -> RelationKind {
-    let source = members
-        .iter()
-        .max_by_key(|id| durations.get(id).copied().unwrap_or(0))
-        .copied()
-        .unwrap_or(FileId(0));
-    let _ = source;
+fn dominant_kind(members: &[FileId], pairs: &[PairMatch]) -> RelationKind {
     let mut counts: HashMap<RelationKind, usize> = HashMap::new();
     for pair in pairs {
         let both_members = members.contains(&pair.a) && members.contains(&pair.b);

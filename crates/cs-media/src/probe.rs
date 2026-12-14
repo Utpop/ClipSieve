@@ -100,6 +100,22 @@ pub fn parse_probe_json(text: &str, path: &Path) -> Result<cs_core::MediaInfo, M
         .iter()
         .any(|s| s.get("codec_type").and_then(Value::as_str) == Some("audio"));
 
+    // A rotated phone capture stores a landscape frame plus a display matrix; reporting the
+    // stored dimensions tells the user 1920x1080 for a portrait video they shot as 1080x1920.
+    let rotated = video
+        .get("side_data_list")
+        .and_then(Value::as_array)
+        .and_then(|list| {
+            list.iter()
+                .find_map(|d| d.get("rotation").and_then(Value::as_i64))
+        })
+        .is_some_and(|r| r % 180 != 0);
+    let (width, height) = if rotated {
+        (height, width)
+    } else {
+        (width, height)
+    };
+
     if width == 0 || height == 0 {
         return Err(MediaError::Probe {
             path: path.to_path_buf(),
@@ -137,7 +153,10 @@ pub fn parse_rate(text: &str) -> Option<f64> {
         return None;
     }
     let rate = num / den;
-    if (1.0..=240.0).contains(&rate) {
+    // High frame rate material exists well above 240 fps (240 Hz gaming captures,
+    // slow motion plates). The upper bound only exists to reject nonsense such as a
+    // stream reporting 100000/1, so it sits far above any real rate.
+    if (1.0..=1000.0).contains(&rate) {
         Some(rate)
     } else {
         None
@@ -203,6 +222,30 @@ mod tests {
     #[test]
     fn rejects_malformed_json() {
         assert!(parse_probe_json("not json", Path::new("z.mp4")).is_err());
+    }
+
+    #[test]
+    fn a_rotated_capture_reports_portrait_dimensions() {
+        // A phone recording stores landscape pixels plus a rotation in the side data list;
+        // the displayed size is what the user recognises.
+        let doc = r#"{"streams":[{"codec_type":"video","width":1920,"height":1080,
+            "side_data_list":[{"rotation":-90}]}],"format":{"duration":"10.0"}}"#;
+        let info = parse_probe_json(doc, Path::new("portrait.mp4")).unwrap();
+        assert_eq!((info.width, info.height), (1080, 1920));
+    }
+
+    #[test]
+    fn a_half_turn_keeps_the_stored_dimensions() {
+        let doc = r#"{"streams":[{"codec_type":"video","width":1920,"height":1080,
+            "side_data_list":[{"rotation":180}]}],"format":{"duration":"10.0"}}"#;
+        let info = parse_probe_json(doc, Path::new("flipped.mp4")).unwrap();
+        assert_eq!((info.width, info.height), (1920, 1080));
+    }
+
+    #[test]
+    fn high_frame_rate_material_keeps_its_rate() {
+        assert!((parse_rate("300/1").unwrap() - 300.0).abs() < 1e-9);
+        assert_eq!(parse_rate("100000/1"), None, "nonsense is still rejected");
     }
 
     #[test]

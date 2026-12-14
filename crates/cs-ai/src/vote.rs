@@ -345,7 +345,6 @@ pub fn match_timeline_parts(
     let mut segments = cs_core::types::merge_ranges(segments);
     if let Some(first) = segments.first() {
         let limit = first.start_ms.saturating_add(clip_duration);
-        let last = segments.len();
         // Every segment is clamped against the same limit, not just the first one:
         // clamping only the first left later segments untouched, so a ninety second
         // clip still reported a hundred and thirty seconds of shared material.
@@ -359,7 +358,6 @@ pub fn match_timeline_parts(
             }
         }
         segments.retain(|r| r.end_ms > r.start_ms);
-        let _ = last;
     }
     if segments.is_empty() {
         return None;

@@ -249,14 +249,15 @@ fn audio_pairs(
             .iter()
             .zip(clip_ranges.iter())
             .max_by_key(|(s, _)| s.len_ms());
-        let (offset, clip_start) = match pick {
-            Some((s, c)) => (s.start_ms.saturating_sub(c.start_ms), c.start_ms),
-            None => (0, 0),
+        // Source start minus clip start: the two timelines have different origins, so the
+        // source position on its own is not the offset. A clip cut at ninety seconds was
+        // reported at ninety four for exactly that reason.
+        let offset = match pick {
+            Some((s, c)) => s.start_ms.saturating_sub(c.start_ms),
+            None => 0,
         };
-        let _ = clip;
         let segments = src_ranges;
         let longer_shared = segments.iter().map(TimeRange::len_ms).sum::<u64>();
-        let _ = clip_start;
         let kind = if longer_shared * 100 >= source.duration_ms * 95 {
             RelationKind::SameContent
         } else {
