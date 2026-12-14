@@ -376,6 +376,12 @@ pub struct LibraryView {
     pub total_pairs: usize,
     /// Bytes that deleting every copy would free.
     pub reclaimable_bytes: u64,
+    /// Groups that belong on the duplicate page.
+    ///
+    /// Computed once when the projection is built. Deriving it on demand rebuilt a
+    /// `HashSet` of every pair and walked every group on each repaint, which put tens of
+    /// thousands of hashes on the frame path of a large library.
+    duplicate_groups: Vec<u32>,
 }
 
 impl LibraryView {
@@ -491,14 +497,17 @@ impl LibraryView {
             );
         }
 
-        Self {
+        let mut view = Self {
             total_files: files.len(),
             total_pairs: pairs.len(),
             files,
             groups,
             pairs,
             reclaimable_bytes: reclaimable_total,
-        }
+            duplicate_groups: Vec::new(),
+        };
+        view.duplicate_groups = view.compute_duplicate_groups();
+        view
     }
 
     /// True when there is nothing to show.
@@ -550,7 +559,7 @@ impl LibraryView {
     /// would hide the copies entirely, so the pairs are consulted instead: a group
     /// belongs on the duplicate page when any two of its members are full length
     /// copies of each other.
-    fn duplicate_groups(&self) -> Vec<&GroupView> {
+    fn compute_duplicate_groups(&self) -> Vec<u32> {
         let dup: HashSet<(FileId, FileId)> = self
             .pairs
             .iter()
@@ -570,11 +579,18 @@ impl LibraryView {
                         .any(|b| dup.contains(&((*a).min(*b), (*a).max(*b))))
                 })
             })
+            .map(|g| g.id)
             .collect()
     }
 
+    /// Groups that belong on the duplicate page, in group order.
+    #[must_use]
+    pub fn duplicate_group_ids(&self) -> &[u32] {
+        &self.duplicate_groups
+    }
+
     fn duplicate_group_count(&self) -> usize {
-        self.duplicate_groups().len()
+        self.duplicate_groups.len()
     }
 
     /// Files on a page, filtered, as a flat list.
@@ -595,7 +611,12 @@ impl LibraryView {
     pub fn groups_for(&self, page: Page, filter: &Filter, sort: SortKey) -> Vec<GroupView> {
         let kinds = page.kinds();
         let selected: Vec<&GroupView> = if page == Page::Duplicates {
-            self.duplicate_groups()
+            // The list is computed once at build time; deriving it here rebuilt a
+            // HashSet of every pair on each repaint.
+            self.duplicate_groups
+                .iter()
+                .filter_map(|id| self.groups.get(id))
+                .collect()
         } else {
             self.groups
                 .values()
@@ -873,6 +894,31 @@ mod tests {
         }
     }
 
+    fn member(id: u64, secs: u64, role: MemberRole) -> MemberView {
+        MemberView {
+            entry: entry(id, &format!("f{id}.mp4"), secs, secs * 1_000_000),
+            role,
+            offset_ms: None,
+            shared: Vec::new(),
+            score: 0.9,
+        }
+    }
+
+    fn pair(a: u64, b: u64, kind: RelationKind) -> PairView {
+        PairView {
+            a: FileId(a),
+            b: FileId(b),
+            kind,
+            clip_is: Side::B,
+            offset_ms: 0,
+            segments: vec![TimeRange::new(0, 1000)],
+            visual_score: 0.9,
+            audio_score: None,
+            ai_score: None,
+            algorithms: cs_core::AlgorithmFlags::PDQ,
+        }
+    }
+
     #[test]
     fn clock_formatting_drops_empty_hours() {
         assert_eq!(format_clock(0), "0:00");
@@ -934,6 +980,49 @@ mod tests {
         assert!(f.accepts_row(&e));
         e.stat.words = 0;
         assert!(!f.accepts_row(&e));
+    }
+
+    #[test]
+    fn duplicate_groups_are_selected_once_from_the_cached_ids() {
+        // The page used to rebuild the duplicate set on every repaint. The cached list
+        // must still hold exactly the groups whose pairs are full length duplicates, and
+        // `groups_for` must read it rather than recomputing.
+        let mut groups: BTreeMap<u32, GroupView> = BTreeMap::new();
+        let clip = GroupView {
+            id: 1,
+            kind: RelationKind::SubClip,
+            source: FileId(1),
+            members: vec![
+                member(1, 600, MemberRole::Source),
+                member(2, 30, MemberRole::Clip),
+            ],
+            reclaimable_bytes: 0,
+            expanded: false,
+        };
+        let copy = GroupView {
+            id: 2,
+            kind: RelationKind::SameContent,
+            source: FileId(3),
+            members: vec![
+                member(3, 600, MemberRole::Source),
+                member(4, 600, MemberRole::Copy),
+            ],
+            reclaimable_bytes: 0,
+            expanded: false,
+        };
+        groups.insert(1, clip);
+        groups.insert(2, copy);
+        let view = LibraryView {
+            groups,
+            pairs: vec![pair(3, 4, RelationKind::SameContent)],
+            ..LibraryView::default()
+        };
+        let mut view = view;
+        view.duplicate_groups = view.compute_duplicate_groups();
+        assert_eq!(view.duplicate_group_ids(), &[2]);
+        let listed = view.groups_for(Page::Duplicates, &Filter::default(), SortKey::Duration);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, 2);
     }
 
     #[test]

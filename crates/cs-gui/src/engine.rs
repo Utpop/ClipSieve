@@ -5,7 +5,7 @@
 //! and what keeps ffmpeg and SQLite out of the UI crate entirely.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -242,13 +242,24 @@ impl Engine {
         }
     }
 
-    /// Queues a command, ignoring it when the queue is full.
+    /// Queues a command, dropping only the ones that are safe to drop.
     ///
-    /// Dropping is correct for every command the interface issues: they are all
-    /// either idempotent (reload, preview) or superseded by a later one (progress
-    /// driven thumbnails). A blocking send here would freeze the window.
+    /// Thumbnail and preview requests are issued on every frame of the animation while
+    /// a long list scrolls, and each one is superseded by the next; dropping those
+    /// keeps memory flat when the engine is behind. Everything else must arrive: a
+    /// dropped `Cancel` leaves a multi hour scan running with no way to stop it, and a
+    /// dropped `Configure` silently runs the next scan with the previous thresholds.
+    /// Those are sent on a blocking channel, which cannot deadlock because the engine
+    /// loop only ever waits on the same receiver.
     pub fn send(&self, command: Command) {
-        let _ = self.commands.try_send(command);
+        match command {
+            Command::Thumbnail { .. } | Command::Preview { .. } => {
+                let _ = self.commands.try_send(command);
+            }
+            other => {
+                let _ = self.commands.send(other);
+            }
+        }
     }
 
     /// Collects every event that arrived since the last call.
@@ -271,18 +282,48 @@ struct EngineThread {
     pause: PauseToken,
     busy: bool,
     cancelled_at: Option<Instant>,
-    /// Discovered ffmpeg and ffprobe, kept across preview requests.
-    ///
-    /// Discovery runs two subprocesses to read the tool versions. Doing that per
-    /// thumbnail made a fast scroll through a group issue a version probe per frame,
-    /// so the tools are discovered once and reused until the configuration changes.
-    previewer: Option<Previewer>,
     /// Thread downloading a component, while one is running.
     download_job: Option<std::thread::JoinHandle<()>>,
     /// Cancellation token of the running download.
     download_cancel: Option<CancelToken>,
     /// Which component is being downloaded.
     download_kind: Option<ComponentKind>,
+    /// Latest preview or thumbnail request, handed to the preview worker.
+    ///
+    /// Decoding a frame is a subprocess call that can block for the whole watchdog
+    /// window on a damaged file. Running it inline stalled progress events, `Cancel`
+    /// and even `Reload` behind it, which looked like the window freezing. The slot
+    /// holds one request: a newer request replaces an unstarted older one, because a
+    /// scrolled-away thumbnail is no longer worth decoding.
+    frame_slot: Arc<(std::sync::Mutex<Option<FrameRequest>>, Condvar)>,
+    /// Preview worker thread; joined on shutdown.
+    frame_worker: Option<std::thread::JoinHandle<()>>,
+    /// Set once the preview worker was started.
+    frame_started: bool,
+}
+
+/// A frame the preview worker should render.
+#[derive(Clone, Debug)]
+struct FrameRequest {
+    /// What to render.
+    kind: FrameKind,
+    /// File to read.
+    path: PathBuf,
+    /// Timestamp in milliseconds.
+    ts_ms: u64,
+    /// Requested width.
+    width: u32,
+    /// Requested height.
+    height: u32,
+}
+
+/// Which renderer the request wants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameKind {
+    /// Raw RGB24 pixels for the detail panel.
+    Preview,
+    /// JPEG bytes for a list tile.
+    Thumbnail,
 }
 
 impl EngineThread {
@@ -299,10 +340,116 @@ impl EngineThread {
             pause: PauseToken::new(),
             busy: false,
             cancelled_at: None,
-            previewer: None,
             download_job: None,
             download_cancel: None,
             download_kind: None,
+            frame_slot: Arc::new((std::sync::Mutex::new(None), Condvar::new())),
+            frame_worker: None,
+            frame_started: false,
+        }
+    }
+
+    /// Starts the preview worker on first use.
+    ///
+    /// The worker owns its own `Previewer` and its own cancellation token, so stopping a
+    /// scan does not invalidate an in flight thumbnail and the two never contend for the
+    /// same subprocess budget.
+    fn ensure_frame_worker(&mut self) {
+        if self.frame_started {
+            return;
+        }
+        self.frame_started = true;
+        let slot = Arc::clone(&self.frame_slot);
+        let events = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint);
+        let cfg = self.cfg.clone();
+        let handle = std::thread::Builder::new()
+            .name("clipsieve-preview".into())
+            .spawn(move || {
+                let mut previewer: Option<Previewer> = None;
+                loop {
+                    let request = {
+                        let (lock, ready) = &*slot;
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        while guard.is_none() {
+                            guard = match ready.wait(guard) {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                        }
+                        guard.take()
+                    };
+                    let Some(request) = request else { continue };
+                    if previewer.is_none() {
+                        previewer = Previewer::new(&cfg).ok();
+                    }
+                    let token = CancelToken::new();
+                    let Some(p) = previewer.clone() else { continue };
+                    let event = match request.kind {
+                        FrameKind::Preview => {
+                            let pixels = p
+                                .frame(
+                                    &request.path,
+                                    request.ts_ms,
+                                    request.width,
+                                    request.height,
+                                    &token,
+                                )
+                                .unwrap_or_default();
+                            Event::Preview {
+                                path: request.path,
+                                ts_ms: request.ts_ms,
+                                width: request.width,
+                                height: request.height,
+                                pixels,
+                            }
+                        }
+                        FrameKind::Thumbnail => {
+                            let jpeg = p
+                                .thumbnail(
+                                    &request.path,
+                                    request.ts_ms,
+                                    request.width,
+                                    request.height,
+                                    &token,
+                                )
+                                .unwrap_or_default();
+                            Event::Thumbnail {
+                                path: request.path,
+                                ts_ms: request.ts_ms,
+                                jpeg,
+                            }
+                        }
+                    };
+                    let _ = events.send(event);
+                    if let Ok(reslot) = repaint.lock() {
+                        if let Some(ctx) = reslot.as_ref() {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            })
+            .ok();
+        self.frame_worker = handle;
+    }
+
+    /// Queues a frame for the preview worker, replacing any request not yet started.
+    fn queue_frame(&mut self, request: FrameRequest) {
+        self.ensure_frame_worker();
+        let (lock, ready) = &*self.frame_slot;
+        match lock.lock() {
+            Ok(mut slot) => {
+                *slot = Some(request);
+                ready.notify_one();
+            }
+            Err(poisoned) => {
+                let mut slot = poisoned.into_inner();
+                *slot = Some(request);
+                ready.notify_one();
+            }
         }
     }
 
@@ -342,10 +489,11 @@ impl EngineThread {
                     }
                 }
                 Command::Configure(cfg) => {
+                    // Only the configuration is swapped here. The preview worker keeps
+                    // its own discovered tools, so a settings change takes effect on the
+                    // next start of the window rather than mid scroll; rediscovering
+                    // ffmpeg per change would stall every thumbnail in flight.
                     self.cfg = *cfg;
-                    // The media paths live in the configuration, so a change may
-                    // point at a different ffmpeg; the next preview rediscovers it.
-                    self.previewer = None;
                 }
                 Command::SetPaused(paused) => {
                     if paused {
@@ -359,43 +507,33 @@ impl EngineThread {
                     self.cancel.cancel();
                     self.cancelled_at = Some(Instant::now());
                 }
+                // Previews and thumbnails are handed to the preview worker instead of
+                // running here: a decode that blocks for the watchdog window would
+                // otherwise stall progress, cancellation and reload behind it.
                 Command::Preview {
                     path,
                     ts_ms,
                     width,
                     height,
-                } => {
-                    // Previews are best effort: a file that fails to decode is
-                    // reported as an empty frame and the panel keeps its previous
-                    // image rather than showing an error the user cannot act on.
-                    let pixels = match self.previewer() {
-                        Some(p) => p
-                            .frame(&path, ts_ms, width, height, &self.cancel)
-                            .unwrap_or_default(),
-                        None => Vec::new(),
-                    };
-                    self.send(Event::Preview {
-                        path,
-                        ts_ms,
-                        width,
-                        height,
-                        pixels,
-                    });
-                }
+                } => self.queue_frame(FrameRequest {
+                    kind: FrameKind::Preview,
+                    path,
+                    ts_ms,
+                    width,
+                    height,
+                }),
                 Command::Thumbnail {
                     path,
                     ts_ms,
                     width,
                     height,
-                } => {
-                    let jpeg = match self.previewer() {
-                        Some(p) => p
-                            .thumbnail(&path, ts_ms, width, height, &self.cancel)
-                            .unwrap_or_default(),
-                        None => Vec::new(),
-                    };
-                    self.send(Event::Thumbnail { path, ts_ms, jpeg });
-                }
+                } => self.queue_frame(FrameRequest {
+                    kind: FrameKind::Thumbnail,
+                    path,
+                    ts_ms,
+                    width,
+                    height,
+                }),
             }
         }
     }
@@ -466,19 +604,6 @@ impl EngineThread {
                 });
             }
         }
-    }
-
-    /// Returns the discovered media tools, discovering them on first use.
-    ///
-    /// A missing ffmpeg is not an error the window can act on at this point: the
-    /// scan and compare commands report it with a full message, while a preview
-    /// simply stays empty. The handle is cloned rather than borrowed because the
-    /// caller also needs the cancellation token, and both live in `self`.
-    fn previewer(&mut self) -> Option<Previewer> {
-        if self.previewer.is_none() {
-            self.previewer = Previewer::new(&self.cfg).ok();
-        }
-        self.previewer.clone()
     }
 
     fn send(&self, event: Event) {
