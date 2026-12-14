@@ -360,8 +360,10 @@ fn download_bytes(
     cancel: &CancelToken,
     progress: &mut impl FnMut(DownloadProgress),
 ) -> Result<Vec<u8>, PipelineError> {
+    // The partial file is kept on purpose: the archives are tens of megabytes and a dropped
+    // connection halfway through used to restart them from zero. The partial file survives inside
+    // `download_file`, which resumes with a Range request.
     let temp = std::env::temp_dir().join(format!("clipsieve-{name}.zip"));
-    let _ = std::fs::remove_file(&temp);
     let result = download_file(client, url, &temp, cancel, progress);
     let bytes = match result {
         Ok(_) => std::fs::read(&temp).map_err(PipelineError::Io),
@@ -399,8 +401,24 @@ fn extract_from_zip(
             if let Some(parent) = destination.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            // A declared size far above anything this build installs means the archive is
+            // not what it claims to be; extracting it would fill the disk.
+            const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+            if entry.size() > MAX_ENTRY_BYTES {
+                return Err(PipelineError::Download(format!(
+                    "{base} is {} bytes, above the {MAX_ENTRY_BYTES} byte limit",
+                    entry.size()
+                )));
+            }
             let mut out = File::create(destination)?;
-            std::io::copy(&mut entry, &mut out)?;
+            // The copy is bounded rather than trusted: a lying header must not be able to
+            // write past the limit either.
+            let written = std::io::copy(&mut entry.by_ref().take(MAX_ENTRY_BYTES), &mut out)?;
+            if written == MAX_ENTRY_BYTES {
+                return Err(PipelineError::Download(format!(
+                    "{base} exceeds the {MAX_ENTRY_BYTES} byte limit"
+                )));
+            }
             out.flush()?;
             found = true;
             break;

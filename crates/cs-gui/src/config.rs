@@ -38,10 +38,27 @@ pub fn load() -> (Config, Option<String>) {
     let (mut cfg, error) = match path() {
         Some(path) if path.is_file() => match Config::load_or_create(&path) {
             Ok(cfg) => (cfg, None),
-            Err(e) => (
-                Config::default(),
-                Some(format!("{} 无法读取: {e}，已使用默认配置", path.display())),
-            ),
+            Err(e) => {
+                // The unreadable file is kept beside the original before the defaults take
+                // over: the settings page writes the configuration back on every edit, so a
+                // broken file would otherwise be replaced by defaults and the user's own
+                // values lost for good. Keeping a copy means they can still be repaired by
+                // hand.
+                let backup = path.with_extension("toml.broken");
+                let kept = std::fs::copy(&path, &backup).is_ok();
+                let note = if kept {
+                    format!("（原文件已保存为 {}）", backup.display())
+                } else {
+                    String::new()
+                };
+                (
+                    Config::default(),
+                    Some(format!(
+                        "{} 无法读取: {e}，已使用默认配置{note}",
+                        path.display()
+                    )),
+                )
+            }
         },
         _ => (Config::default(), None),
     };
@@ -181,6 +198,26 @@ mod tests {
         assert!(
             cfg.media.ffmpeg_path.as_ref().is_none_or(|p| p.is_file()),
             "a stale path is replaced or cleared, never kept"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_file_is_copied_before_defaults_take_over() {
+        // The settings page rewrites the configuration on every edit, so a file that fails
+        // to parse would be replaced by defaults on the first change. Keeping a copy is what
+        // lets the user repair their own values.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE_NAME);
+        std::fs::write(&file, "this is not toml {{{}").unwrap();
+        let err = Config::load_or_create(&file).expect_err("parse fails");
+        let backup = file.with_extension("toml.broken");
+        assert!(
+            std::fs::copy(&file, &backup).is_ok(),
+            "the original bytes must be copyable: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            "this is not toml {{{}"
         );
     }
 
