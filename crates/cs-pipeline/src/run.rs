@@ -310,7 +310,10 @@ pub fn run_scan(
                     send(
                         tx,
                         RunEvent::FileStored {
-                            index: done - 1,
+                            // The worker's own plan position, not the completion count:
+                            // files finish out of order, so \`done - 1\` pointed at the
+                            // wrong slot whenever a slow file overtook a fast one.
+                            index: result.index,
                             total,
                             id,
                             path: result.path,

@@ -431,8 +431,17 @@ fn merge_segments(mut segments: Vec<Segment>, cfg: &AudioConfig) -> Vec<Segment>
                     && i64::from(seg.start_b) <= i64::from(last.end_b()) + tolerance;
                 if (offset_last - offset_new).abs() <= tolerance && contiguous {
                     let end = last.end_a().max(seg.end_a());
+                    // Length weighted mean: averaging two averages weights a ten word
+                    // fragment as heavily as a thousand word match, which drags the
+                    // reported similarity of a long merged segment towards noise.
+                    #[allow(clippy::cast_precision_loss)]
+                    let old_len = last.len as f32;
+                    #[allow(clippy::cast_precision_loss)]
+                    let new_len = seg.len as f32;
+                    let old_len = old_len.max(1.0);
+                    let new_len = new_len.max(1.0);
+                    last.sim = (last.sim * old_len + seg.sim * new_len) / (old_len + new_len);
                     last.len = end.saturating_sub(last.start_a);
-                    last.sim = (last.sim + seg.sim) / 2.0;
                     continue;
                 }
                 out.push(seg);

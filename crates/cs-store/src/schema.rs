@@ -175,13 +175,17 @@ pub fn migrate(conn: &Connection) -> Result<u32, StoreError> {
         "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
         [],
     )?;
-    let current: Option<String> = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'schema_version'",
-            [],
-            |row| row.get(0),
-        )
-        .ok();
+    // A missing row means a fresh database; any other error is a real failure and must
+    // not be mistaken for version zero, which would replay every migration.
+    let current: Option<String> = match conn.query_row(
+        "SELECT value FROM meta WHERE key = 'schema_version'",
+        [],
+        |row| row.get(0),
+    ) {
+        Ok(v) => Some(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(StoreError::Sqlite(e)),
+    };
     let version: u32 = current.and_then(|v| v.parse().ok()).unwrap_or(0);
 
     if version > CURRENT_VERSION {
@@ -191,6 +195,11 @@ pub fn migrate(conn: &Connection) -> Result<u32, StoreError> {
         });
     }
 
+    // The whole upgrade runs in one transaction. A migration that failed halfway used to
+    // leave the database with some of its statements applied and the version unchanged,
+    // so the next start replayed a migration whose `ALTER TABLE ADD COLUMN` then failed
+    // for good. With a transaction the failure rolls back and the retry is clean.
+    let tx = conn.unchecked_transaction()?;
     for (idx, sql) in MIGRATIONS.iter().enumerate() {
         let target = u32::try_from(idx + 1).unwrap_or(u32::MAX);
         if version >= target {
@@ -201,23 +210,24 @@ pub fn migrate(conn: &Connection) -> Result<u32, StoreError> {
             // IF NOT EXISTS semantics being unavailable in raw SQL, so the meta
             // table creation is done separately above.
             let body = sql.replacen("CREATE TABLE meta", "CREATE TABLE IF NOT EXISTS meta", 1);
-            conn.execute_batch(&body)?;
-        } else if idx == 1 && column_exists(conn, "groups", "kind")? {
+            tx.execute_batch(&body)?;
+        } else if idx == 1 && column_exists(&tx, "groups", "kind")? {
             // The column is already present: either a fresh database built from the
             // current version one script, which includes it, or a database that was
             // upgraded before. ADD COLUMN is not idempotent in SQLite, so the
             // migration is skipped rather than retried.
-        } else if idx == 2 && column_exists(conn, "groups", "seq")? {
+        } else if idx == 2 && column_exists(&tx, "groups", "seq")? {
             // Same reasoning as above for the insertion-order column.
         } else {
-            conn.execute_batch(sql)?;
+            tx.execute_batch(sql)?;
         }
-        conn.execute(
+        tx.execute(
             "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [target.to_string()],
         )?;
     }
+    tx.commit()?;
     Ok(CURRENT_VERSION)
 }
 

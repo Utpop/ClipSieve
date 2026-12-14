@@ -124,10 +124,18 @@ pub fn count_matches(
     let mut flipped = 0usize;
     let mut cropped = 0usize;
     let mut usable = 0usize;
-    for (sa, sb) in a.iter().zip(b.iter()) {
-        if !sa.is_usable(min_quality) || !sb.is_usable(min_quality) {
+    // Samples are paired by timestamp, not by index. The sampling grid is a fraction of
+    // each file's own duration, so a copy that lost a few seconds of head or tail lands
+    // its samples at different fractions: index pairing then compared frame one of one
+    // file with frame two of the other and the pair scored as unrelated.
+    let tolerance = pair_tolerance_ms(a, b);
+    for sa in a {
+        if !sa.is_usable(min_quality) {
             continue;
         }
+        let Some(sb) = nearest_sample(b, sa.ts_ms, tolerance, min_quality) else {
+            continue;
+        };
         usable += 1;
         if sa.phash.distance(&sb.phash) <= max_distance {
             normal += 1;
@@ -149,6 +157,54 @@ pub fn count_matches(
         flipped,
         cropped,
     }
+}
+
+/// Timestamp window a partner sample may sit in, given the two sampling grids.
+///
+/// The grid is spread over a fraction of each file's own duration, so the spacing between
+/// samples differs between two files of different length even when they show the same
+/// content. The window is half the larger spacing, which admits the true partner and
+/// excludes the neighbouring sample.
+fn pair_tolerance_ms(a: &[VisualSample], b: &[VisualSample]) -> u64 {
+    // A single sample side has no grid of its own, so the known spacing from the other
+    // side is used; only when both sides are single samples is the comparison permissive,
+    // because nothing describes the grid at all.
+    let spacing = |samples: &[VisualSample]| -> Option<u64> {
+        if samples.len() < 2 {
+            return None;
+        }
+        // The grid is uniform, so the first gap is representative.
+        let gap = samples[1].ts_ms.saturating_sub(samples[0].ts_ms);
+        Some(gap.max(1))
+    };
+    let known = [spacing(a), spacing(b)].into_iter().flatten().max();
+    match known {
+        Some(gap) => gap / 2 + 1,
+        None => u64::MAX / 4,
+    }
+}
+
+/// Nearest usable sample to a timestamp, within the tolerance.
+fn nearest_sample(
+    samples: &[VisualSample],
+    ts_ms: u64,
+    tolerance_ms: u64,
+    min_quality: u8,
+) -> Option<&VisualSample> {
+    let mut best: Option<(&VisualSample, u64)> = None;
+    for s in samples {
+        if !s.is_usable(min_quality) {
+            continue;
+        }
+        let delta = s.ts_ms.abs_diff(ts_ms);
+        if delta > tolerance_ms {
+            continue;
+        }
+        if best.is_none_or(|(_, d)| delta < d) {
+            best = Some((s, delta));
+        }
+    }
+    best.map(|(s, _)| s)
 }
 
 /// Agreement counts between two visual sample lists.
@@ -231,6 +287,51 @@ mod tests {
         assert_eq!(c.usable, 1);
         assert_eq!(c.best(), 1);
         assert!((c.share() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn samples_are_paired_by_timestamp_not_by_index() {
+        // A copy that lost a few seconds at the start has its sample grid shifted: the
+        // same frames land at slightly different fractions of the duration. Index pairing
+        // compared different frames and scored the pair as unrelated.
+        let cfg = VisualConfig::default();
+        let f = gray(|x, y| u8::try_from((x * 8 + y * 3) % 256).unwrap());
+        let (h, q) = pdq_from_gray32(&f);
+        let sample = |ts: u64| VisualSample {
+            ts_ms: ts,
+            phash: h,
+            phash_flipped: h,
+            phash_cropped: None,
+            border: None,
+            quality: q,
+        };
+        let a: Vec<VisualSample> = vec![sample(5_000), sample(25_000), sample(45_000)];
+        let b: Vec<VisualSample> = vec![sample(7_000), sample(27_000), sample(47_000)];
+        let counts = count_matches(&a, &b, cfg.pdq_min_quality, 24, true, true);
+        assert_eq!(
+            counts.usable, 3,
+            "every sample must find its shifted partner"
+        );
+        assert_eq!(counts.best(), 3);
+        assert!(counts.passes(0.6));
+    }
+
+    #[test]
+    fn a_sample_far_from_any_partner_is_not_counted() {
+        let f = gray(|x, y| u8::try_from((x * 8 + y * 3) % 256).unwrap());
+        let (h, q) = pdq_from_gray32(&f);
+        let sample = |ts: u64| VisualSample {
+            ts_ms: ts,
+            phash: h,
+            phash_flipped: h,
+            phash_cropped: None,
+            border: None,
+            quality: q,
+        };
+        let a = vec![sample(1_000), sample(90_000)];
+        let b = vec![sample(1_000)];
+        let counts = count_matches(&a, &b, 0, 24, false, false);
+        assert_eq!(counts.usable, 1, "the distant sample has no partner");
     }
 
     #[test]
