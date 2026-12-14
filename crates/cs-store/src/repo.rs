@@ -768,6 +768,37 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_key_round_trips_and_clearing_drops_results() {
+        // The key row is what makes a threshold change discard stale verdicts; if it were
+        // never read back the whole invalidation would be a no-op.
+        let mut conn = open_memory().unwrap();
+        assert!(stored_settings_key(&conn).unwrap().is_none());
+        remember_settings_key(&conn, "settings-a").unwrap();
+        assert_eq!(
+            stored_settings_key(&conn).unwrap().as_deref(),
+            Some("settings-a")
+        );
+
+        for name in ["a.mp4", "b.mp4"] {
+            upsert_file(&conn, &row(name, 1)).unwrap();
+        }
+        let p = PairMatch {
+            a: FileId(1),
+            b: FileId(2),
+            kind: RelationKind::SubClip,
+            clip_is: Side::B,
+            offset_ms: 1,
+            segments: vec![TimeRange::new(0, 1000)],
+            evidence: cs_core::MatchEvidence::default(),
+        };
+        replace_pairs(&mut conn, std::slice::from_ref(&p), "settings-a").unwrap();
+        assert_eq!(list_pairs(&conn).unwrap().len(), 1);
+        clear_results(&mut conn).unwrap();
+        assert!(list_pairs(&conn).unwrap().is_empty());
+        assert!(list_groups(&conn).unwrap().is_empty());
+    }
+
+    #[test]
     fn list_files_is_ordered() {
         let conn = open_memory().unwrap();
         upsert_file(&conn, &row("b.mp4", 1)).unwrap();

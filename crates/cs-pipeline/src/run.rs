@@ -830,6 +830,46 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_setting_discards_stored_results_before_comparing() {
+        // The pairs table records which settings produced it. A comparison that runs under
+        // different thresholds must not leave the old rows in place, because the window then
+        // shows verdicts that the current configuration would not make.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_at(&dir.path().join("stale.db"));
+        let mut conn = open_database(&cfg, None).unwrap();
+        let current = cs_store::settings_key(&cfg);
+        let id_a = cs_store::upsert_file(&conn, &row("a.mp4")).unwrap();
+        let mut row_b = row("b.mp4");
+        row_b.path = PathBuf::from("b.mp4");
+        let id_b = cs_store::upsert_file(&conn, &row_b).unwrap();
+        let stale = pair(id_a, id_b);
+        cs_store::replace_pairs(&mut conn, std::slice::from_ref(&stale), "an-older-key").unwrap();
+        cs_store::replace_groups(&mut conn, &[group(1, &[id_a, id_b])]).unwrap();
+        cs_store::remember_settings_key(&conn, "an-older-key").unwrap();
+        drop(conn);
+
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        // The comparison itself may find nothing (these rows carry no fingerprints), but the
+        // stale rows must be gone either way.
+        let _ = run_compare(&cfg, &tx, &CancelToken::new());
+        let lib = load_library(&cfg).unwrap();
+        assert!(
+            lib.pairs.is_empty(),
+            "stale pairs must be discarded, found {:?}",
+            lib.pairs
+        );
+        // The recorded key is the read side of the mechanism: it is only written after a
+        // successful comparison, so seeing the current key proves the compare ran under it
+        // rather than bailing out before the comparison.
+        let conn = open_database(&cfg, None).unwrap();
+        assert_eq!(
+            cs_store::stored_settings_key(&conn).unwrap().as_deref(),
+            Some(current.as_str()),
+            "the comparison must record the settings it produced"
+        );
+    }
+
+    #[test]
     fn forgetting_a_file_keeps_the_unrelated_results() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = cfg_at(&dir.path().join("test.db"));
