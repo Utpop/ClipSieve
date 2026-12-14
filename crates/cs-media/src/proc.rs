@@ -39,6 +39,12 @@ pub struct SpawnSpec {
     pub label: String,
     /// Maximum time the child may stay silent before it is killed.
     pub window: Duration,
+    /// Maximum bytes of stdout a capture may collect before it is aborted.
+    ///
+    /// A malformed container can make ffprobe or ffmpeg emit far more than a caller
+    /// expects; without a bound the capture buffers all of it while the watchdog only
+    /// watches the clock.
+    pub max_out_bytes: usize,
 }
 
 impl SpawnSpec {
@@ -49,7 +55,14 @@ impl SpawnSpec {
             args,
             label: label.into(),
             window: Duration::from_secs(120),
+            max_out_bytes: 64 * 1024 * 1024,
         }
+    }
+
+    /// Overrides the stdout collection limit.
+    pub fn with_max_out_bytes(mut self, bytes: usize) -> Self {
+        self.max_out_bytes = bytes;
+        self
     }
 
     /// Overrides the watchdog window.
@@ -143,7 +156,11 @@ pub fn run_streaming(
         .take()
         .ok_or_else(|| MediaError::Io(std::io::Error::other("missing stderr")))?;
 
-    let (tx, rx) = mpsc::channel::<std::io::Result<Vec<u8>>>();
+    // A bounded channel is what applies back pressure to ffmpeg. The reader thread
+    // blocks once the buffer is full, the pipe fills, and ffmpeg slows down; with an
+    // unbounded channel a slow consumer (the audio path runs an FFT per chunk) let two
+    // hours of PCM pile up in memory instead.
+    let (tx, rx) = mpsc::sync_channel::<std::io::Result<Vec<u8>>>(8);
     let reader = std::thread::spawn(move || {
         let mut stdout = stdout;
         let mut buf = vec![0u8; 65_536];
@@ -242,11 +259,30 @@ pub fn run_capture(spec: &SpawnSpec, cancel: &CancelToken) -> Result<Output, Med
         let _ = stderr.read_to_string(&mut text);
         text
     });
+    // The reading thread enforces the limit itself: it is the only place that sees the
+    // bytes before they are buffered, and returning a flag lets the caller report the
+    // overflow as a decoding failure instead of a truncated success.
+    let limit = spec.max_out_bytes;
+    let (out_tx, out_rx) = mpsc::sync_channel::<(Vec<u8>, bool)>(1);
     let out_thread = std::thread::spawn(move || {
         let mut stdout = stdout;
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
+        let mut buf = Vec::with_capacity(64 * 1024);
+        let mut chunk = [0u8; 64 * 1024];
+        let mut overflow = false;
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len() + n > limit {
+                        overflow = true;
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = out_tx.send((buf, overflow));
     });
 
     let mut failure: Option<MediaError> = None;
@@ -270,9 +306,17 @@ pub fn run_capture(spec: &SpawnSpec, cancel: &CancelToken) -> Result<Output, Med
     }
 
     let status = child.wait().map_err(MediaError::Io)?;
-    let stdout = out_thread.join().unwrap_or_default();
+    let (stdout, overflow) = out_rx.recv().unwrap_or_default();
+    let _ = out_thread.join();
     let stderr = err_thread.join().unwrap_or_default();
 
+    if overflow {
+        return Err(MediaError::Exit {
+            program: spec.label.clone(),
+            code: status.code(),
+            stderr: format!("standard output exceeded {} bytes", spec.max_out_bytes),
+        });
+    }
     if let Some(err) = failure {
         return Err(err);
     }
@@ -308,6 +352,31 @@ mod tests {
             watchdog_window(Duration::from_secs(4000), 60, 360),
             Duration::from_secs(360)
         );
+    }
+
+    #[test]
+    fn a_capture_over_the_limit_is_reported_as_a_failure() {
+        // `cmd /c` is the cheapest way to produce an unbounded stream on Windows; on
+        // other platforms `true` cannot overflow, so the test asserts the limit path
+        // only where it can be exercised.
+        #[cfg(windows)]
+        {
+            let spec = SpawnSpec::new(
+                PathBuf::from("cmd"),
+                vec![
+                    std::ffi::OsString::from("/c"),
+                    std::ffi::OsString::from("for /l %i in (1,1,200) do @echo 1234567890"),
+                ],
+                "cmd",
+            )
+            .with_window(Duration::from_secs(10))
+            .with_max_out_bytes(64);
+            let out = run_capture(&spec, &CancelToken::new());
+            assert!(
+                out.is_err(),
+                "a capture above the limit must not be returned as success"
+            );
+        }
     }
 
     #[test]

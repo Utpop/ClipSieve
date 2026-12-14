@@ -79,7 +79,19 @@ pub fn walk(
     mut on_error: impl FnMut(&Path, &std::io::Error),
 ) -> Vec<WalkedFile> {
     let mut out = Vec::new();
+    // Files are deduplicated by their absolute path: canonicalising every entry costs
+    // one syscall per file, which on a hundred thousand file library is a measurable
+    // share of the walk. Only followed links are canonicalised, because those are the
+    // ones that can alias a path that was already seen.
     let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    if opts.follow_links {
+        for root in &opts.roots {
+            if let Ok(canonical) = root.canonicalize() {
+                visited.insert(canonical);
+            }
+        }
+    }
     for root in &opts.roots {
         let mut stack = vec![root.clone()];
         while let Some(dir) = stack.pop() {
@@ -102,8 +114,24 @@ pub fn walk(
                     }
                 };
                 let path = entry.path();
+                // `DirEntry::metadata` reports the link itself, so a symbolic link or a
+                // Windows junction to a folder looked like neither a file nor a
+                // directory and was silently dropped even with `follow_links` set. The
+                // follow flag decides whether the target's metadata is used.
                 let meta = match entry.metadata() {
-                    Ok(m) => m,
+                    Ok(m) if !m.is_symlink() => m,
+                    Ok(_link) => {
+                        if !opts.follow_links {
+                            continue;
+                        }
+                        match std::fs::metadata(&path) {
+                            Ok(target) => target,
+                            Err(e) => {
+                                on_error(&path, &e);
+                                continue;
+                            }
+                        }
+                    }
                     Err(e) => {
                         on_error(&path, &e);
                         continue;
@@ -114,8 +142,13 @@ pub fn walk(
                     if name.starts_with('.') || IGNORED_DIRS.contains(&name) {
                         continue;
                     }
-                    if meta.is_symlink() && !opts.follow_links {
-                        continue;
+                    // A followed link can point back up the tree; canonicalising the
+                    // directory once is what stops the walk from looping forever.
+                    if opts.follow_links {
+                        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                        if !visited.insert(canonical) {
+                            continue;
+                        }
                     }
                     stack.push(path);
                     continue;
@@ -131,8 +164,12 @@ pub fn walk(
                 if !opts.extensions.contains(&ext) {
                     continue;
                 }
-                let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-                if !seen.insert(canonical) {
+                let key = if opts.follow_links {
+                    path.canonicalize().unwrap_or_else(|_| path.clone())
+                } else {
+                    path.clone()
+                };
+                if !seen.insert(key) {
                     continue;
                 }
                 out.push(WalkedFile {
@@ -200,6 +237,45 @@ mod tests {
             .map(|f| f.path.file_name().unwrap().to_string_lossy().to_string())
             .collect();
         assert_eq!(names, vec!["a.mp4", "c.MKV"]);
+    }
+
+    #[test]
+    fn a_followed_link_to_a_folder_is_walked() {
+        // A junction or symbolic link reports the link itself from DirEntry::metadata,
+        // so an earlier version dropped linked folders entirely and the follow flag had
+        // no effect at all.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("library");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("a.mp4"), vec![0u8; 8192]).unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let link = root.join("linked");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&target, &link).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+        if !linked {
+            // Creating a link needs a privilege on Windows; the assertion is skipped
+            // rather than failed because the behaviour under test is the walker's.
+            return;
+        }
+        let plain = walk(
+            &WalkOptions::new(vec![root.clone()]),
+            &CancelToken::new(),
+            |_, _| {},
+        );
+        assert!(
+            plain.is_empty(),
+            "a link must be skipped unless asked to follow"
+        );
+        let opts = WalkOptions {
+            follow_links: true,
+            ..WalkOptions::new(vec![root])
+        };
+        let found = walk(&opts, &CancelToken::new(), |_, _| {});
+        assert_eq!(found.len(), 1, "the linked folder must be walked");
+        assert!(found[0].path.ends_with("a.mp4"));
     }
 
     #[test]

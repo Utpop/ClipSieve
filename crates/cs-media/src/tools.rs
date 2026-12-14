@@ -105,7 +105,10 @@ impl MediaTools {
                 args::extract_one_args(path, ms, kind, self.cfg.ffmpeg_threads),
                 "ffmpeg",
             )
-            .with_window(self.window(Duration::from_secs(1)));
+            .with_window(self.window(Duration::from_secs(1)))
+            // One frame is at most a couple of hundred kilobytes; anything beyond a few
+            // megabytes means the filter graph produced something else.
+            .with_max_out_bytes(8 * 1024 * 1024);
             match run_capture(&spec, cancel) {
                 Ok(out_bytes) => {
                     if out_bytes.stdout.len() == want {
@@ -149,7 +152,8 @@ impl MediaTools {
             args::extract_burst_args(path, start_ms, frames_in, kind, self.cfg.ffmpeg_threads),
             "ffmpeg",
         )
-        .with_window(self.window(Duration::from_secs(1)));
+        .with_window(self.window(Duration::from_secs(1)))
+        .with_max_out_bytes(16 * 1024 * 1024);
         let out = run_capture(&spec, cancel)?;
         let mut frames = Vec::with_capacity(frames_in);
         for chunk in out.stdout.chunks_exact(want) {
@@ -179,7 +183,8 @@ impl MediaTools {
             args::preview_rgb_args(path, ts_ms, w, h, self.cfg.ffmpeg_threads),
             "ffmpeg",
         )
-        .with_window(self.window(Duration::from_secs(1)));
+        .with_window(self.window(Duration::from_secs(1)))
+        .with_max_out_bytes(32 * 1024 * 1024);
         let out = run_capture(&spec, cancel)?;
         let want = usize::try_from(u64::from(w) * u64::from(h) * 3).unwrap_or(0);
         if out.stdout.len() != want {
@@ -213,7 +218,9 @@ impl MediaTools {
             args::thumbnail_args(path, ts_ms, width.max(1), height.max(1)),
             "ffmpeg",
         )
-        .with_window(self.window(Duration::from_secs(1)));
+        .with_window(self.window(Duration::from_secs(1)))
+        // One JPEG, even at a generous quality, stays far below this.
+        .with_max_out_bytes(8 * 1024 * 1024);
         let out = run_capture(&spec, cancel)?;
         if out.stdout.is_empty() {
             return Err(MediaError::Exit {
