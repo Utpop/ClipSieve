@@ -920,8 +920,17 @@ pub fn settings_key(cfg: &Config) -> String;
 ```
 
 - `fingerprint_key` 变化 → 所有指纹重算（不清表，只标记失效）。
-- `settings_key` 变化 → `DELETE FROM pairs`。
+- `settings_key` 变化 → `DELETE FROM pairs` + `DELETE FROM groups`。这一步必须真的执行：
+  `replace_pairs` 把 key 写进 `pairs.settings_key`，`run_compare` 在开跑前读 `meta['settings_key']`
+  与当前 key 比对，不等就先清空。只写不读会让“改了阈值却仍显示旧结论”变成静默 bug。
+- `settings_key` 必须覆盖**比对阶段读到的每一个阈值**：音频窗口/步长/票距/细分块/归并容差/
+  候选裁剪参数，AI 的命中阈值/法定人数/容差/覆盖率/帧间隔，以及 `match` 段的聚类与确认参数。
+  v1 只盖了三分之一，其余旋钮改了不失效。
 - **ffmpeg 版本必须进 key**：VideoCull 记录过 FFmpeg 从 2018 版升到 9.0.2 后，同文件 pHash 相似度掉到 62–94 % 的事故。
+
+`pairs` 行里存了 `segments`，`groups` 行里没有：组的共享区间在读取时从 pairs 反推。
+`build_report` 与 GUI 的 `LibraryView::build` 必须用同一套反推规则，否则「刚比完导出」与
+「重启后导出」会给出两份不一致的 JSON。
 
 ### 6.4 写入策略
 
@@ -935,6 +944,10 @@ pub fn settings_key(cfg: &Config) -> String;
   每次扫描都要付一整轮 ffprobe 的代价；
 - 缓存判定必须同时看 **大小 + mtime + fingerprint_key**。只看大小会漏掉原地重编码：
   一个恰好等长的文件会永远命中旧指纹。失败行同样按大小 + mtime 缓存，文件被改写后自动重试；
+- `dense_grids` 与 `dense_frames` 必须在**同一个事务**里写：分两次写会出现「有间隔、无帧」
+  的文件，读回时 timeline 为空而间隔非零，所有基于它的偏移静默错位。
+- 迁移必须在**一个事务**里跑完。中途失败的 `ALTER TABLE ADD COLUMN` 不可重入，
+  留下半迁移的库下次启动会永久卡在同一处；读 `meta` 时只把「无此行」当版本 0。
 - 删除文件时**只清掉涉及它的 pairs 和 groups**，不整表清空。清空意味着删一个坏副本
   就要重跑整库比对；只剩一个成员的组一并删除，它已经描述不了任何关系。
 
@@ -1275,7 +1288,9 @@ pub struct ImageCache {
   分两路——引擎立刻收到新配置，文件等拖动停下再写。
 - `Session` 带 `version`：比当前版本新的文件整体忽略并提示，而不是读一半再写回，
   否则用新版写下的字段会被旧版静默丢弃。
-- 写盘走「临时文件 + rename」，窗口在写一半时被杀不会留下截断的 JSON。**rename 失败要降级**：
+- 写盘走「临时文件 + rename」，窗口在写一半时被杀不会留下截断的 JSON。实现收敛在
+  `cs_core::fsx::write_replacing`，`session.json`、`clipsieve.toml` 与导出报告共用一份：
+  配置文件被截断比会话更重——下次启动解析失败会退回默认值再写回，用户设置全丢。**rename 失败要降级**：
   Windows 上 `MoveFileEx` 带替换标志时，目标带只读属性、或被扫描器/备份工具短暂占用会返回
   `Access is denied`（os error 5），可文件本身明明可写。`session::write_replacing` 在 rename
   失败时先清只读属性重试，再退回直接写目标文件（直接写不需要目标文件的删除权限）。写失败
