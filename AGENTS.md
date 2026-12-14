@@ -103,6 +103,7 @@ clipsieve init-config [PATH]          # 写默认配置
 | 并发扫描 | 可用 | 按 root 分组、每组独立 worker；结果经有界通道回主线程写库 |
 | 扫描中 checkpoint | 可用 | 每 `store.checkpoint_secs` 执行 `wal_checkpoint(PASSIVE)`，崩溃最多丢一个间隔 |
 | GUI | 可用 | `clipsieve-gui`：扫描/暂停/续扫/取消、分组列表与缩略图网格、片段双轨时间轴、详情面板、删除二次确认、导出、主题跟随系统 |
+| 会话写盘降级 | 可用 | `session::write_replacing`：临时文件 + rename；rename 失败先清只读重试，再退回直接写目标；写失败保留 dirty 重试 |
 | 会话持久化 | 可用 | `<data>/session.json`：目录、页面、视图、排序、筛选、主题、详情栏宽度、运行历史；退出后重开仍在 |
 | 配置持久化 | 可用 | 设置页改动即时生效并写回 `clipsieve.toml`（700 ms 防抖 + 退出补写） |
 | 缓存失效 | 可用 | 判定看大小 + mtime + `fingerprint_key`；原地重编码（等长改写）也会重算 |

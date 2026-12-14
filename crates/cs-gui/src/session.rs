@@ -118,11 +118,7 @@ impl Session {
             }
         }
         let text = serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string());
-        // Write through a temporary file and rename: a window that is killed while
-        // saving would otherwise leave a truncated file and lose the session.
-        let temporary = path.with_extension("json.tmp");
-        std::fs::write(&temporary, text)?;
-        std::fs::rename(&temporary, path)
+        write_replacing(path, text.as_bytes())
     }
 
     /// Clamps values that came from disk so a hand-edited file cannot break the
@@ -146,6 +142,65 @@ impl Session {
         // its entry from the list. The walker reports it on the next scan.
         self.history.truncate(50);
     }
+}
+
+/// Writes `bytes` over `path` without ever leaving a half written file behind.
+///
+/// The normal path is a temporary file plus a rename, which is atomic. On Windows that
+/// rename is the fragile step: `MoveFileEx` with replace fails with `Access is denied`
+/// (os error 5) when the destination has the read-only attribute, and a scanner or
+/// backup tool that briefly holds the file open blocks the replace as well. Both were
+/// reported as `无法保存 session.json: Access is denied` while the file itself was
+/// perfectly writable. The fallback therefore clears a read-only attribute and retries,
+/// and only then writes the destination in place: a direct write needs no delete access
+/// to the destination, so a transient reader cannot stop it. A kill in the middle of the
+/// fallback can leave a truncated session, which [Session::load] already treats as
+/// unreadable and replaces with defaults, so the worst case is forgetting the layout.
+fn write_replacing(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temporary = path.with_extension("json.tmp");
+    clear_readonly(&temporary);
+    std::fs::write(&temporary, bytes)?;
+    match std::fs::rename(&temporary, path) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            clear_readonly(path);
+            if std::fs::rename(&temporary, path).is_ok() {
+                return Ok(());
+            }
+            // Report the failure of the direct write: it is the one that explains why
+            // nothing reached the disk; the discarded `first` only says the fast path
+            // was unavailable.
+            let _ = first;
+            match std::fs::write(path, bytes) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&temporary);
+                    Ok(())
+                }
+                Err(second) => Err(second),
+            }
+        }
+    }
+}
+
+/// Removes the read-only attribute if it is set.
+///
+/// A missing file is not an error here: the caller either just created it or is about
+/// to. Only Windows sets this attribute in normal use; on other platforms the call is
+/// harmless.
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly(path: &Path) {
+    #[cfg(windows)]
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut permissions = meta.permissions();
+        if permissions.readonly() {
+            permissions.set_readonly(false);
+            let _ = std::fs::set_permissions(path, permissions);
+        }
+    }
+    // On Unix the read-only bit is a permission mode: chmod-ing it away would widen
+    // access to other users, and a file owned by the user is writable already.
+    #[cfg(not(windows))]
+    let _ = path;
 }
 
 /// Path of the session file, next to the database.
@@ -194,11 +249,17 @@ impl SessionWriter {
         if !self.should_save() {
             return None;
         }
-        self.dirty = false;
         self.last_save = Instant::now();
         match session.save(&self.path) {
-            Ok(()) => None,
-            Err(e) => Some(format!("无法保存 {}: {e}", self.path.display())),
+            Ok(()) => {
+                self.dirty = false;
+                None
+            }
+            Err(e) => {
+                // Keep the dirty flag: a failed write is retried on the next interval
+                // instead of silently dropping the change that caused it.
+                Some(format!("无法保存 {}: {e}", self.path.display()))
+            }
         }
     }
 
@@ -301,6 +362,38 @@ mod tests {
         std::fs::write(&path, r#"{"version": 1, "detail_width": 12.0}"#).unwrap();
         let (session, _) = Session::load(&path);
         assert!(session.detail_width >= crate::theme::DETAIL_MIN_WIDTH);
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_session_dirty_for_retry() {
+        // The write failed, so the change has not reached the disk; clearing the dirty
+        // flag would lose it for good.
+        let dir = tempfile::tempdir().unwrap();
+        // A directory at the target path makes the save fail deterministically.
+        let path = dir.path().join("session.json");
+        std::fs::create_dir(&path).unwrap();
+        let mut writer = SessionWriter::at(path);
+        writer.mark_dirty();
+        assert!(writer.flush_now(&Session::default()).is_some());
+        assert!(writer.should_save() || writer.flush_now(&Session::default()).is_some());
+    }
+
+    #[test]
+    fn a_read_only_session_is_replaced_instead_of_failing() {
+        // Windows refused the rename over a read-only file with error 5; the save path
+        // clears the attribute and retries before falling back to a direct write.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let mut session = Session::default();
+        session.save(&path).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        session.page = Page::Clips;
+        session.save(&path).unwrap();
+        let (back, error) = Session::load(&path);
+        assert!(error.is_none());
+        assert_eq!(back.page, Page::Clips);
     }
 
     #[test]
