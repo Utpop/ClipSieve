@@ -8,6 +8,7 @@
 pub mod config;
 pub mod error;
 pub mod fingerprint;
+pub mod fsx;
 pub mod progress;
 pub mod result;
 pub mod time;

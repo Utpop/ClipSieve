@@ -107,6 +107,20 @@ pub fn build_report(
         })
         .collect();
 
+    // The groups table records role and offset but not the shared intervals, so a
+    // report rebuilt from the database has to recover them from the pairs. Doing it
+    // here keeps the JSON identical whether it was rendered right after a comparison
+    // or read back after a restart.
+    let mut shared_of: HashMap<(FileId, FileId), Vec<TimeRange>> = HashMap::new();
+    for p in pairs {
+        if !p.kind.is_containment() {
+            continue;
+        }
+        let (clip, source) = (p.clip_id(), p.source_id());
+        shared_of.insert((clip, source), p.segments.clone());
+        shared_of.insert((source, clip), p.segments.clone());
+    }
+
     let mut total = 0u64;
     let report_groups: Vec<ReportGroup> = groups
         .iter()
@@ -119,6 +133,17 @@ pub fn build_report(
                         .get(&m.file)
                         .cloned()
                         .unwrap_or_else(|| (String::new(), 0, 0));
+                    // A group rendered straight after a comparison still carries its
+                    // intervals; one read back from the database does not, so the pair
+                    // table is consulted instead.
+                    let shared = if m.shared.is_empty() {
+                        shared_of
+                            .get(&(m.file, g.source))
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        m.shared.clone()
+                    };
                     ReportMember {
                         file_id: m.file.0,
                         path,
@@ -126,7 +151,7 @@ pub fn build_report(
                         size,
                         role: m.role.as_str().to_string(),
                         offset_ms: m.offset_ms,
-                        shared: m.shared.clone(),
+                        shared,
                     }
                 })
                 .collect();

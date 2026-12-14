@@ -10,4 +10,12 @@ pub enum MatchError {
     /// Frame extraction failed while confirming a pair.
     #[error("media error: {0}")]
     Media(#[from] cs_media::MediaError),
+
+    /// The caller cancelled while confirming a pair.
+    ///
+    /// A separate variant rather than a `Parameter` string: the pipeline maps this
+    /// back onto its own cancellation error, and a caller that asked to stop should not
+    /// see a message about an invalid parameter.
+    #[error("cancelled")]
+    Cancelled,
 }

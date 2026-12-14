@@ -103,7 +103,7 @@ clipsieve init-config [PATH]          # 写默认配置
 | 并发扫描 | 可用 | 按 root 分组、每组独立 worker；结果经有界通道回主线程写库 |
 | 扫描中 checkpoint | 可用 | 每 `store.checkpoint_secs` 执行 `wal_checkpoint(PASSIVE)`，崩溃最多丢一个间隔 |
 | GUI | 可用 | `clipsieve-gui`：扫描/暂停/续扫/取消、分组列表与缩略图网格、片段双轨时间轴、详情面板、删除二次确认、导出、主题跟随系统 |
-| 会话写盘降级 | 可用 | `session::write_replacing`：临时文件 + rename；rename 失败先清只读重试，再退回直接写目标；写失败保留 dirty 重试 |
+| 原子写盘 | 可用 | `cs_core::fsx::write_replacing`：临时文件 + rename；rename 失败先清只读重试，再退回直接写目标。session.json、clipsieve.toml、导出报告共用同一实现；session 写失败保留 dirty 重试 |
 | 会话持久化 | 可用 | `<data>/session.json`：目录、页面、视图、排序、筛选、主题、详情栏宽度、运行历史；退出后重开仍在 |
 | 配置持久化 | 可用 | 设置页改动即时生效并写回 `clipsieve.toml`（700 ms 防抖 + 退出补写） |
 | 缓存失效 | 可用 | 判定看大小 + mtime + `fingerprint_key`；原地重编码（等长改写）也会重算 |
@@ -120,6 +120,10 @@ clipsieve init-config [PATH]          # 写默认配置
 | 设置重置 | 可用 | 设置页表头「恢复默认值」：`Config::default()` 覆盖全部参数，保留仍存在的组件路径；失效路径丢弃后走 `adopt_downloaded` |
 | 无控制台闪烁 | 可用 | `cs-media::proc::hide_console` 统一设 `CREATE_NO_WINDOW`，probe / 缩略图 / 预览不再弹黑框 |
 | 组件按需下载 | 可用 | 设置页「外部组件」：FFmpeg / ONNX Runtime / DINOv2 模型一键下载、解压、写配置；Range 续传 + 重试，代理读环境变量 |
+| 音频候选裁剪 | 可用 | `audio_candidates`：采样词查倒排、逐词核对同行位置，只把共享词够多的配对送进窗口投票；`audio.max_pairs` 封顶并 warn |
+| 比对设置失效 | 可用 | `run_compare` 读 `meta['settings_key']`，与当前 key 不同则清空 pairs/groups 后重算 |
+| 报告区间回填 | 可用 | `build_report` 从 pairs 反推 `shared`，因此“刚比完”和“重启后导出”的 JSON 一致 |
+| 取消语义 | 可用 | `MatchError::Cancelled` 在 pipeline 边界映射回 `PipelineError::Cancelled`，取消不再显示为参数错误 |
 | 发布包 | 可用 | `scripts/package.sh` → `EXE/ClipSieve-<version>.zip`（单个 exe + 使用说明，不内置 ffmpeg/模型） |
 
 ## 8. 七个必踩的坑（都已修，别改回去）

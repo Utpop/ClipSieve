@@ -403,6 +403,14 @@ pub fn run_compare(
     let tools = MediaTools::discover(&cfg.media)?;
     let mut conn = open_database(cfg, None)?;
     let key = cs_store::settings_key(cfg);
+    // A comparison whose thresholds changed since the last run must not serve the old
+    // verdicts: the pairs and groups were decided under the previous settings key.
+    // This is the read side of the key the pairs table already stored.
+    let stored_key = cs_store::stored_settings_key(&conn)?;
+    if stored_key.as_deref().is_some_and(|k| k != key) {
+        info!("comparison settings changed; discarding stored pairs and groups");
+        cs_store::clear_results(&mut conn)?;
+    }
     let files = cs_store::list_files(&conn)?;
     let mut inputs: Vec<CompareInput> = Vec::with_capacity(files.len());
 
@@ -477,6 +485,7 @@ pub fn run_compare(
     send(tx, RunEvent::Stage(Stage::Saving));
     cs_store::replace_pairs(&mut conn, &out.pairs, &key)?;
     cs_store::replace_groups(&mut conn, &out.groups)?;
+    cs_store::remember_settings_key(&conn, &key)?;
 
     let sizes = file_facts(&files);
     let report = build_report(&out.pairs, &out.groups, &sizes);
@@ -514,7 +523,10 @@ pub fn export_report(cfg: &Config, path: &Path) -> Result<Report, PipelineError>
             std::fs::create_dir_all(parent)?;
         }
     }
-    std::fs::write(path, text)?;
+    // The report is written through the same replace as the configuration: a crash
+    // mid-write must not leave a truncated JSON document that later looks like a valid
+    // but empty report.
+    cs_core::fsx::write_replacing(path, text.as_bytes())?;
     Ok(report)
 }
 

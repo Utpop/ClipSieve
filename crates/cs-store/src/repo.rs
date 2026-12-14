@@ -301,12 +301,15 @@ pub fn put_dense(
     interval_ms: u32,
     frames: &[Option<QuantEmbedding>],
 ) -> Result<(), StoreError> {
-    conn.execute(
+    // The grid row and the frames it describes are written in one transaction: a
+    // failure between the two leaves a file that claims an interval but has no
+    // frames, which makes every offset computed from it silently wrong.
+    let tx = conn.transaction()?;
+    tx.execute(
         "INSERT INTO dense_grids (file_id, interval_ms) VALUES (?1, ?2)
          ON CONFLICT(file_id) DO UPDATE SET interval_ms = excluded.interval_ms",
         params![i64::try_from(file.0).unwrap_or(0), i64::from(interval_ms)],
     )?;
-    let tx = conn.transaction()?;
     tx.execute(
         "DELETE FROM dense_frames WHERE file_id = ?1",
         [i64::try_from(file.0).unwrap_or(0)],
@@ -434,6 +437,29 @@ pub fn fingerprint_stats(
         );
     }
     Ok(out)
+}
+
+/// Deletes every stored pair and group.
+///
+/// Used when the comparison settings changed: the stored relations were decided under
+/// the previous thresholds and reusing them would present stale verdicts as current
+/// results.
+pub fn clear_results(conn: &mut Connection) -> Result<(), StoreError> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM groups", [])?;
+    tx.execute("DELETE FROM pairs", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Reads the settings key the stored pairs were produced with.
+pub fn stored_settings_key(conn: &Connection) -> Result<Option<String>, StoreError> {
+    crate::schema::meta_get(conn, "settings_key")
+}
+
+/// Records the settings key the current pairs were produced with.
+pub fn remember_settings_key(conn: &Connection, key: &str) -> Result<(), StoreError> {
+    crate::schema::meta_set(conn, "settings_key", key)
 }
 
 /// Replaces every stored pair.

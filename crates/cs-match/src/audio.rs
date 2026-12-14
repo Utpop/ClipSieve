@@ -94,9 +94,19 @@ pub fn find_shared_audio(tracks: &[Track<'_>], cfg: &AudioConfig) -> Vec<TrackMa
         return Vec::new();
     }
 
+    // Only pairs that genuinely share indexed words are compared. Sliding the window
+    // vote over every unordered pair was quadratic in the library size and repeated
+    // the whole work once per walk direction: a thousand files meant half a million
+    // pairs. The inverted index already knows which indexed words two tracks have in
+    // common, so one pass over a sample of each stream yields the candidate set for
+    // nearly nothing and the expensive walk only runs where it can pay off.
+    let candidates = audio_candidates(tracks, &index, cfg);
+
     let mut out = Vec::new();
-    for (i, a) in tracks.iter().enumerate() {
-        for b in tracks.iter().skip(i + 1) {
+    for (i, j) in candidates {
+        let a = &tracks[i];
+        let b = &tracks[j];
+        {
             // Both directions are searched. Window voting walks one track and looks
             // the other up, so the recall boundary depends on which side is walked:
             // a clip that starts mid window is only found from one direction.
@@ -139,6 +149,87 @@ pub fn find_shared_audio(tracks: &[Track<'_>], cfg: &AudioConfig) -> Vec<TrackMa
                 shared_words: shared,
             });
         }
+    }
+    out
+}
+
+/// Pairs that share enough indexed words to be worth a full window walk.
+///
+/// The test is deliberately cheap: sample every `candidate_step`-th indexed word of
+/// each track, look the word up in the inverted index, and count how many distinct
+/// words land in the other track. Two unrelated recordings share almost no chroma
+/// words, while a re-encode or an excerpt shares thousands even after the analysis
+/// grid drifts, so a handful of shared samples is already strong evidence.
+///
+/// The candidate list is capped so a pathological library (every track a copy of
+/// every other) cannot turn the comparison into an unbounded run; the cap is
+/// reported through `cfg.max_pairs` and the smallest files drop out first, because a
+/// long shared stretch between two short files is the less interesting match.
+fn audio_candidates(
+    tracks: &[Track<'_>],
+    index: &AudioIndex,
+    cfg: &AudioConfig,
+) -> Vec<(usize, usize)> {
+    let slot_of: std::collections::HashMap<FileId, usize> =
+        tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+    // The index only holds every `index_step`-th word, so a word sampled at position p
+    // is findable only when its counterpart on the other side sits on such a
+    // position. An excerpt shifted by a non-multiple of the index stride therefore
+    // hits the index at only one residue class of p. A stride that is a multiple of
+    // the index stride walks exactly one residue and misses the match entirely, so
+    // the stride is nudged off any shared factor and the sample is capped per track.
+    let index_step = usize::try_from(cfg.index_step.max(1)).unwrap_or(1);
+    let base = usize::try_from(cfg.candidate_step.max(1)).unwrap_or(1);
+    let needed = usize::try_from(cfg.candidate_min_shared.max(1)).unwrap_or(1);
+    const SAMPLE_CAP: usize = 600;
+
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (i, a) in tracks.iter().enumerate() {
+        // One counter per peer track, reset per source track: a hash map is cheaper
+        // than a dense vector when the candidate list is sparse.
+        let mut hits: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        let stride = base.max(a.words.len().div_ceil(SAMPLE_CAP)).max(1);
+        let stride = if stride.is_multiple_of(index_step) {
+            stride + 1
+        } else {
+            stride
+        };
+        for word in a.words.iter().step_by(stride) {
+            index.lookup(*word, |track, pos| {
+                if track == a.id {
+                    return;
+                }
+                let Some(&j) = slot_of.get(&track) else {
+                    return;
+                };
+                // The index is a hashed bucket table, so a lookup also returns the
+                // postings whose word merely collided with this bucket. Those are
+                // harmless for the vote (the agreement check rejects them) but they
+                // would fabricate candidates for unrelated files, so the peer's own
+                // word is compared here: the position is authoritative.
+                let peer = tracks.get(j).map(|t| t.words).unwrap_or(&[]);
+                let at = usize::try_from(pos).ok().and_then(|p| peer.get(p));
+                if at != Some(word) {
+                    return;
+                }
+                *hits.entry(j).or_insert(0) += 1;
+            });
+        }
+        for (j, n) in hits {
+            if j > i && n >= needed {
+                out.push((i, j));
+            }
+        }
+    }
+    out.sort_unstable();
+    if out.len() > cfg.max_pairs {
+        // Deterministic truncation keeps repeated runs comparable: the candidate list
+        // is sorted, so the same library always yields the same prefix.
+        out.truncate(cfg.max_pairs);
+        tracing::warn!(
+            candidates = cfg.max_pairs,
+            "audio candidate cap reached; the remaining pairs were not compared"
+        );
     }
     out
 }
@@ -572,6 +663,77 @@ mod tests {
         );
         assert!(first.len >= 100, "shared length was {}", first.len);
         assert!(m.share_of_shorter(source.len(), clip.len()) > 0.4);
+    }
+
+    #[test]
+    fn unrelated_tracks_are_not_compared_at_all() {
+        // The prefilter exists so that a library of unrelated files costs one index
+        // pass instead of a quadratic walk. Twenty unrelated streams must produce no
+        // candidates, which is the property the timing depends on.
+        let cfg = AudioConfig::default();
+        let streams: Vec<Vec<AudioWord>> = (0..20).map(|i| sequence(100 + i, 400)).collect();
+        let tracks: Vec<Track<'_>> = streams
+            .iter()
+            .enumerate()
+            .map(|(i, w)| track(u64::try_from(i).unwrap() + 1, w))
+            .collect();
+        let words: Vec<(FileId, &[AudioWord])> = tracks.iter().map(|t| (t.id, t.words)).collect();
+        let index = AudioIndex::build(
+            &words,
+            cfg.index_step,
+            cfg.common_word_share,
+            cfg.common_limit,
+        );
+        assert!(
+            audio_candidates(&tracks, &index, &cfg).is_empty(),
+            "unrelated tracks must not reach the window walk"
+        );
+    }
+
+    #[test]
+    fn a_contained_excerpt_still_becomes_a_candidate() {
+        // The prefilter must not lose a real match: a shifted excerpt has to survive it.
+        let cfg = AudioConfig::default();
+        let source = sequence(11, 900);
+        let clip: Vec<AudioWord> = source[123..456].to_vec();
+        let tracks = vec![track(1, &source), track(2, &clip)];
+        let words: Vec<(FileId, &[AudioWord])> = tracks.iter().map(|t| (t.id, t.words)).collect();
+        let index = AudioIndex::build(
+            &words,
+            cfg.index_step,
+            cfg.common_word_share,
+            cfg.common_limit,
+        );
+        let candidates = audio_candidates(&tracks, &index, &cfg);
+        assert_eq!(candidates, vec![(0, 1)], "the genuine pair must survive");
+    }
+
+    #[test]
+    fn the_candidate_cap_truncates_deterministically() {
+        let cfg = AudioConfig {
+            max_pairs: 2,
+            ..AudioConfig::default()
+        };
+        let shared = sequence(21, 600);
+        let mut streams: Vec<Vec<AudioWord>> = vec![shared.clone()];
+        for _ in 0..5 {
+            streams.push(shared.clone());
+        }
+        let tracks: Vec<Track<'_>> = streams
+            .iter()
+            .enumerate()
+            .map(|(i, w)| track(u64::try_from(i).unwrap() + 1, w))
+            .collect();
+        let words: Vec<(FileId, &[AudioWord])> = tracks.iter().map(|t| (t.id, t.words)).collect();
+        let index = AudioIndex::build(
+            &words,
+            cfg.index_step,
+            cfg.common_word_share,
+            cfg.common_limit,
+        );
+        let candidates = audio_candidates(&tracks, &index, &cfg);
+        assert_eq!(candidates.len(), 2, "the cap bounds the candidate list");
+        assert!(candidates.windows(2).all(|w| w[0] < w[1]));
     }
 
     #[test]

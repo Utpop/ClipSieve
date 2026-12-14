@@ -259,6 +259,16 @@ pub struct AudioConfig {
     pub common_limit: u32,
     /// Shared length above which a match is kept unconditionally.
     pub long_shared_secs: u32,
+    /// Sample every Nth indexed word when collecting candidate pairs.
+    ///
+    /// The candidate pass exists so that the window walk only runs on pairs that
+    /// actually share audio. Sampling every Nth word keeps it linear in the library
+    /// size while still giving every genuine pair dozens of shared samples.
+    pub candidate_step: u32,
+    /// Shared sampled words a pair needs before the full walk is run.
+    pub candidate_min_shared: u32,
+    /// Upper bound on the number of pairs the audio pass compares.
+    pub max_pairs: usize,
 }
 
 impl Default for AudioConfig {
@@ -283,6 +293,9 @@ impl Default for AudioConfig {
             min_share: 0.40,
             common_limit: 25,
             long_shared_secs: 300,
+            candidate_step: 8,
+            candidate_min_shared: 4,
+            max_pairs: 200_000,
         }
     }
 }
@@ -327,6 +340,23 @@ impl AudioConfig {
                 field: "audio.min_share",
                 value: self.min_share.to_string(),
                 expected: "0.0..=1.0",
+            });
+        }
+        if self.window_words < 8 {
+            return Err(CoreError::InvalidConfig {
+                field: "audio.window_words",
+                value: self.window_words.to_string(),
+                expected: ">= 8",
+            });
+        }
+        if self.candidate_step == 0 || self.candidate_min_shared == 0 || self.max_pairs == 0 {
+            return Err(CoreError::InvalidConfig {
+                field: "audio.candidate_step",
+                value: format!(
+                    "{}/{}/{}",
+                    self.candidate_step, self.candidate_min_shared, self.max_pairs
+                ),
+                expected: "all above zero",
             });
         }
         Ok(())
@@ -621,6 +651,25 @@ mod tests {
         assert!((a.min_share - 0.40).abs() < 1e-6);
         assert_eq!(a.common_limit, 25);
         assert_eq!(a.long_shared_secs, 300);
+        assert_eq!(a.candidate_step, 8);
+        assert_eq!(a.candidate_min_shared, 4);
+        assert_eq!(a.max_pairs, 200_000);
+    }
+
+    #[test]
+    fn the_candidate_prefilter_must_be_usable() {
+        let mut cfg = Config::default();
+        cfg.audio.candidate_step = 0;
+        assert!(cfg.validate().is_err(), "a zero step would sample nothing");
+        let mut cfg = Config::default();
+        cfg.audio.candidate_min_shared = 0;
+        assert!(cfg.validate().is_err(), "a zero floor admits every pair");
+        let mut cfg = Config::default();
+        cfg.audio.max_pairs = 0;
+        assert!(cfg.validate().is_err(), "a zero cap compares nothing");
+        let mut cfg = Config::default();
+        cfg.audio.window_words = 4;
+        assert!(cfg.validate().is_err(), "a four word window cannot vote");
     }
 
     #[test]

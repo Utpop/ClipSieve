@@ -72,9 +72,7 @@ pub fn verify_pair(
     let mut best = 0.0f32;
 
     for (ts_a, ts_b) in checks {
-        cancel
-            .check()
-            .map_err(|_| MatchError::Parameter("cancelled".into()))?;
+        cancel.check().map_err(|_| MatchError::Cancelled)?;
         let center_a =
             cs_core::time::secs_to_ms(snap_to_frame(cs_core::time::ms_to_secs(*ts_a), fps_a));
         let center_b =

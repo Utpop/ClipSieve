@@ -146,61 +146,13 @@ impl Session {
 
 /// Writes `bytes` over `path` without ever leaving a half written file behind.
 ///
-/// The normal path is a temporary file plus a rename, which is atomic. On Windows that
-/// rename is the fragile step: `MoveFileEx` with replace fails with `Access is denied`
-/// (os error 5) when the destination has the read-only attribute, and a scanner or
-/// backup tool that briefly holds the file open blocks the replace as well. Both were
-/// reported as `无法保存 session.json: Access is denied` while the file itself was
-/// perfectly writable. The fallback therefore clears a read-only attribute and retries,
-/// and only then writes the destination in place: a direct write needs no delete access
-/// to the destination, so a transient reader cannot stop it. A kill in the middle of the
-/// fallback can leave a truncated session, which [Session::load] already treats as
-/// unreadable and replaces with defaults, so the worst case is forgetting the layout.
+/// The replace itself lives in `cs_core::fsx` because the configuration file needs the
+/// same guarantees: a preferences file truncated by a crash is as damaging as a lost
+/// session, and a single implementation is the only way the two stay in step. The
+/// Windows failure that motivated it (`Access is denied` on rename over a read-only or
+/// briefly open destination) is described there.
 fn write_replacing(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let temporary = path.with_extension("json.tmp");
-    clear_readonly(&temporary);
-    std::fs::write(&temporary, bytes)?;
-    match std::fs::rename(&temporary, path) {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            clear_readonly(path);
-            if std::fs::rename(&temporary, path).is_ok() {
-                return Ok(());
-            }
-            // Report the failure of the direct write: it is the one that explains why
-            // nothing reached the disk; the discarded `first` only says the fast path
-            // was unavailable.
-            let _ = first;
-            match std::fs::write(path, bytes) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&temporary);
-                    Ok(())
-                }
-                Err(second) => Err(second),
-            }
-        }
-    }
-}
-
-/// Removes the read-only attribute if it is set.
-///
-/// A missing file is not an error here: the caller either just created it or is about
-/// to. Only Windows sets this attribute in normal use; on other platforms the call is
-/// harmless.
-#[allow(clippy::permissions_set_readonly_false)]
-fn clear_readonly(path: &Path) {
-    #[cfg(windows)]
-    if let Ok(meta) = std::fs::metadata(path) {
-        let mut permissions = meta.permissions();
-        if permissions.readonly() {
-            permissions.set_readonly(false);
-            let _ = std::fs::set_permissions(path, permissions);
-        }
-    }
-    // On Unix the read-only bit is a permission mode: chmod-ing it away would widen
-    // access to other users, and a file owned by the user is writable already.
-    #[cfg(not(windows))]
-    let _ = path;
+    cs_core::fsx::write_replacing(path, bytes)
 }
 
 /// Path of the session file, next to the database.

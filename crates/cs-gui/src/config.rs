@@ -122,7 +122,12 @@ pub fn save(cfg: &Config) -> Result<(), String> {
         }
     }
     let text = cfg.to_toml().map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("无法写入 {}: {e}", path.display()))
+    // A truncated configuration file is worse than a stale one: the next launch would
+    // fail to parse it, fall back to the defaults and write those back, silently losing
+    // every setting the user made. The temporary file plus rename keeps the old file
+    // intact until the new one is complete.
+    cs_core::fsx::write_replacing(&path, text.as_bytes())
+        .map_err(|e| format!("无法写入 {}: {e}", path.display()))
 }
 
 #[cfg(test)]

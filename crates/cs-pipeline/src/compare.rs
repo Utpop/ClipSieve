@@ -408,6 +408,9 @@ fn confirm_pairs(
                 (c, s)
             })
             .collect();
+        // A cancelled confirmation is the run stopping, not a matching failure: the
+        // caller asked to stop and must see its own cancellation error, which
+        // `run_compare` turns into "cancelled" rather than an invalid parameter.
         let verdict = cs_match::verify_pair(
             tools,
             &clip.path,
@@ -417,7 +420,11 @@ fn confirm_pairs(
             source.fps,
             &cfg.match_cfg,
             cancel,
-        )?;
+        )
+        .map_err(|e| match e {
+            cs_match::MatchError::Cancelled => PipelineError::Cancelled,
+            other => PipelineError::Match(other),
+        })?;
         if verdict.checks == 0 || verdict.confirmed {
             kept.push(p);
         } else {
