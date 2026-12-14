@@ -127,6 +127,8 @@ clipsieve init-config [PATH]          # 写默认配置
 | 指纹配对 | 可用 | `count_matches` 按时间戳取最近样本配对，网格漂移不再把真副本判成不相关 |
 | 阶段进度 | 可用 | 读取指纹、音频匹配、嵌入投票、画面确认、聚类各自上报 Stage；进度事件携带当前文件 |
 | 暂停语义 | 可用 | worker 循环开头检查 `PauseToken`，暂停立即生效，不再等有界通道填满 |
+| 启动提升权限 | 可用 | `cs-elevate` 用 runas 重启自身（`CS_ELEVATE_CHECK=1` 可静默自检）；不放 manifest 是因为 manifest 覆盖全部 target，测试二进制会被 UAC 挡住（os error 740）|
+| CJK 标签字号 | 可用 | 导航 14 px、按钮 13.5 px；13 px 下无 hinting 的雅黑会把「历」内部细笔画并进相邻像素 |
 | 发布包 | 可用 | `scripts/package.sh` → `EXE/ClipSieve-<version>.zip`（单个 exe + 使用说明，不内置 ffmpeg/模型） |
 
 ## 8. 九个必踩的坑（都已修，别改回去）

@@ -911,7 +911,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "cs-ai"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cs-core",
  "ort",
@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "cs-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "cs-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "tempfile",
@@ -952,14 +952,14 @@ dependencies = [
 
 [[package]]
 name = "cs-elevate"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "cs-fingerprint"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cs-core",
  "rustfft",
@@ -969,7 +969,7 @@ dependencies = [
 
 [[package]]
 name = "cs-gui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "cs-index"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cs-core",
  "thiserror 2.0.21",
@@ -1002,7 +1002,7 @@ dependencies = [
 
 [[package]]
 name = "cs-match"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cs-ai",
  "cs-core",
@@ -1015,7 +1015,7 @@ dependencies = [
 
 [[package]]
 name = "cs-media"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cs-core",
  "serde_json",
@@ -1026,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "cs-pipeline"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "cs-store"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "cs-core",
