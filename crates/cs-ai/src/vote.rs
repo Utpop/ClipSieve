@@ -205,7 +205,7 @@ pub fn match_timeline_parts(
     }
 
     let quorum = adaptive_min_hits(clip.frames.len(), cfg);
-    if u32::try_from(hits.len()).unwrap_or(u32::MAX) < quorum {
+    if count_u32(hits.len()) < quorum {
         return None;
     }
 
@@ -230,7 +230,7 @@ pub fn match_timeline_parts(
         .filter(|(offset, _, _, _)| (offset - median).abs() <= tolerance)
         .collect();
 
-    if u32::try_from(consistent.len()).unwrap_or(u32::MAX) < quorum {
+    if count_u32(consistent.len()) < quorum {
         return None;
     }
 
@@ -374,10 +374,18 @@ pub fn match_timeline_parts(
     Some(PartialMatch {
         offset_ms,
         similarity,
-        hit_count: u32::try_from(consistent.len()).unwrap_or(u32::MAX),
+        hit_count: count_u32(consistent.len()),
         segments,
         correspondences,
     })
+}
+
+/// Counts a slice length as a `u32`, saturating instead of aborting.
+///
+/// A media file never holds more than four billion frames, so the saturation is
+/// theoretical; the point is that no call site has to write the conversion out again.
+fn count_u32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 /// Frame range of the longest contiguous stretch of clip indices with agreeing hits.

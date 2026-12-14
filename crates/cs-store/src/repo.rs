@@ -87,7 +87,10 @@ pub struct FileRow {
 /// Inserts or updates a file row and returns its identity.
 pub fn upsert_file(conn: &Connection, row: &FileRow) -> Result<FileId, StoreError> {
     let path = row.path.to_string_lossy().to_string();
-    conn.execute(
+    // RETURNING gives the id back from the same statement: the old form ran a second
+    // query per file, which on a library of a hundred thousand files is a hundred
+    // thousand extra round trips inside the write loop.
+    let id: i64 = conn.query_row(
         "INSERT INTO files (path, size, mtime_ns, duration_ms, width, height, fps, codec, bitrate, status, audio_state, fingerprint_key, indexed_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(path) DO UPDATE SET
@@ -102,7 +105,8 @@ pub fn upsert_file(conn: &Connection, row: &FileRow) -> Result<FileId, StoreErro
             status = excluded.status,
             audio_state = excluded.audio_state,
             fingerprint_key = excluded.fingerprint_key,
-            indexed_at = excluded.indexed_at",
+            indexed_at = excluded.indexed_at
+         RETURNING id",
         params![
             path,
             i64::try_from(row.size).unwrap_or(i64::MAX),
@@ -118,8 +122,8 @@ pub fn upsert_file(conn: &Connection, row: &FileRow) -> Result<FileId, StoreErro
             row.fingerprint_key,
             row.indexed_at,
         ],
+        |r| r.get(0),
     )?;
-    let id: i64 = conn.query_row("SELECT id FROM files WHERE path = ?1", [path], |r| r.get(0))?;
     Ok(FileId(u64::try_from(id).unwrap_or(0)))
 }
 
@@ -169,7 +173,13 @@ fn read_file_row(row: &rusqlite::Row<'_>) -> Result<FileRow, StoreError> {
         bitrate: row
             .get::<_, Option<i64>>(9)?
             .and_then(|v| u64::try_from(v).ok()),
-        status: FileStatus::from_str_exact(&status).unwrap_or(FileStatus::DecodeFailed),
+        // An unrecognised status is a row this build cannot interpret, not a file that
+        // failed to decode: mapping it to DecodeFailed made a newer schema look like a
+        // library full of broken files.
+        status: FileStatus::from_str_exact(&status).ok_or_else(|| StoreError::Corrupt {
+            table: "files",
+            detail: format!("unknown status {status}"),
+        })?,
         audio_state: row.get(11)?,
         fingerprint_key: row.get(12)?,
         indexed_at: row.get(13)?,

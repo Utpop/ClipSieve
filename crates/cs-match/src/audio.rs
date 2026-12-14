@@ -323,7 +323,7 @@ fn compare_pair(
         .into_iter()
         .map(|s| refine_edges(a.words, b.words, s, max_len, cfg))
         .collect();
-    suppress_echoes(dedup_overlaps(refined))
+    dedup_covered(refined)
 }
 
 fn vote_window(
@@ -452,16 +452,23 @@ fn merge_segments(mut segments: Vec<Segment>, cfg: &AudioConfig) -> Vec<Segment>
     out
 }
 
-/// Drops segments that a longer segment already covers on both timelines.
+/// Drops any segment that another surviving segment already covers.
 ///
-/// A repeated chorus yields the same audio at several offsets; only the longest
-/// aligned region carries information about where the two files overlap.
-fn suppress_echoes(segments: Vec<Segment>) -> Vec<Segment> {
-    let mut out: Vec<Segment> = Vec::with_capacity(segments.len());
-    for seg in segments {
+/// Two cases produce redundant segments. A repeated chorus yields the same audio at
+/// several offsets, where only the longest aligned region says anything about where the
+/// files overlap; and two overlapping windows can both clear the threshold and grow to
+/// different lengths, so keeping both reports the same audio twice and makes the shared
+/// length exceed the clip it was measured from. A segment survives only when no longer
+/// segment covers it on both timelines.
+fn dedup_covered(segments: Vec<Segment>) -> Vec<Segment> {
+    // Longest first, so a covering segment is always already in the output when its
+    // shorter duplicates are examined.
+    let mut ordered = segments;
+    ordered.sort_by(|a, b| b.len.cmp(&a.len).then_with(|| a.start_a.cmp(&b.start_a)));
+    let mut out: Vec<Segment> = Vec::with_capacity(ordered.len());
+    for seg in ordered {
         let covered = out.iter().any(|other| {
-            other.len > seg.len
-                && other.start_a <= seg.start_a
+            other.start_a <= seg.start_a
                 && other.end_a() >= seg.end_a()
                 && other.start_b <= seg.start_b
                 && other.end_b() >= seg.end_b()
@@ -470,28 +477,7 @@ fn suppress_echoes(segments: Vec<Segment>) -> Vec<Segment> {
             out.push(seg);
         }
     }
-    out
-}
-
-/// Drops segments whose source range lies inside another segment of the same pair.
-///
-/// Two overlapping windows can both clear the threshold and then grow to different
-/// lengths; keeping both would report the same audio twice and make the shared
-/// length exceed the clip it was measured from.
-fn dedup_overlaps(segments: Vec<Segment>) -> Vec<Segment> {
-    let mut out: Vec<Segment> = Vec::with_capacity(segments.len());
-    for seg in segments {
-        let covered = out.iter().any(|other| {
-            other.start_a <= seg.start_a && other.end_a() >= seg.end_a() && other.len >= seg.len
-        });
-        if covered {
-            continue;
-        }
-        out.retain(|other| {
-            !(seg.start_a <= other.start_a && seg.end_a() >= other.end_a() && seg.len >= other.len)
-        });
-        out.push(seg);
-    }
+    out.sort_by_key(|s| (s.start_a, s.start_b));
     out
 }
 
@@ -805,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn echoes_are_suppressed() {
+    fn a_covered_segment_is_dropped() {
         let segs = vec![
             Segment {
                 start_a: 0,
@@ -820,7 +806,7 @@ mod tests {
                 sim: 0.9,
             },
         ];
-        let out = suppress_echoes(segs);
+        let out = dedup_covered(segs);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].len, 200);
     }
