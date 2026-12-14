@@ -86,8 +86,7 @@ walk → probe → 抽帧 32×32 / 64×64 → PDQ / 镜像 / 黑边
 
 ## 文档
 
-- [docs/ClipSieve-代码设计.md](docs/ClipSieve-代码设计.md) — 算法、参数表、schema、每个决策的实测依据
-- [docs/重复视频查找调研报告.md](docs/重复视频查找调研报告.md) — 上游方案调研
+- [docs/ClipSieve-使用说明.txt](docs/ClipSieve-使用说明.txt) — 面向使用者的启动、扫描、删除与数据位置说明
 - [AGENTS.md](AGENTS.md) — 施工指南：构建约束、已验证行为、必踩的坑、提交纪律
 
 ## 许可

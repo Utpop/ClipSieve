@@ -1,8 +1,8 @@
 # ClipSieve — Agent 施工指南
 
-> 给自动化 Agent 的开工手册。业务设计与算法背景见
-> [docs/ClipSieve-代码设计.md](docs/ClipSieve-代码设计.md)，上游调研见
-> [docs/重复视频查找调研报告.md](docs/重复视频查找调研报告.md)。
+> 给自动化 Agent 的开工手册。算法背景、参数依据与 schema 说明都在本文件里：第 7 节
+> 是已验证的行为，第 8 节与 8.5 节记录每一条「改回去就会坏」的约束及其实测数字。
+> 面向用户的操作说明在 [docs/ClipSieve-使用说明.txt](docs/ClipSieve-使用说明.txt)。
 
 ## 1. 项目定位
 
@@ -228,11 +228,12 @@ clip90、noaudio25、unrelated。
 ## 11. 提交纪律
 
 * **每轮改动结束都要 `git commit` + `git push`（用户已明确要求，长期有效）。**
-  每条消息一个提交，提交信息写清：改了什么、怎么验证的、是否偏离设计文档。
+  每条消息一个提交，提交信息写清：改了什么、怎么验证的、是否偏离了本文件第 7～8 节的约束。
 * 推送前必须先过 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
   `cargo test --workspace`；有失败就不提交。
 * 版本号随每次发布递增 0.1（`Cargo.toml` 的 `workspace.package.version` 与
   `scripts/package.sh` 的默认版本一起改）。
 * 改算法语义必须同时 bump `settings_key` 或 `fingerprint_key`
-* 设计文档与实现冲突时，改实现的同时**同步修正文档**
+* 实现与本文件冲突时，改实现的同时**同步修正本文件**：第 7 节的行为表和第 8 节的
+  约束必须与代码一致，否则下一个 Agent 会照着错的说明改。
 * `EXE/` 是发布产物，已加入 `.gitignore`，不进仓库
