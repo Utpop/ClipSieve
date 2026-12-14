@@ -427,7 +427,6 @@ fn group_card(
                         palette,
                         &member.entry,
                         state.images.thumbnail(
-                            ctx.ctx,
                             ctx.engine,
                             &member.entry.path,
                             member.entry.duration_ms / 3,
@@ -490,12 +489,9 @@ fn group_card(
                         ui,
                         palette,
                         &entry,
-                        state.images.thumbnail(
-                            ctx.ctx,
-                            ctx.engine,
-                            &entry.path,
-                            entry.duration_ms / 3,
-                        ),
+                        state
+                            .images
+                            .thumbnail(ctx.engine, &entry.path, entry.duration_ms / 3),
                         selected,
                         Some(role),
                         trailing_w,
@@ -689,12 +685,10 @@ fn pair_card(
             ui.horizontal(|ui| {
                 for (entry, role) in [(&source, MemberRole::Source), (&clip, MemberRole::Clip)] {
                     let selected = state.selection.contains(&entry.id);
-                    let thumb = state.images.thumbnail(
-                        ctx.ctx,
-                        ctx.engine,
-                        &entry.path,
-                        entry.duration_ms / 3,
-                    );
+                    let thumb =
+                        state
+                            .images
+                            .thumbnail(ctx.engine, &entry.path, entry.duration_ms / 3);
                     let response = ui
                         .allocate_ui_with_layout(
                             vec2(half, theme::ROW_HEIGHT),

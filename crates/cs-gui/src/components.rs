@@ -263,7 +263,6 @@ impl ImageCache {
     /// at all would otherwise be requested on every frame of the animation.
     pub fn thumbnail(
         &mut self,
-        ctx: &egui::Context,
         engine: &Engine,
         path: &Path,
         ts_ms: u64,
@@ -286,7 +285,6 @@ impl ImageCache {
                 height: THUMB_H,
             });
         }
-        let _ = ctx;
         None
     }
 
@@ -305,7 +303,6 @@ impl ImageCache {
     /// Returns a preview texture, requesting it when it is missing.
     pub fn preview(
         &mut self,
-        ctx: &egui::Context,
         engine: &Engine,
         path: &Path,
         ts_ms: u64,
@@ -328,7 +325,6 @@ impl ImageCache {
                 height: PREVIEW_H,
             });
         }
-        let _ = ctx;
         None
     }
 
@@ -1163,7 +1159,6 @@ impl VirtualList {
             y += self.height(*key) + gap;
         }
         let total = (y - gap).max(0.0);
-        let estimate = self.estimate;
         let mut remeasured = false;
 
         egui::ScrollArea::vertical()
@@ -1213,7 +1208,6 @@ impl VirtualList {
             // the next frame can draw the right cards.
             ui.ctx().request_repaint();
         }
-        let _ = estimate;
     }
 }
 

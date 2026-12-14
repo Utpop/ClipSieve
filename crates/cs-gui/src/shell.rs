@@ -312,9 +312,7 @@ pub fn detail(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palett
     };
 
     let preview_ts = entry.duration_ms / 3;
-    let texture = state
-        .images
-        .preview(ctx.ctx, ctx.engine, &entry.path, preview_ts);
+    let texture = state.images.preview(ctx.engine, &entry.path, preview_ts);
 
     // The preview is capped rather than scaled to the pane width. At the default width
     // the 16:9 frame alone was 180 px of an 700 px column, and with a file name, two
