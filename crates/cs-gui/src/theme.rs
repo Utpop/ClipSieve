@@ -238,6 +238,12 @@ pub fn install_style(ctx: &egui::Context) {
             style.spacing.slider_width = 140.0;
             style.spacing.combo_width = 120.0;
             style.spacing.scroll.bar_width = 10.0;
+            // Text is not selectable anywhere in this window. With the default the drag
+            // that starts on a file name selects the label instead of the row, so the
+            // most natural place to click a video did nothing but highlight its text.
+            // Nothing in this interface is meant to be copied out: the paths are opened
+            // from the context menu and the report is exported to a file.
+            style.interaction.selectable_labels = false;
             style.visuals = visuals_of(&palette);
         });
     }

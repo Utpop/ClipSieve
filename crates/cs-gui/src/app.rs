@@ -821,6 +821,21 @@ impl eframe::App for ClipSieveApp {
                 shell::toolbar(ui, &mut ctx_action, &mut self.state, &palette);
             });
 
+        // The shortcut sheet sits directly under the toolbar, only while it is open. It is
+        // a panel rather than a modal: nothing in it needs an answer, and a modal would
+        // cover the scanning that keeps running behind it.
+        if self.state.flags.help_open {
+            egui::Panel::top("help-sheet")
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.surface)
+                        .inner_margin(egui::Margin::symmetric(theme::PANE_PAD_X, 4)),
+                )
+                .show(ui, |ui| {
+                    shell::help_sheet(ui, &mut self.state, &palette);
+                });
+        }
+
         // The filter panel is no longer a top strip between the toolbar and the page:
         // it was rendered above the navigation rail and the page header, which reads as
         // window chrome rather than as part of the library view. The library pages draw

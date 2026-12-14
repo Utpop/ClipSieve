@@ -115,7 +115,6 @@ clipsieve init-config [PATH]          # 写默认配置
 | 双轨时间轴 | 可用 | 刻度右端留 18 px，首末刻度标签改用 LEFT/RIGHT 对齐，不再溢出控件 |
 | 全窗边距统一 | 可用 | `theme::PANE_PAD_X = 12` 用于工具栏/状态栏/错误条/详情栏/中央区；卡片两栏用 `(available - item_spacing.x)/2`，不叠加 `add_space` |
 | 刷新图标 | 可用 | 300° 圆弧 + 由终点切向算出的箭头两臂（`icons::rotate`） |
-| 工具栏精简 | 可用 | 工具栏只剩运行状态与刷新/导出/设置；搜索框、产品名、筛选按钮、以及全部分页动作按钮都已移除 |
 | 筛选面板位置 | 可用 | `filter_popup` 由库页面在 `library_toolbar` 下方绘制，工具栏与 `app.rs` 不再有 top 筛选面板；筛选按钮只在页面搜索框旁 |
 | 设置重置 | 可用 | 设置页表头「恢复默认值」：`Config::default()` 覆盖全部参数，保留仍存在的组件路径；失效路径丢弃后走 `adopt_downloaded` |
 | 无控制台闪烁 | 可用 | `cs-media::proc::hide_console` 统一设 `CREATE_NO_WINDOW`，probe / 缩略图 / 预览不再弹黑框 |
@@ -127,8 +126,9 @@ clipsieve init-config [PATH]          # 写默认配置
 | 指纹配对 | 可用 | `count_matches` 按时间戳取最近样本配对，网格漂移不再把真副本判成不相关 |
 | 阶段进度 | 可用 | 读取指纹、音频匹配、嵌入投票、画面确认、聚类各自上报 Stage；进度事件携带当前文件 |
 | 暂停语义 | 可用 | worker 循环开头检查 `PauseToken`，暂停立即生效，不再等有界通道填满 |
+| 工具栏内容 | 可用 | 工具栏只放别处没有的：运行状态/文件计数、数据目录（点击打开）、快捷键表、刷新/导出/设置 |
+| 文字不可选中 | 可用 | `style.interaction.selectable_labels = false`；否则从文件名开始的拖动只会选中标签而不是整行 |
 | 停止按钮 | 可用 | 扫描/比对跑在独立线程（`spawn_job`），命令循环始终在 `recv_timeout`，`Cancel`/`SetPaused` 立即生效；停止走 `ScanCancelled`/`CompareCancelled` 提示而非错误条 |
-| 工具栏不重复 | 可用 | 工具栏只保留运行状态 + 刷新/导出/设置；“添加目录/开始扫描/比对/暂停/停止”只在“扫描任务”页 |
 | 启动提升权限 | 可用 | `cs-elevate` 用 runas 重启自身（`CS_ELEVATE_CHECK=1` 可静默自检）；不放 manifest 是因为 manifest 覆盖全部 target，测试二进制会被 UAC 挡住（os error 740）|
 | CJK 标签字号 | 可用 | 导航 14 px、按钮 13.5 px；13 px 下无 hinting 的雅黑会把「历」内部细笔画并进相邻像素 |
 | 发布包 | 可用 | `scripts/package.sh` → `EXE/ClipSieve-<version>.zip`（单个 exe + 使用说明，不内置 ffmpeg/模型） |

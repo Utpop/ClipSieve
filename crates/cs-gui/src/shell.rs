@@ -30,8 +30,8 @@ pub fn toolbar(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palet
         // themselves, and they were also the only ones that could be pressed while the page
         // showing the real progress said something different.
         //
-        // What stays is the part that is not duplicated anywhere: the run state, and the
-        // three window level commands.
+        // What is here is what exists nowhere else: the run state, where the database lives,
+        // and the shortcut sheet. Nothing in this strip appears on any page.
         let busy = state.is_busy();
         let paused = state.task.as_ref().is_some_and(|t| t.paused);
         if busy {
@@ -41,7 +41,21 @@ pub fn toolbar(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palet
                     .text_style(icons::TextStyleName::Caption.font())
                     .color(color),
             );
+        } else {
+            // The idle counterpart of the same slot: an empty strip where the state used to
+            // be reads as a broken toolbar, and the count is the one number the user wants
+            // before starting a run.
+            ui.label(
+                RichText::new(format!(
+                    "就绪 · {} 个文件 · {} 组",
+                    state.library.total_files,
+                    state.library.groups.len()
+                ))
+                .text_style(icons::TextStyleName::Caption.font())
+                .color(palette.text_weak),
+            );
         }
+
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if icons::button(ui, Icon::Settings, 16.0, palette.text_weak)
                 .on_hover_text("设置")
@@ -53,19 +67,114 @@ pub fn toolbar(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palet
             // own filter button next to the search field, and two controls that open the
             // same popup on the same screen is one control too many.
             if icons::button(ui, Icon::Export, 16.0, palette.text_weak)
-                .on_hover_text("导出报告")
+                .on_hover_text("导出报告 (Ctrl+S)")
                 .clicked()
             {
                 ctx.action = AppAction::Export;
             }
             if icons::button(ui, Icon::Refresh, 16.0, palette.text_weak)
-                .on_hover_text("重新载入库")
+                .on_hover_text("重新载入库 (F5)")
                 .clicked()
             {
                 ctx.action = AppAction::Reload;
             }
+            if icons::button(ui, Icon::Info, 16.0, palette.text_weak)
+                .on_hover_text("快捷键与数据位置")
+                .clicked()
+            {
+                state.flags.help_open = !state.flags.help_open;
+            }
+            // Where the library actually lives. The data directory is a real question —
+            // portable installs, backups, "why did my library disappear on the other
+            // machine" — and it is answered nowhere else in the window.
+            let db = data_directory_label();
+            if icons::button(ui, Icon::Folder, 16.0, palette.text_weak)
+                .on_hover_text(format!("数据目录：{db}\n点击打开"))
+                .clicked()
+            {
+                ctx.action = AppAction::Reveal(data_directory_path());
+            }
         });
     });
+}
+
+/// Opens the shortcut sheet and the data directory note under the toolbar.
+///
+/// It is a panel rather than a modal dialog because nothing here needs an answer: the
+/// user reads it and continues, and a modal would block the scanning that is still
+/// running behind it.
+pub fn help_sheet(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
+    if !state.flags.help_open {
+        return;
+    }
+    egui::Frame::new()
+        .fill(palette.surface_raised)
+        .stroke(Stroke::new(1.0, palette.border))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS))
+        .inner_margin(10)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_title(ui, palette, "快捷键");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icons::button(ui, Icon::Close, 12.0, palette.text_weak).clicked() {
+                        state.flags.help_open = false;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            // Two columns so the sheet stays short: twelve rows stacked vertically would
+            // push the page down for a reference nobody reads twice.
+            egui::Grid::new("shortcut-sheet")
+                .num_columns(4)
+                .spacing([18.0, 4.0])
+                .show(ui, |ui| {
+                    for (index, (keys, what)) in SHORTCUTS.iter().enumerate() {
+                        caption(ui, palette, keys);
+                        ui.label(
+                            RichText::new(*what)
+                                .text_style(egui::TextStyle::Body)
+                                .color(palette.text),
+                        );
+                        if index % 2 == 1 {
+                            ui.end_row();
+                        }
+                    }
+                });
+            ui.add_space(6.0);
+            caption(
+                ui,
+                palette,
+                &format!("数据目录：{}", data_directory_label()),
+            );
+        });
+}
+
+/// Every global shortcut, in the order the sheet lists them.
+///
+/// Kept next to the drawing code rather than in `app.rs` where the keys are handled: a
+/// table that lives anywhere else drifts from the binding the first time one changes.
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("Ctrl+O", "添加目录"),
+    ("Ctrl+S", "导出报告"),
+    ("F5", "重新载入库"),
+    ("Ctrl+F", "搜索当前页"),
+    ("Ctrl+1…6", "切换页面"),
+    ("Ctrl+A", "全选当前页"),
+    ("Delete", "删除选中文件"),
+    ("Esc", "清空选择并关闭弹层"),
+];
+
+/// The data directory, spelled the way the user would have to type it.
+fn data_directory_label() -> String {
+    cs_store::DataDirs::platform_default()
+        .root
+        .display()
+        .to_string()
+}
+
+/// The data directory as a path.
+fn data_directory_path() -> PathBuf {
+    cs_store::DataDirs::platform_default().root
 }
 
 /// The filter panel, drawn directly under the library toolbar while it is open.
@@ -657,9 +766,9 @@ mod tests {
             .split("pub fn toolbar")
             .nth(1)
             .expect("the toolbar function exists")
-            .split("/// The filter panel")
+            .split("pub fn help_sheet")
             .next()
-            .expect("the toolbar ends before the filter panel");
+            .expect("the toolbar ends before the shortcut sheet");
         // The assertion looks for a button built with that label rather than for the bare
         // word: the run state legitimately says "已暂停", which contains "暂停".
         for label in ["添加目录", "开始扫描", "停止", "比对", "暂停"] {
@@ -673,9 +782,56 @@ mod tests {
             !toolbar.contains("labeled_button"),
             "the toolbar draws no action buttons at all"
         );
-        for kept in ["Icon::Refresh", "Icon::Export", "Icon::Settings"] {
+        // What the toolbar does carry is content that exists nowhere else: the run state,
+        // the data directory and the shortcut sheet.
+        for kept in [
+            "Icon::Refresh",
+            "Icon::Export",
+            "Icon::Settings",
+            "Icon::Info",
+            "Icon::Folder",
+        ] {
             assert!(toolbar.contains(kept), "{kept} stays in the toolbar");
         }
+    }
+
+    #[test]
+    fn the_shortcut_sheet_lists_every_global_binding() {
+        // A sheet that misses a key is worse than none: the user trusts it and finds out
+        // the hard way. Every global shortcut handled in app.rs needs a row here.
+        let handler = include_str!("app.rs");
+        for (label, key) in [
+            ("Ctrl+O", "Key::O"),
+            ("Ctrl+S", "Key::S"),
+            ("F5", "Key::F5"),
+            ("Ctrl+F", "Key::F"),
+            ("Ctrl+A", "Key::A"),
+            ("Delete", "Key::Delete"),
+            ("Esc", "Key::Escape"),
+        ] {
+            assert!(
+                handler.contains(key),
+                "{key} is not handled, so {label} does not belong in the sheet"
+            );
+            assert!(
+                super::SHORTCUTS.iter().any(|(keys, _)| *keys == label),
+                "{label} is handled but missing from the sheet"
+            );
+        }
+    }
+
+    #[test]
+    fn text_is_not_selectable_anywhere() {
+        // A drag that starts on a file name used to select the label instead of the row,
+        // so the most natural place to click a video did nothing but highlight its text.
+        let ctx = egui::Context::default();
+        crate::theme::install_style(&ctx);
+        assert!(
+            !ctx.style_of(egui::Theme::Light)
+                .interaction
+                .selectable_labels,
+            "labels must not swallow the click that selects the row"
+        );
     }
 
     #[test]

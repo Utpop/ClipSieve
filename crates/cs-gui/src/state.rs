@@ -272,9 +272,16 @@ pub struct AppState {
 /// consumes them. Grouping also keeps the struct's boolean count honest — a struct
 /// with eight independent bools is a state machine that was never written down.
 #[derive(Clone, Copy, Debug, Default)]
+// Four one-shot flags that share a lifetime, documented as a group above. Splitting them
+// into a state machine would be paperwork; the lint exists to catch a struct that grew
+// unrelated bools, and every field here is set by an input event and cleared by the
+// widget that consumes it.
+#[allow(clippy::struct_excessive_bools)]
 pub struct UiFlags {
     /// True when the filter popup is open.
     pub filter_open: bool,
+    /// True when the shortcut sheet is open from the toolbar.
+    pub help_open: bool,
     /// Set when Ctrl+F asked for the search field, cleared once it has focus.
     pub focus_search: bool,
     /// Set when a background answer is still outstanding and the window must keep
