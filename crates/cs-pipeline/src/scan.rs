@@ -247,45 +247,80 @@ fn sample_dense(
     let mut timeline: Vec<Option<QuantEmbedding>> =
         vec![None; slots.min(cfg.ai.max_frames_per_file)];
 
-    let mut frames: Vec<(u64, Rgb224)> = Vec::new();
+    // Frames are embedded in batches as they arrive rather than collected first. A
+    // single 224x224 RGB frame is 150 kB, so buffering the whole file at a 400 frame cap
+    // cost about 60 MB per worker, and six workers scanning in parallel would hold
+    // hundreds of megabytes for no reason: nothing needs the frames once the embedding
+    // exists.
+    let model = match &cfg.ai.model_path {
+        Some(p) => p.clone(),
+        None => cs_ai::default_model_path(&cs_store::DataDirs::platform_default().ai_dir()),
+    };
+    let mut pending: Vec<(u64, Rgb224)> = Vec::with_capacity(cfg.ai.max_batch.max(1));
+    let mut embed_error: Option<PipelineError> = None;
     let interval = Duration::from_millis(source_interval);
     tools.stream_dense_frames(
         path,
         interval,
         cfg.ai.max_frames_per_file,
         info.duration,
-        &mut |ts, frame| frames.push((ts, frame)),
+        // The streaming callback cannot fail, so a batch error is parked here and
+        // reported once the decode finishes: continuing without embeddings would
+        // produce a file that silently has no dense timeline.
+        &mut |ts, frame| {
+            if embed_error.is_some() {
+                return;
+            }
+            pending.push((ts, frame));
+            if pending.len() >= cfg.ai.max_batch.max(1) {
+                if let Err(e) =
+                    embed_pending(&model, cfg, &mut pending, &mut timeline, source_interval)
+                {
+                    embed_error = Some(e);
+                }
+            }
+        },
         cancel,
     )?;
-
-    if frames.is_empty() {
-        return Ok((timeline, source_interval));
+    if let Some(e) = embed_error {
+        return Err(e);
     }
-    // The model path falls back to the cache directory. Passing an empty path when
-    // the configuration leaves it unset made the embedder report a missing file
-    // named "", which is unusable as a diagnostic.
-    let model = match &cfg.ai.model_path {
-        Some(p) => p.clone(),
-        None => cs_ai::default_model_path(&cs_store::DataDirs::platform_default().ai_dir()),
-    };
-    // The session is process wide, not per worker: ONNX Runtime allows one
-    // environment per process, so a per-thread load fails from the second worker
-    // onwards with "only one environment is allowed per process".
-    let refs: Vec<&Rgb224> = frames.iter().map(|(_, f)| f).collect();
+    embed_pending(&model, cfg, &mut pending, &mut timeline, source_interval)?;
+    Ok((timeline, source_interval))
+}
+
+/// Embeds whatever has accumulated and writes it into the timeline.
+///
+/// The session is process wide, not per worker: ONNX Runtime allows one environment per
+/// process, so a per-thread load fails from the second worker onwards with "only one
+/// environment is allowed per process".
+fn embed_pending(
+    model: &Path,
+    cfg: &Config,
+    pending: &mut Vec<(u64, Rgb224)>,
+    timeline: &mut [Option<QuantEmbedding>],
+    interval_ms: u64,
+) -> Result<(), PipelineError> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let refs: Vec<&Rgb224> = pending.iter().map(|(_, f)| f).collect();
     let embeddings = cs_ai::embed_batch(
-        &model,
+        model,
         cfg.ai.runtime_path.as_deref(),
         cfg.ai.intra_threads,
         cfg.ai.max_batch,
         &refs,
     )?;
-    for ((ts, _), e) in frames.iter().zip(embeddings) {
-        let idx = usize::try_from(ts / source_interval.max(1)).unwrap_or(0);
+    for ((ts, _), e) in pending.iter().zip(embeddings) {
+        let idx = usize::try_from(ts / interval_ms.max(1)).unwrap_or(0);
         if idx < timeline.len() {
             timeline[idx] = Some(e);
         }
     }
-    Ok((timeline, source_interval))
+    // The frames are dropped here rather than kept: nothing downstream needs the pixels.
+    pending.clear();
+    Ok(())
 }
 
 #[cfg(test)]

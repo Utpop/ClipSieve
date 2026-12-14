@@ -41,7 +41,11 @@ pub struct CompareInput {
     /// True when the audio fingerprint may take part in matching.
     pub audio_usable: bool,
     /// Dense embedding slots, empty when the AI pass did not run.
-    pub dense: Vec<Option<cs_core::QuantEmbedding>>,
+    ///
+    /// Shared rather than owned so that reading it for a pair does not copy the whole
+    /// 384-dimensional sequence: a long file holds hundreds of entries and every
+    /// comparison used to clone both sides before looking at them.
+    pub dense: std::sync::Arc<Vec<Option<cs_core::QuantEmbedding>>>,
     /// Dense grid spacing in milliseconds.
     pub dense_interval_ms: u32,
 }
@@ -62,7 +66,7 @@ impl CompareInput {
     pub fn timeline(&self) -> DenseTimeline {
         DenseTimeline {
             interval_ms: self.dense_interval_ms,
-            frames: self.dense.clone(),
+            frames: self.dense.as_ref().clone(),
         }
     }
 }
@@ -314,9 +318,15 @@ fn ai_pairs(
         let (Some(short), Some(long)) = (by_id.get(&cand.short), by_id.get(&cand.long)) else {
             continue;
         };
-        let long_tl = long.timeline();
-        let short_tl = short.timeline();
-        let Some(m) = cs_ai::match_timelines(&long_tl, &short_tl, &vote_cfg) else {
+        // The slots are read in place: building a timeline view per pair copied the whole
+        // embedding sequence of both files on every candidate.
+        let Some(m) = cs_ai::match_timeline_parts(
+            long.dense.as_slice(),
+            long.dense_interval_ms,
+            short.dense.as_slice(),
+            short.dense_interval_ms,
+            &vote_cfg,
+        ) else {
             continue;
         };
         let first = short.duration_ms.min(long.duration_ms);
@@ -511,7 +521,7 @@ mod tests {
             words: Vec::new(),
             words_per_sec: 8.077,
             audio_usable: false,
-            dense: Vec::new(),
+            dense: std::sync::Arc::new(Vec::new()),
             dense_interval_ms: 5000,
         }
     }

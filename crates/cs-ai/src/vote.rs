@@ -6,7 +6,7 @@
 //! with it therefore separates a real containment from an accidental similarity.
 
 use cs_core::fingerprint::DenseTimeline;
-use cs_core::types::TimeRange;
+use cs_core::types::{QuantEmbedding, TimeRange};
 
 use crate::embedding::{cosine, hamming, sign_signature, signature_bound, SIGN_WORDS};
 
@@ -49,6 +49,32 @@ impl Default for VoteConfig {
     }
 }
 
+/// Borrowed view of a dense slot sequence and its spacing.
+///
+/// The voter only needs the slots and the interval, and taking them by reference is what
+/// lets a caller that already owns the slots run the vote without copying them. The
+/// methods mirror [DenseTimeline] so the body reads the same either way.
+struct TimelineView<'a> {
+    interval_ms: u32,
+    frames: &'a [Option<QuantEmbedding>],
+}
+
+impl TimelineView<'_> {
+    fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    fn ts_ms(&self, i: usize) -> u64 {
+        let idx = u64::try_from(i).unwrap_or(u64::MAX);
+        idx.saturating_mul(u64::from(self.interval_ms))
+    }
+
+    fn span_ms(&self) -> u64 {
+        let n = u64::try_from(self.frames.len()).unwrap_or(u64::MAX);
+        n.saturating_mul(u64::from(self.interval_ms))
+    }
+}
+
 /// Result of a successful containment vote.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PartialMatch {
@@ -87,6 +113,36 @@ pub fn match_timelines(
     clip: &DenseTimeline,
     cfg: &VoteConfig,
 ) -> Option<PartialMatch> {
+    match_timeline_parts(
+        &source.frames,
+        source.interval_ms,
+        &clip.frames,
+        clip.interval_ms,
+        cfg,
+    )
+}
+
+/// Votes on the offset between two slot sequences held as plain slices.
+///
+/// The pair comparison holds the slots in the library projection, so building a
+/// `DenseTimeline` for it copied several hundred 384-dimensional embeddings per pair.
+/// This entry point reads them in place; the timeline form is a thin wrapper.
+#[must_use]
+pub fn match_timeline_parts(
+    source: &[Option<QuantEmbedding>],
+    source_interval_ms: u32,
+    clip: &[Option<QuantEmbedding>],
+    clip_interval_ms: u32,
+    cfg: &VoteConfig,
+) -> Option<PartialMatch> {
+    let source = TimelineView {
+        interval_ms: source_interval_ms,
+        frames: source,
+    };
+    let clip = TimelineView {
+        interval_ms: clip_interval_ms,
+        frames: clip,
+    };
     if source.is_empty() || clip.is_empty() {
         return None;
     }
@@ -174,7 +230,7 @@ pub fn match_timelines(
     // accidental frame matches scattered across a clip produced a reported shared
     // range longer than the clip itself, and every pair in a folder of unrelated
     // files came out as "same content".
-    let covered = covered_clip_span(&consistent, clip, cfg);
+    let covered = covered_clip_span(&consistent, &clip, cfg);
     let (cover_start, cover_end) = covered?;
     // The share is measured against the clip duration in milliseconds, not against
     // the number of slots: dividing by the slot count produced values above one and
@@ -355,7 +411,7 @@ fn covered_frame_range(
 /// scattered over the whole clip.
 fn covered_clip_span(
     consistent: &[&(i64, f32, usize, usize)],
-    clip: &DenseTimeline,
+    clip: &TimelineView<'_>,
     cfg: &VoteConfig,
 ) -> Option<(u64, u64)> {
     if consistent.is_empty() {
@@ -529,6 +585,28 @@ mod tests {
         assert!(meets_min_duration(8000, 8.0));
         assert!(!meets_min_duration(7999, 8.0));
         assert!(meets_min_duration(3_600_000, 8.0));
+    }
+
+    #[test]
+    fn the_slice_entry_point_agrees_with_the_timeline_one() {
+        // The pipeline holds the slots directly and reads them in place; the two entry
+        // points must not diverge, so the same inputs are voted on through both.
+        let source = timeline(5000, 0..60);
+        let mut clip = DenseTimeline::new(5000);
+        for seed in 20..25 {
+            clip.push(Some(emb(seed)));
+        }
+        let cfg = VoteConfig::default();
+        let via_timeline = match_timelines(&source, &clip, &cfg).expect("timeline match");
+        let via_slices = match_timeline_parts(
+            &source.frames,
+            source.interval_ms,
+            &clip.frames,
+            clip.interval_ms,
+            &cfg,
+        )
+        .expect("slice match");
+        assert_eq!(via_timeline, via_slices);
     }
 
     #[test]

@@ -59,7 +59,7 @@ fn main() -> anyhow::Result<()> {
             words,
             words_per_sec: wps,
             audio_usable: usable,
-            dense,
+            dense: std::sync::Arc::new(dense),
             dense_interval_ms: 5000,
         });
     }
@@ -111,7 +111,13 @@ fn main() -> anyhow::Result<()> {
                 na.dense.len(),
                 na.dense_interval_ms
             );
-            match cs_ai::match_timelines(&src.timeline(), &na.timeline(), &cfg) {
+            match cs_ai::match_timeline_parts(
+                src.dense.as_slice(),
+                src.dense_interval_ms,
+                na.dense.as_slice(),
+                na.dense_interval_ms,
+                &cfg,
+            ) {
                 Some(m) => println!(
                     "MATCH offset={} hits={} sim={:.3} segments={:?}",
                     m.offset_ms, m.hit_count, m.similarity, m.segments

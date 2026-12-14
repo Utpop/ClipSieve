@@ -22,8 +22,8 @@ pub use embedding::{
 };
 pub use error::AiError;
 pub use vote::{
-    adaptive_min_hits, grid_intervals, match_timelines, meets_min_duration, PartialMatch,
-    VoteConfig,
+    adaptive_min_hits, grid_intervals, match_timeline_parts, match_timelines, meets_min_duration,
+    PartialMatch, VoteConfig,
 };
 
 #[cfg(feature = "onnx")]

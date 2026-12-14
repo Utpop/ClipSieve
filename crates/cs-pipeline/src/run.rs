@@ -463,7 +463,7 @@ pub fn run_compare(
             words,
             words_per_sec: wps,
             audio_usable: usable,
-            dense,
+            dense: std::sync::Arc::new(dense),
             dense_interval_ms: interval,
         });
     }
