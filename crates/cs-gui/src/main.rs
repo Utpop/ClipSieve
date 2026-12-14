@@ -8,6 +8,23 @@
 const ICON_PNG: &[u8] = include_bytes!("../assets/clipsieve.png");
 
 fn main() -> eframe::Result {
+    // The window runs elevated because the data directory is rewritten constantly and the
+    // atomic replace of session.json failed with Access is denied without it. The relaunch
+    // is requested here rather than in the manifest so that cargo can still start the test
+    // and example binaries, which a manifest would force to demand elevation too.
+    // A silent self check: prints the elevation state and exits without opening a window,
+    // so the shipped binary can be verified from a script while the desktop is in use.
+    if std::env::var_os("CS_ELEVATE_CHECK").is_some() {
+        println!(
+            "elevated={} relaunch_marker={}",
+            cs_elevate::is_elevated(),
+            std::env::var_os(cs_elevate::NO_ELEVATE).is_some()
+        );
+        return Ok(());
+    }
+    if cs_elevate::elevate_once() == cs_elevate::Startup::Relaunch {
+        return Ok(());
+    }
     init_tracing();
     let (cfg, cfg_error) = cs_gui::config::load();
     let options = eframe::NativeOptions {

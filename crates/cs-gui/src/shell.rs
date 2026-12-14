@@ -150,6 +150,13 @@ const NAV_ICON_X: f32 = 20.0;
 /// Left edge of the label column in the navigation rail.
 const NAV_LABEL_X: f32 = 36.0;
 
+/// Point size of a navigation label.
+///
+/// Chinese labels are rendered by Microsoft YaHei without hinting, and at 13 px a dense
+/// character such as 历 loses the thin strokes inside 力 to the pixel grid. 14 px is the
+/// smallest size at which every navigation entry stays readable.
+const NAV_LABEL_SIZE: f32 = 14.0;
+
 /// The left navigation rail.
 pub fn nav(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
     ui.add_space(6.0);
@@ -201,7 +208,11 @@ pub fn nav(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
             egui::pos2(rect.left() + 36.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             page.label(),
-            egui::FontId::new(13.0, egui::FontFamily::Proportional),
+            // 14 rather than 13: Chinese labels are rendered by Microsoft YaHei without
+            // hinting, and at 13 px a dense character such as 历 loses the two diagonal
+            // strokes of its inner 力 to the pixel grid. The label column has room for it
+            // and the extra point is what makes every nav entry readable.
+            egui::FontId::new(NAV_LABEL_SIZE, egui::FontFamily::Proportional),
             if active {
                 palette.text
             } else {
@@ -662,6 +673,24 @@ pub fn pick_folders() -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// The navigation label size is the smallest one that keeps CJK strokes apart.
+    ///
+    /// The assertion pins the value so a future "let us make the rail tighter" change has
+    /// to consider the characters it is shrinking; the reasoning is in the constant. The
+    /// rendered result is checked by `examples/glyphprobe.rs`.
+    #[test]
+    fn the_navigation_label_size_stays_readable() {
+        let size = super::NAV_LABEL_SIZE;
+        assert!(
+            size >= 14.0,
+            "14 px is the floor for unhinted CJK; got {size}"
+        );
+        assert!(
+            size <= 16.0,
+            "a larger label no longer fits the rail: {size}"
+        );
+    }
+
     #[test]
     fn folder_picking_is_never_called_from_a_test() {
         // The picker opens a native dialog, so the only thing worth asserting here is

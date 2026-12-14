@@ -346,7 +346,10 @@ pub fn labeled_button(
     emphasised: bool,
     enabled: bool,
 ) -> Response {
-    let font = FontId::new(13.0, egui::FontFamily::Proportional);
+    // 13.5 rather than 13: the label is rasterised by Microsoft YaHei without hinting,
+    // and at 13 px a dense Chinese character (历, 描) loses its thin inner strokes. The
+    // half point brings them back without changing any layout metric that matters.
+    let font = FontId::new(13.5, egui::FontFamily::Proportional);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER);

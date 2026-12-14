@@ -18,6 +18,7 @@ cs-ai = { path = "crates/cs-ai" }
 cs-index = { path = "crates/cs-index" }
 cs-match = { path = "crates/cs-match" }
 cs-store = { path = "crates/cs-store" }
+cs-elevate = { path = "crates/cs-elevate" }
 cs-pipeline = { path = "crates/cs-pipeline" }
 
 thiserror = "2"

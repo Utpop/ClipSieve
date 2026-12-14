@@ -15,6 +15,7 @@ path = "src/main.rs"
 cs-core.workspace = true
 cs-pipeline.workspace = true
 cs-store.workspace = true
+cs-elevate.workspace = true
 anyhow = "1"
 crossbeam-channel.workspace = true
 serde.workspace = true
