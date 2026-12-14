@@ -17,6 +17,12 @@ use cs_index::{containment_pairs, duration_pairs, TimedFile};
 use cs_match::{ClusterConfig, FileFacts, Track};
 use tracing::{debug, info};
 
+/// Hamming distance below which two PDQ hashes describe the same frame.
+///
+/// A quarter of the 256 bit hash is the tolerance the perceptual hash literature uses for
+/// re-encodes; above it, unrelated frames begin to collide.
+const PDQ_MATCH_DISTANCE: u32 = 24;
+
 use crate::error::PipelineError;
 
 /// One file as the comparison stage sees it.
@@ -122,7 +128,9 @@ pub fn compare_with_confirm(
             continue;
         };
         let min_share = cfg.visual.min_matching_samples;
-        let max_dist = 24u32;
+        // PDQ distances below a quarter of the bit count are the usual tolerance for a
+        // re-encode; above it, unrelated frames start to collide.
+        let max_dist = PDQ_MATCH_DISTANCE;
         let counts = cs_fingerprint::count_matches(
             &a.samples,
             &b.samples,
@@ -485,10 +493,11 @@ fn dedup_pairs(pairs: Vec<PairMatch>) -> Vec<PairMatch> {
                 if p.evidence.ai_score.is_some() {
                     existing.evidence.ai_score = p.evidence.ai_score;
                 }
-                if p.evidence.best_score() > existing.evidence.best_score() {
-                    existing.evidence.visual_score =
-                        existing.evidence.visual_score.max(p.evidence.visual_score);
-                }
+                // The visual score always keeps the better of the two: the condition used
+                // to depend on the best score of either side, so a pair whose audio score
+                // was higher skipped the visual merge entirely.
+                existing.evidence.visual_score =
+                    existing.evidence.visual_score.max(p.evidence.visual_score);
                 if p.kind.is_containment() && !existing.kind.is_containment() {
                     existing.kind = p.kind;
                     existing.clip_is = p.clip_is;

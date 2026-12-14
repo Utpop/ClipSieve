@@ -293,26 +293,43 @@ fn dominant_kind(
 }
 
 fn offset_of(id: FileId, source: FileId, pairs: &[PairMatch]) -> Option<u64> {
-    for pair in pairs {
-        if pair.clip_id() == id && pair.source_id() == source {
-            return Some(pair.offset_ms);
-        }
-        if pair.clip_id() == source && pair.source_id() == id {
-            return Some(pair.offset_ms);
-        }
-    }
-    None
-}
-
-fn shared_of(id: FileId, source: FileId, pairs: &[PairMatch]) -> Vec<cs_core::TimeRange> {
+    // A pair list sorted by score can hold a plain re-encode edge between the same two
+    // files before the containment edge; only the containment one carries a meaningful
+    // offset, so the search prefers it.
+    let mut fallback = None;
     for pair in pairs {
         let direct = pair.clip_id() == id && pair.source_id() == source;
         let reverse = pair.clip_id() == source && pair.source_id() == id;
-        if direct || reverse {
+        if !(direct || reverse) {
+            continue;
+        }
+        if pair.kind.is_containment() {
+            return Some(pair.offset_ms);
+        }
+        fallback = fallback.or(Some(pair.offset_ms));
+    }
+    fallback
+}
+
+fn shared_of(id: FileId, source: FileId, pairs: &[PairMatch]) -> Vec<cs_core::TimeRange> {
+    // Same reasoning as above: the shared intervals are only meaningful for the
+    // containment edge, so a similarity edge that happens to come first in the list does
+    // not supply them.
+    let mut fallback: Option<&Vec<cs_core::TimeRange>> = None;
+    for pair in pairs {
+        let direct = pair.clip_id() == id && pair.source_id() == source;
+        let reverse = pair.clip_id() == source && pair.source_id() == id;
+        if !(direct || reverse) {
+            continue;
+        }
+        if pair.kind.is_containment() {
             return pair.segments.clone();
         }
+        if fallback.is_none() {
+            fallback = Some(&pair.segments);
+        }
     }
-    Vec::new()
+    fallback.cloned().unwrap_or_default()
 }
 
 /// Picks the side that holds the short file, from durations alone.

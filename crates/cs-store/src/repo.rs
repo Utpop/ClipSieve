@@ -542,7 +542,6 @@ pub fn replace_groups(conn: &mut Connection, groups: &[Group]) -> Result<(), Sto
         for g in groups {
             for (seq, m) in g.members.iter().enumerate() {
                 let seq = i64::try_from(seq).unwrap_or(i64::MAX);
-                let _ = &m.shared;
                 stmt.execute(params![
                     i64::from(g.id),
                     seq,

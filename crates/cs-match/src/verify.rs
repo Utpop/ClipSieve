@@ -121,13 +121,16 @@ pub fn verify_pair(
 #[must_use]
 pub fn burst_times(center_ms: u64, lead_ms: u64, step_ms: u64, count: u32) -> Vec<u64> {
     let step = step_ms.max(1);
-    let half = u64::from(count) / 2;
+    let half = i64::try_from(u64::from(count) / 2).unwrap_or(0);
+    let start = center_ms.saturating_sub(lead_ms);
     let mut out = Vec::with_capacity(count as usize);
-    for i in 0..u64::from(count) {
-        let offset = i as i64 - half as i64;
-        let delta = offset * step as i64;
-        let ts = center_ms as i64 - lead_ms as i64 + delta.abs();
-        out.push(ts.max(0) as u64);
+    for i in 0..i64::from(count) {
+        // Negative offsets move backwards from the start of the burst, positive ones
+        // forwards. The previous form took the absolute value, which folded every early
+        // timestamp onto the same few positions and produced overlapping duplicates.
+        let delta = (i - half) * i64::try_from(step).unwrap_or(i64::from(u32::MAX));
+        let ts = i64::try_from(start).unwrap_or(i64::MAX) + delta;
+        out.push(ts.max(0).unsigned_abs());
     }
     out.sort_unstable();
     out.dedup();
@@ -199,10 +202,13 @@ mod tests {
     #[test]
     fn burst_is_centred_and_sorted() {
         let times = burst_times(10_000, 400, 33, 25);
-        assert!(!times.is_empty());
-        assert!(times.windows(2).all(|w| w[0] <= w[1]));
-        assert!(times.iter().all(|t| *t >= 9_600));
-        assert!(times.iter().all(|t| *t <= 9_600 + 25 * 33));
+        assert_eq!(times.len(), 25, "a centred burst keeps every slot");
+        assert!(times.windows(2).all(|w| w[0] < w[1]), "strictly increasing");
+        // The window starts twelve steps before the centre and ends twelve after, so it
+        // spans the lead on both sides of the expected position.
+        let half = 12 * 33;
+        assert_eq!(times[0], 9_600 - half);
+        assert_eq!(times[24], 9_600 + half);
     }
 
     #[test]

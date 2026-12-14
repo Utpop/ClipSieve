@@ -89,7 +89,11 @@ pub fn pdq_from_gray32(frame: &Gray32) -> (PdqHash, u8) {
     };
 
     let mut words = [0u64; 4];
-    for (i, value) in coef.iter().enumerate() {
+    // Bit zero is the DC coefficient, which is the frame's mean brightness and always
+    // sits above the median of the other 255 coefficients, so setting it made that bit
+    // carry no information and every non flat frame agreed on it. The comparison starts
+    // at one and the bit stays clear, which is the PDQ layout.
+    for (i, value) in coef.iter().enumerate().skip(1) {
         if *value > median {
             words[i / 64] |= 1u64 << (i % 64);
         }
@@ -146,6 +150,10 @@ pub fn pdq_from_flipped(frame: &Gray32) -> (PdqHash, u8) {
 mod tests {
     use super::*;
 
+    fn gray_from_pixels(f: impl Fn(usize, usize) -> u8) -> Gray32 {
+        gray_from_fn(f)
+    }
+
     fn gray_from_fn(f: impl Fn(usize, usize) -> u8) -> Gray32 {
         let mut buf = [0u8; 1024];
         for y in 0..SIDE {
@@ -165,6 +173,20 @@ mod tests {
             hash.0, [0u64; 4],
             "median split of equal values yields no bits"
         );
+    }
+
+    #[test]
+    fn the_dc_bit_stays_clear() {
+        // The DC coefficient is the frame mean and always sits above the median of the
+        // rest, so setting that bit made it constant. Every other bit may vary, but bit
+        // zero never carries information.
+        for pattern in [
+            gray_from_pixels(|x, y| u8::try_from((x * 8 + y * 3) % 256).unwrap()),
+            gray_from_pixels(|x, y| u8::try_from((x + y * 5) % 200).unwrap()),
+        ] {
+            let (hash, _) = pdq_from_gray32(&pattern);
+            assert_eq!(hash.0[0] & 1, 0, "the DC bit must never be set");
+        }
     }
 
     #[test]
