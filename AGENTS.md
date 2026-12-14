@@ -101,7 +101,21 @@ clipsieve init-config [PATH]          # 写默认配置
 | 片段包含（R5，无音轨） | **可用** | `noaudio25.mp4` 偏移 137.5 s（真值 140，误差 2.5 s）；走 AI 嵌入通道 |
 | burst 画面确认 | 已接入（仅否决纯 PDQ 配对） | 单进程整段取帧；音频/嵌入判定的配对不受否决 |
 | 并发扫描 | 可用 | 按 root 分组、每组独立 worker；结果经有界通道回主线程写库 |
+| 扫描中 checkpoint | 可用 | 每 `store.checkpoint_secs` 执行 `wal_checkpoint(PASSIVE)`，崩溃最多丢一个间隔 |
 | GUI | 可用 | `clipsieve-gui`：扫描/暂停/续扫/取消、分组列表与缩略图网格、片段双轨时间轴、详情面板、删除二次确认、导出、主题跟随系统 |
+| 会话持久化 | 可用 | `<data>/session.json`：目录、页面、视图、排序、筛选、主题、详情栏宽度、运行历史；退出后重开仍在 |
+| 配置持久化 | 可用 | 设置页改动即时生效并写回 `clipsieve.toml`（700 ms 防抖 + 退出补写） |
+| 缓存失效 | 可用 | 判定看大小 + mtime + `fingerprint_key`；原地重编码（等长改写）也会重算 |
+| 增量删除 | 可用 | 删文件只清涉及它的 pairs / groups，剩一个成员的组一并删除；其余结果保留 |
+| 长列表 | 可用 | 分组卡片与片段卡片按实测高度虚拟化，只绘制可见项 |
+| 列表行与详情栏排版 | 可用 | v0.1.1：行尾元数据先量宽再截断文件名（`trailing_width` + `caption_width`）、选中底色内缩 4 px、详情栏键值两列 + 预览封顶 132 px、导航栏目录与页条目同列 |
+| 控件文字居中 | 可用 | `icons::ink_bounds` 按字形墨迹居中：`labeled_button`、`badge`、缩略图角色胶囊 |
+| 缩略图卡片 | 可用 | 整卡画一次底色，缩略图裁进内边距，文字截断在 `text_rect` 内；行尾分数按实测宽度预留 |
+| 双轨时间轴 | 可用 | 刻度右端留 18 px，首末刻度标签改用 LEFT/RIGHT 对齐，不再溢出控件 |
+| 设置重置 | 可用 | 设置页表头「恢复默认值」：`Config::default()` 覆盖全部参数，保留仍存在的组件路径；失效路径丢弃后走 `adopt_downloaded` |
+| 无控制台闪烁 | 可用 | `cs-media::proc::hide_console` 统一设 `CREATE_NO_WINDOW`，probe / 缩略图 / 预览不再弹黑框 |
+| 组件按需下载 | 可用 | 设置页「外部组件」：FFmpeg / ONNX Runtime / DINOv2 模型一键下载、解压、写配置；Range 续传 + 重试，代理读环境变量 |
+| 发布包 | 可用 | `scripts/package.sh` → `EXE/ClipSieve-<version>.zip`（单个 exe + 使用说明，不内置 ffmpeg/模型） |
 
 ## 8. 七个必踩的坑（都已修，别改回去）
 
@@ -192,12 +206,17 @@ clip90、noaudio25、unrelated。
 
 ## 10. 下一步
 
-1. 每 30 s checkpoint、失败缓存、断点续扫
+1. 断点续扫：目前取消后重扫会复用已完成的行，但没有"上次停在第几个文件"的记录
 2. 播放器联动（片段对比页现在只画共享区间，不内嵌解码播放）
 
 ## 11. 提交纪律
 
-* 不自动 `git commit` / `git push`，除非用户明确要求
-* 每个里程碑一个 PR，写清：改了什么、怎么验证的、是否偏离设计文档
+* **每轮改动结束都要 `git commit` + `git push`（用户已明确要求，长期有效）。**
+  每条消息一个提交，提交信息写清：改了什么、怎么验证的、是否偏离设计文档。
+* 推送前必须先过 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo test --workspace`；有失败就不提交。
+* 版本号随每次发布递增 0.0.1（`Cargo.toml` 的 `workspace.package.version` 与
+  `scripts/package.sh` 的默认版本一起改）。
 * 改算法语义必须同时 bump `settings_key` 或 `fingerprint_key`
 * 设计文档与实现冲突时，改实现的同时**同步修正文档**
+* `EXE/` 是发布产物，已加入 `.gitignore`，不进仓库

@@ -2,6 +2,10 @@
 # Windows, but keep the default location ignored for other machines.
 /target/
 
+# Release packages produced by scripts/package.sh. The archive is a build artefact:
+# the tag names the commit it was built from, so it does not belong in the history.
+/EXE/
+
 # Local run artefacts.
 *.db
 *.db-wal

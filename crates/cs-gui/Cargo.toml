@@ -24,9 +24,18 @@ tracing-subscriber.workspace = true
 eframe = "0.38"
 egui = "0.38"
 egui_extras = "0.38"
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rfd = "0.18"
 trash = "5.4"
+
+[build-dependencies]
+# Embeds the icon, version resource and application manifest into the .exe.
+# Without it the binary has the generic console icon and Windows runs it without
+# per-monitor DPI awareness, which makes the whole window blurry on a 150 % display.
+winresource = "0.1"
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

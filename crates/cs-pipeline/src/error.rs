@@ -41,6 +41,10 @@ pub enum PipelineError {
     #[error("{0}")]
     Json(#[from] serde_json::Error),
 
+    /// A component download failed.
+    #[error("下载失败：{0}")]
+    Download(String),
+
     /// A folder could not be walked.
     #[error("cannot read {path}: {detail}")]
     Walk {

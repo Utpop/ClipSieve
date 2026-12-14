@@ -65,6 +65,8 @@ pub struct WalkedFile {
     pub path: PathBuf,
     /// Size in bytes.
     pub size: u64,
+    /// Modification time in nanoseconds since the Unix epoch.
+    pub mtime_ns: i64,
 }
 
 /// Walks every root and returns the media files it found.
@@ -136,6 +138,7 @@ pub fn walk(
                 out.push(WalkedFile {
                     path,
                     size: meta.len(),
+                    mtime_ns: mtime_of(&meta),
                 });
             }
         }
@@ -147,8 +150,17 @@ pub fn walk(
 /// Returns the modification time in nanoseconds since the Unix epoch.
 #[must_use]
 pub fn mtime_ns(path: &Path) -> i64 {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
+    std::fs::metadata(path).map_or(0, |m| mtime_of(&m))
+}
+
+/// Modification time of metadata that was already read.
+///
+/// The walker holds the metadata of every entry it accepts, so reading the
+/// timestamp from it avoids a second stat call per file. On a library of a hundred
+/// thousand files that second call is a measurable share of the walk.
+#[must_use]
+pub fn mtime_of(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .and_then(|d| i64::try_from(d.as_nanos()).ok())

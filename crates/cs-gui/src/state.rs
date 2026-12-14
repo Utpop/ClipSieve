@@ -12,12 +12,12 @@ use cs_core::{Config, FileId, Stage};
 use cs_pipeline::{CompareReport, FullLibrary, ScanReport};
 use cs_store::FileRow;
 
-use crate::components::ImageCache;
+use crate::components::{ImageCache, VirtualList};
 use crate::model::{Filter, LibraryView, Page, SortKey, ViewMode};
 use crate::theme::ThemeChoice;
 
 /// Which task is running, if any.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum TaskKind {
     /// Walking and fingerprinting.
     Scan,
@@ -67,6 +67,8 @@ pub struct TaskState {
     pub workers: usize,
     /// Files that failed so far.
     pub failures: usize,
+    /// Files that were fingerprinted and stored so far.
+    pub stored: usize,
 }
 
 impl TaskState {
@@ -88,6 +90,7 @@ impl TaskState {
             groups: 0,
             workers: 0,
             failures: 0,
+            stored: 0,
         }
     }
 
@@ -137,7 +140,7 @@ impl TaskState {
 }
 
 /// A finished run worth showing in the history page.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct HistoryEntry {
     /// When the run finished.
     pub finished: std::time::SystemTime,
@@ -155,6 +158,28 @@ pub struct HistoryEntry {
     pub elapsed: Duration,
     /// One line summary.
     pub summary: String,
+}
+
+/// State of a running component download.
+#[derive(Clone, Debug)]
+pub struct DownloadState {
+    /// Which component is being fetched.
+    pub kind: cs_pipeline::ComponentKind,
+    /// Bytes received so far.
+    pub done: u64,
+    /// Total bytes, zero when the server did not declare a length.
+    pub total: u64,
+}
+
+impl DownloadState {
+    /// Completion ratio in 0..=1, zero while the length is unknown.
+    #[must_use]
+    pub fn ratio(&self) -> f32 {
+        if self.total == 0 {
+            return 0.0;
+        }
+        (self.done as f32 / self.total as f32).clamp(0.0, 1.0)
+    }
 }
 
 /// The dialog currently open over the window.
@@ -211,20 +236,52 @@ pub struct AppState {
     pub dialog: Dialog,
     /// One line message shown in the status bar.
     pub toast: Option<(String, bool)>,
+    /// When that message was posted, so it can expire.
+    pub toast_at: Option<Instant>,
     /// Last error, shown in a dismissible banner.
     pub error: Option<String>,
     /// Decoded thumbnails and previews.
     pub images: ImageCache,
     /// Search field contents, mirrored into the filter once per frame.
     pub search: String,
-    /// True when the filter popup is open.
-    pub filter_open: bool,
+    /// Transient interface flags that are not part of the library or the task.
+    pub flags: UiFlags,
     /// Scroll offset of the settings page.
     pub settings_scroll: f32,
     /// Timestamp of the last library reload, shown in the status bar.
     pub last_reload: Option<Instant>,
+    /// Row measurements of the group list, so only the visible cards are drawn.
+    pub group_list: VirtualList,
+    /// Row measurements of the pair list on the clip page.
+    pub pair_list: VirtualList,
     /// True while the first library load is outstanding.
     pub loading: bool,
+    /// Whether ffmpeg and ffprobe were found, and which ones.
+    pub tools: cs_pipeline::ToolStatus,
+    /// Progress of the component download in flight, if any.
+    pub download: Option<DownloadState>,
+    /// True once the tool check answered, so the page can say "checking" first.
+    pub tools_checked: bool,
+}
+
+/// Small interface flags that belong to one frame or one interaction.
+///
+/// They are grouped rather than spread across [AppState] because they share a
+/// lifetime: all of them are set by an input event and cleared by the widget that
+/// consumes them. Grouping also keeps the struct's boolean count honest — a struct
+/// with eight independent bools is a state machine that was never written down.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UiFlags {
+    /// True when the filter popup is open.
+    pub filter_open: bool,
+    /// Set when Ctrl+F asked for the search field, cleared once it has focus.
+    pub focus_search: bool,
+    /// Set when a background answer is still outstanding and the window must keep
+    /// drawing to notice it.
+    ///
+    /// Only the folder picker needs this: every other asynchronous answer arrives on
+    /// the engine channel, which wakes the window itself.
+    pub pending_repaint: bool,
 }
 
 impl AppState {
@@ -250,13 +307,19 @@ impl AppState {
             theme: ThemeChoice::default(),
             dialog: Dialog::None,
             toast: None,
+            toast_at: None,
             error: None,
             images: ImageCache::default(),
             search: String::new(),
-            filter_open: false,
+            flags: UiFlags::default(),
             settings_scroll: 0.0,
             last_reload: None,
+            group_list: VirtualList::new(180.0),
+            pair_list: VirtualList::new(260.0),
             loading: true,
+            tools: cs_pipeline::ToolStatus::default(),
+            tools_checked: false,
+            download: None,
         }
     }
 
@@ -281,6 +344,10 @@ impl AppState {
         // group numbers are assigned fresh by the clusterer, so an old collapse set
         // would hide unrelated groups.
         self.images.clear();
+        // Card heights belong to the cards that were measured, and a reload can
+        // replace every one of them with a group of a different size.
+        self.group_list.clear();
+        self.pair_list.clear();
     }
 
     /// Selected files, in path order.
@@ -306,6 +373,30 @@ impl AppState {
     #[must_use]
     pub fn is_busy(&self) -> bool {
         self.task.is_some()
+    }
+
+    /// Posts a one line message to the status bar.
+    ///
+    /// The message carries its own timestamp because the status bar has no way to
+    /// know whether the text it is drawing is a second or an hour old: without an
+    /// expiry, "扫描完成" would still be there tomorrow.
+    pub fn notify(&mut self, message: impl Into<String>, is_error: bool) {
+        self.toast = Some((message.into(), is_error));
+        self.toast_at = Some(Instant::now());
+    }
+
+    /// Replaces the history list with one loaded from the session file.
+    pub fn restore_history(&mut self, entries: Vec<HistoryEntry>) {
+        self.history = entries;
+        self.history.truncate(50);
+    }
+
+    /// Drops the status message once it is old enough to stop being news.
+    pub fn expire_toast(&mut self, after: Duration) {
+        if self.toast_at.is_some_and(|at| at.elapsed() >= after) {
+            self.toast = None;
+            self.toast_at = None;
+        }
     }
 
     /// Requests deletion of the current selection, opening the confirmation dialog.
@@ -429,6 +520,16 @@ mod tests {
         assert!(state.selection.is_empty());
         assert!(state.focus.is_none());
         assert!(!state.loading);
+    }
+
+    #[test]
+    fn a_status_message_expires_after_its_window() {
+        let mut state = AppState::new(Config::default());
+        state.notify("扫描完成", false);
+        assert!(state.toast.is_some());
+        state.expire_toast(Duration::from_secs(0));
+        assert!(state.toast.is_none(), "an old message is cleared");
+        assert!(state.toast_at.is_none());
     }
 
     #[test]

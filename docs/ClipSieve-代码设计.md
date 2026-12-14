@@ -879,6 +879,12 @@ CREATE TABLE dense_frames (
     PRIMARY KEY (file_id, frame_idx)
 ) WITHOUT ROWID;
 
+-- schema v4：采样间隔必须落库，不能读时重推（见 8.5 AI 约束 2）
+CREATE TABLE dense_grids (
+    file_id     INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    interval_ms INTEGER NOT NULL
+);
+
 CREATE TABLE pairs (
     a_id         INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
     b_id         INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
@@ -897,6 +903,7 @@ CREATE INDEX idx_pairs_kind ON pairs(kind);
 
 CREATE TABLE groups (
     group_id  INTEGER NOT NULL,
+    seq       INTEGER NOT NULL DEFAULT 0,            -- schema v3：聚类产出顺序
     file_id   INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
     role      TEXT    NOT NULL,          -- source|copy|clip
     offset_ms INTEGER,
@@ -919,8 +926,17 @@ pub fn settings_key(cfg: &Config) -> String;
 ### 6.4 写入策略
 
 - 批量 `INSERT` 用事务，每 500 行提交一次；
-- 扫描中每 30 s checkpoint 一次（VDF PeriodicCheckpoint），防崩溃丢全部；
+- 扫描中每 `store.checkpoint_secs`（默认 30 s）执行一次
+  `PRAGMA wal_checkpoint(PASSIVE)`，防崩溃丢全部。定时器在 `run_scan` 的接收循环里，
+  由 `recv_timeout(100ms)` 的超时分支触发；不收事件时也在走，所以长文件解码期间同样会落盘。
+  扫描结束时再补一次；
 - 失败记录也要写（`status=decode_failed`），否则每次重扫重蹈覆辙。
+  `store.retry_failed = true` 是唯一的重试开关：默认关闭，因为一个满是坏文件的目录
+  每次扫描都要付一整轮 ffprobe 的代价；
+- 缓存判定必须同时看 **大小 + mtime + fingerprint_key**。只看大小会漏掉原地重编码：
+  一个恰好等长的文件会永远命中旧指纹。失败行同样按大小 + mtime 缓存，文件被改写后自动重试；
+- 删除文件时**只清掉涉及它的 pairs 和 groups**，不整表清空。清空意味着删一个坏副本
+  就要重跑整库比对；只剩一个成员的组一并删除，它已经描述不了任何关系。
 
 ---
 
@@ -1018,10 +1034,12 @@ crates/cs-gui/src/
   engine.rs      唯一接触 pipeline 的地方：worker 线程 + 有界命令/事件通道
   model.rs       数据库投影：Page / Filter / SortKey / FileEntry / GroupView / PairView
   state.rs       窗口数据：AppState、TaskState、Dialog、HistoryEntry
-  components.rs  共享控件：徽章、卡片、时间轴、缩略图缓存、确认弹窗、行与瓦片
+  session.rs     会话持久化：Session + SessionWriter（节流写盘、原子替换）
+  config.rs      配置文件定位与读写（与 CLI 用同一套路径规则）
+  components.rs  共享控件：徽章、卡片、时间轴、缩略图缓存、虚拟列表、确认弹窗、行与瓦片
   shell.rs       窗口骨架：工具栏、导航栏、详情面板、状态栏、错误横幅
   pages.rs       六个页面：任务、重复、相似、片段、历史、设置
-  app.rs         装配层：事件排空、布局、快捷键、动作分发
+  app.rs         装配层：事件排空、布局、快捷键、动作分发、配置与会话同步
 ```
 
 依赖方向：`cs-gui` 只用 `cs-core` / `cs-pipeline` / `cs-store` 的类型与查询，
@@ -1032,8 +1050,11 @@ crates/cs-gui/src/
 ```rust
 egui::Panel::top("toolbar").exact_size(TOOLBAR_HEIGHT).show(ui, ..);
 egui::Panel::bottom("status").exact_size(STATUS_HEIGHT).show(ui, ..);
-egui::Panel::left("nav").exact_size(NAV_WIDTH).show(ui, ..);
-egui::Panel::right("detail").default_size(DETAIL_WIDTH).min_size(260.0).show(ui, ..);
+egui::Panel::left("nav").exact_size(NAV_WIDTH).show(ui, ..);          // 176
+egui::Panel::right("detail").default_size(DETAIL_WIDTH)                 // 300
+    .min_size(DETAIL_MIN_WIDTH)                                        // 240
+    .size_range(DETAIL_MIN_WIDTH..=DETAIL_MAX_WIDTH)                   // 240..=520
+    .show(ui, ..);
 egui::CentralPanel::default().show(ui, ..);        // 必须最后
 ```
 
@@ -1042,6 +1063,60 @@ egui::CentralPanel::default().show(ui, ..);        // 必须最后
 - 面板**必须**在 `CentralPanel` 之前声明，否则不会从父 Ui 里划走宽度。
 - 详情面板要给 `min_size`：面板会记住上一帧的尺寸，窗口短暂变窄时存下的几像素宽度
   会让详情文本被裁一整轮会话。
+- 宽度常量集中在 `theme`：`NAV_WIDTH` 176、`DETAIL_WIDTH` 300、`DETAIL_MIN_WIDTH` 240、
+  `DETAIL_MAX_WIDTH` 520。导航栏按「最长的页名 + 计数」定宽，不是按目录名——它是骨架，
+  多一个像素就少一个像素给内容。
+
+### 8.3b 列表行与详情栏的排版约束（v0.1.1 修正）
+
+三条规则，任何列表行或详情卡片都适用。它们都是「看起来只是没对齐、实际是布局算错」
+那一类问题，改回去一定会复发：
+
+1. **右侧元数据先量宽、再让左侧文字缩进剩余宽度。**
+   `file_row` 的签名带 `trailing_width`，调用方用 `caption_width(ui, text)` 实测后传入。
+   旧实现把尾列画在 `rect.right() - 220.0` 这块固定区域上，而文字块按整行宽度排，
+   文件名一长就从尾列底下穿过去。规则：**任何右侧浮动内容都必须先从左侧让出宽度**，
+   而不是靠层级覆盖。
+2. **选中底色与行矩形之间要留 4 px 内缩**（`theme::ROW_INSET`）。
+   底色贴着滚动区边缘会被读成分隔线，压到卡片边框上则像被裁掉一块。
+3. **详情栏的键值两列并排、预览高度封顶。**
+   16:9 预览按面板宽度等比放大时一次就吃掉 180 px，五个键值各占一行再吃掉 84 px，
+   匹配列表被挤到折叠线以下，每看一个文件都要滚。现在预览封顶 `DETAIL_PREVIEW_H = 132`，
+   键值改 `pair_kv` 成两列，指纹计数合成一行句子，匹配卡片压成三行。
+
+导航栏底部的「扫描目录」用与页条目相同的两列（`NAV_ICON_X = 20` / `NAV_LABEL_X = 36`），
+并放进自己的 `ScrollArea`：目录多时不再把整个导航栏撑出窗口。
+
+4. **选中底色必须覆盖整行高度，内缩只做横向。**
+   上一版纵向也内缩了 2 px，相邻卡片各露出 2 px，选中范围看起来是错位的。现在纵向
+   铺满 `ROW_HEIGHT`，横向内缩 `ROW_INSET`；内容再统一让 `ROW_CONTENT_PAD`，否则行尾的
+   百分比会贴着色块边缘，像被挤出去。
+5. **行内两行文字用绝对矩形排版，不是嵌套布局。**
+   文件名行 18 px、元数据行 15 px、间距 2 px，合成 35 px 后在 `ROW_HEIGHT` 里居中；
+   两块的 rect 一开始就定死，元数据不可能被上一行的行高推到色块外面。
+
+### 8.3c 面板可见性与设置重置
+
+- **详情面板只在库页面出现**（`Page::shows_detail()`）。旧逻辑是「库页面 **或** 有选中文件」，
+  所以点过一个视频之后，面板会跟着用户进「设置」和「扫描历史」并且再也关不掉。可见性
+  是页面的属性，不是选择的属性。
+- **设置页表头右侧有「恢复默认值」**：`config::reset_to_defaults` 用 `Config::default()`
+  覆盖全部参数，但**保留仍然存在的组件路径**（ffmpeg / ffprobe / onnxruntime / 模型）——
+  路径描述的是文件在哪，不是用户偏好；清掉它等于让已装好的组件静默失效。失效的路径
+  会被丢弃，再交给 `adopt_downloaded` 去数据目录里重新认领。
+- **图标用几何路径手绘，位置按墨迹算**。`icons::ink_bounds` 取 galley 的实际绘制框：
+  行框含 ascent/descent 与 leading，按行框居中会把中文标签顶到按钮上半部，按墨迹居中
+  才和旁边的图标在同一条光学线上。`labeled_button`、`badge`、缩略图角色胶囊都走它。
+- **缩略图卡片只画一次底色**。旧实现先铺满整块 `surface_raised`，再让缩略图自己的
+  raised 矩形盖上去，可见的灰底只剩文字条，看起来像两个宽度不同的方块叠在一起。
+  现在整块画一次、缩略图裁进内边距、文字按 `text_rect` 截断在卡片内。
+- **工具栏不再重复写产品名**：标题栏和任务栏已经有 `ClipSieve`，工具栏里再写一遍吃掉
+  三分之一宽度并把按钮推离左边缘。筛选按钮也从工具栏移除——每个库页面搜索框旁都有
+  一个，同一屏两个按钮开同一个弹层是多余的那一个。
+- **子进程必须 `CREATE_NO_WINDOW`**。GUI 是 `windows_subsystem = "windows"`，自身没有
+  控制台；从没有控制台的进程启动控制台子进程，Windows 会**新建**一个控制台窗口，于是
+  每次 probe / 缩略图 / 预览都会闪一下黑框。旗标不影响 stdout 管道，`cs-media::proc`
+  与 `version::banner` 统一走 `hide_console`。
 
 ### 8.4 状态与任务
 
@@ -1083,6 +1158,7 @@ pub enum Command {
     Scan { roots: Vec<PathBuf> }, Compare, Reload,
     Export { path: PathBuf },
     Delete { files: Vec<PathBuf>, ids: Vec<u64> },
+    Configure(Box<Config>),      // 设置页编辑后推给引擎
     SetPaused(bool), Cancel,
     Preview { path, ts_ms, width, height },
     Thumbnail { path, ts_ms, width, height },
@@ -1091,6 +1167,7 @@ pub enum Command {
 pub enum Event {
     Stage(Stage), Progress { stage, done, total },
     Planned { found, cached, unreadable, groups, workers },
+    Started { path },            // 开始解码，不计入完成
     Stored { total, path }, FileFailed { path, error },
     ScanDone(ScanReport), CompareDone(CompareReport),
     Library(Arc<FullLibrary>),
@@ -1105,6 +1182,10 @@ pub enum Event {
   `request_repaint`。**少了这一步，缩略图、进度和结果都要等用户动鼠标才出现。**
 - `run_scan` / `run_compare` 是同步函数；引擎另开一个转发线程把 `RunEvent` 翻成
   `Event`，这样「已入库」与「已完成」的先后顺序和 pipeline 内部一致。
+- `FileStarted` 必须映射成 `Started` 而不是 `Stored`。混用会让进度条把同一个文件
+  数两次，进度条跑到 100% 而任务还没结束。
+- 预览用的 `MediaTools` 在引擎线程里缓存成 `Previewer`，配置变化时丢弃重探。
+  每次缩略图都重新 `discover()` 等于每帧跑两个子进程读版本号，滚一个分组就能把 CPU 吃满。
 
 ### 8.6 页面
 
@@ -1161,6 +1242,69 @@ pub struct ImageCache {
 - 请求去重：同一 (path, ts) 在 10 秒（缩略图）/ 5 秒（预览）内不重复发；
   解不出来的文件不会每帧重试。
 
+### 8.8b 长列表虚拟化
+
+`egui::ScrollArea::show_rows` 只适合定高行；分组卡片的高度随成员数、展开状态和网格模式变化，
+所以 `components::VirtualList` 自己做了一套：
+
+- 每张卡片按稳定 key（分组号 / pair 序号）记录**实测高度**；
+- 首帧用估计值（分组 180 px、pair 260 px），画完立刻测量并写回；
+- 只绘制与 viewport 相交的卡片，高度变化时 `request_repaint` 让偏移重算。
+
+没有这一层，一个三百组的结果集会每帧为每组发缩略图请求——列表越滚越卡，而且请求本身
+就是子进程。分组卡片与片段卡片都在用这套。
+
+### 8.8c 会话与配置持久化
+
+窗口记住的东西分两处：
+
+| 文件 | 内容 | 写入时机 |
+|---|---|---|
+| `clipsieve.toml`（可执行文件旁，或 `CLIPSIEVE_CONFIG`） | 全部算法与存储参数 | 设置页改动后 700 ms 防抖 + 退出时补写 |
+| `<data>/session.json` | 扫描目录、当前页、视图、排序、筛选、主题、详情栏宽度、运行历史 | 变化后 750 ms 节流 + 退出时补写 |
+
+- **设置页没有保存按钮**：拖动滑块的每一帧都要立刻生效，否则滑块是装饰品。配置因此
+  分两路——引擎立刻收到新配置，文件等拖动停下再写。
+- `Session` 带 `version`：比当前版本新的文件整体忽略并提示，而不是读一半再写回，
+  否则用新版写下的字段会被旧版静默丢弃。
+- 写盘走「临时文件 + rename」，窗口在写一半时被杀不会留下截断的 JSON。
+- 会话文件首帧就写一次，用户第一次启动后就能找到它。
+- 添加目录有两条路：原生目录对话框（另起线程 + 轮询，不能同步等待）和**把文件夹拖进窗口**。
+  拖进来的是文件时取它的父目录——只扫描用户随手抓的那一个文件从来不是他的本意。
+- 快捷键：`Ctrl+1`…`Ctrl+6` 按导航栏顺序切页，`Ctrl+F` 聚焦搜索框，`F5` 重载库，
+  `Ctrl+O` 添加目录，`Ctrl+S` 导出，`Delete` 删除选中，`Esc` 清空选择并关闭弹层。
+- 筛选弹层挂在工具栏下方（`shell::filter_popup`），不在页面里：按钮在每一页都可见，
+  只让它在库页面生效会让点击在别的页面上毫无反应。
+
+### 8.8d 外部组件的按需下载
+
+程序本体**不内置** ffmpeg、ONNX Runtime 与 DINOv2 模型：三者体积大、各自有独立许可与
+更新节奏，打进 exe 会让仓库无法单独重建，用户也被锁在打包时的那个版本。设置页
+「外部组件」一栏为每个组件提供「下载并配置」：
+
+| 组件 | 来源 | 安装位置 | 大小 |
+|---|---|---|---|
+| FFmpeg | gyan.dev essentials zip | `<data>/tools/{ffmpeg,ffprobe}.exe` | 约 120 MB |
+| ONNX Runtime | GitHub microsoft/onnxruntime v1.32.0 win-x64 zip | `<data>/ai/onnxruntime.dll` | 约 20 MB |
+| DINOv2 模型 | `huggingface.co/onnx-community/dinov2-small` 的 `onnx/model.onnx` | `<data>/ai/dinov2-small-int8.onnx` | 约 88 MB |
+
+要点（`cs-pipeline::components`，GUI 只经 `Command::Download` 触发）：
+
+- **下载走独立线程**，不占引擎循环：下载期间预览、扫描、取消命令都要照常被服务。
+  进度经 `Event::DownloadProgress` 回报，引擎每次发事件都会 `request_repaint`。
+- **可断点续传**：写 `<目标>.part`，连接断了用 `Range: bytes=N-` 续；服务器不认
+  Range 回 200 就从头写；只有收到的长度等于声明长度才 rename 到正式文件名。
+  未完成的 `.part` 永远不会被当成已安装。
+- **超时按"读空闲"算**，不设整体 body 截止时间：88 MB 在慢线上要几分钟，但 socket
+  静默 45 秒必须判定为断线并进入重试（最多 5 次，指数退避）。
+- **zip 按 basename 找条目**：压缩包顶层目录带版本号，路径每个版本都变，文件名不变。
+- **下载完自动写配置**：`media.ffmpeg_path` / `ai.runtime_path` / `ai.model_path`，
+  AI 两个组件都就位才自动打开 `ai.enabled`。
+- **启动时补认领**：配置加载后若路径为空或失效，去数据目录找已下载的文件（见
+  `config::adopt_downloaded`）——配置文件写失败或被重置也不至于让用户重下。
+- 代理读取 `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY`（`ureq::Proxy::try_from_env`），
+  与 curl 等工具一致。
+
 ### 8.9 GUI 性能与正确性红线
 
 | 红线 | 原因 |
@@ -1173,6 +1317,9 @@ pub struct ImageCache {
 | 侧面板必须在 `CentralPanel` 之前声明 | 否则不会从父 Ui 划走宽度 |
 | 可调宽面板必须给 `min_size` | 记住窄窗口下存下的尺寸会把内容裁掉 |
 | 进度事件限流 ≥ 100 ms | 否则重绘吃满 CPU |
+| 长列表必须虚拟化 | 否则每帧为每张卡片发缩略图请求 |
+| 预览工具必须缓存 | 否则每帧重新 discover ffmpeg（两个子进程） |
+| 文件选择对话框不能同步等待 | 原生对话框会阻塞，必须另起线程 + 轮询 |
 
 ### 8.10 本地验证方法（踩过的坑）
 

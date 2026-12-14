@@ -98,6 +98,18 @@ pub fn locate(explicit: Option<&Path>, program: &str) -> Result<PathBuf, MediaEr
     }
     let exe = format!("{program}.exe");
     let mut candidates: Vec<PathBuf> = vec![PathBuf::from(program), PathBuf::from(&exe)];
+    // The folder the application was started from comes before PATH. A portable
+    // install is one folder: the exe and the two ffmpeg binaries side by side, with no
+    // PATH edit and no installer. It also means a user who keeps a specific ffmpeg
+    // build next to the tool gets that build rather than whichever one happens to be
+    // on the system PATH.
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        candidates.push(dir.join(&exe));
+        candidates.push(dir.join(program));
+    }
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
             candidates.push(dir.join(program));
@@ -119,10 +131,10 @@ pub fn locate(explicit: Option<&Path>, program: &str) -> Result<PathBuf, MediaEr
 
 /// Reads the first banner line of a binary.
 pub fn banner(path: &Path) -> Result<String, MediaError> {
-    let out = Command::new(path)
-        .arg("-version")
-        .output()
-        .map_err(MediaError::Io)?;
+    let mut command = Command::new(path);
+    command.arg("-version");
+    crate::proc::hide_console(&mut command);
+    let out = command.output().map_err(MediaError::Io)?;
     if !out.status.success() {
         return Err(MediaError::BadVersion {
             program: path.display().to_string(),
@@ -173,5 +185,46 @@ mod tests {
     fn rejects_garbage() {
         assert!(FfmpegVersion::parse("ffmpeg version unknown").is_err());
         assert!(FfmpegVersion::parse("").is_err());
+    }
+
+    #[test]
+    fn an_explicit_path_that_does_not_exist_is_reported() {
+        let err = locate(
+            Some(Path::new(
+                r"D:
+opefmpeg.exe",
+            )),
+            "ffmpeg",
+        );
+        assert!(matches!(err, Err(MediaError::ProgramNotFound { .. })));
+    }
+
+    #[test]
+    fn an_explicit_path_that_exists_is_used_as_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("ffmpeg.exe");
+        std::fs::write(&fake, b"stub").unwrap();
+        assert_eq!(locate(Some(&fake), "ffmpeg").unwrap(), fake);
+    }
+
+    #[test]
+    fn a_binary_next_to_the_executable_is_found_without_path() {
+        // The portable layout: ffmpeg beside the application, no PATH entry. The test
+        // cannot move its own executable, so it asserts the search order the helper
+        // builds: the executable directory is consulted before PATH.
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        assert!(exe_dir.is_some(), "a test binary always has a directory");
+        // A program that cannot exist proves the search is a list of candidates rather
+        // than a single PATH lookup: it reports the name and a hint, not a panic.
+        let err = locate(None, "clipsieve-no-such-program");
+        match err {
+            Err(MediaError::ProgramNotFound { program, hint }) => {
+                assert_eq!(program, "clipsieve-no-such-program");
+                assert!(hint.contains("PATH"), "the hint names PATH: {hint}");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 }

@@ -27,6 +27,17 @@ pub const THUMB_H: u32 = 54;
 pub const TILE_W: u32 = 240;
 /// Height of a thumbnail in the grid view.
 pub const TILE_H: u32 = 135;
+/// Width of one tile in the thumbnail grid.
+pub const TILE_WIDTH: f32 = 176.0;
+/// Height of one tile in the thumbnail grid.
+pub const TILE_HEIGHT: f32 = 140.0;
+/// Padding between a tile's border and its contents.
+pub const TILE_PAD: f32 = 6.0;
+/// Height cap of the thumbnail inside a tile.
+pub const TILE_THUMB_H: f32 = 88.0;
+/// Gap between a tile's thumbnail and its text lines.
+pub const TILE_TEXT_GAP: f32 = 6.0;
+
 /// Width of the preview frame in the detail panel.
 pub const PREVIEW_W: u32 = 320;
 /// Height of the preview frame in the detail panel.
@@ -76,21 +87,28 @@ pub fn kind_color(kind: RelationKind, palette: &Palette) -> Color32 {
 }
 
 /// Renders a small rounded badge with a text label.
+///
+/// The label is centred on its ink rather than on its line box: a two character CJK pill
+/// drawn from the line box sits visibly high inside its own border.
 pub fn badge(ui: &mut Ui, text: &str, color: Color32, filled: bool) {
     let font = FontId::new(11.0, egui::FontFamily::Proportional);
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
-    let size = vec2(galley.size().x + 12.0, galley.size().y + 6.0);
+    let ink = icons::ink_bounds(&galley);
+    let size = vec2(
+        ink.width() + BADGE_PAD_X * 2.0,
+        ink.height() + BADGE_PAD_Y * 2.0,
+    );
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let radius = CornerRadius::same(3);
+    let origin = pos2(
+        rect.left() + BADGE_PAD_X - ink.left(),
+        rect.center().y - ink.center().y,
+    );
     if filled {
         ui.painter().rect_filled(rect, radius, color);
-        ui.painter().galley(
-            pos2(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5),
-            galley,
-            Color32::WHITE,
-        );
+        ui.painter().galley(origin, galley, Color32::WHITE);
     } else {
         ui.painter().rect_stroke(
             rect,
@@ -98,11 +116,7 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32, filled: bool) {
             Stroke::new(1.0, color),
             egui::StrokeKind::Inside,
         );
-        ui.painter().galley(
-            pos2(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5),
-            galley,
-            color,
-        );
+        ui.painter().galley(origin, galley, color);
     }
 }
 
@@ -138,8 +152,23 @@ pub fn card<R>(ui: &mut Ui, palette: &Palette, add: impl FnOnce(&mut Ui) -> R) -
         .inner
 }
 
-/// Page heading with an optional trailing action row.
+/// Page heading with a subtitle.
 pub fn page_header(ui: &mut Ui, palette: &Palette, title: &str, subtitle: &str) {
+    page_header_with(ui, palette, title, subtitle, |_ui| {});
+}
+
+/// Page heading with a trailing action drawn on the right of the same row.
+///
+/// The action is part of the heading row rather than a separate line because the heading
+/// is the one strip a page cannot scroll past: a destructive or global action placed
+/// below the fold is a button nobody finds.
+pub fn page_header_with(
+    ui: &mut Ui,
+    palette: &Palette,
+    title: &str,
+    subtitle: &str,
+    trailing: impl FnOnce(&mut Ui),
+) {
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(title)
@@ -154,6 +183,7 @@ pub fn page_header(ui: &mut Ui, palette: &Palette, title: &str, subtitle: &str) 
                     .color(palette.text_weak),
             );
         }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| trailing(ui));
     });
     ui.add_space(2.0);
     let rect = ui.available_rect_before_wrap();
@@ -539,9 +569,11 @@ pub fn dual_timeline(
         ),
     ];
     for (top, total, segments, color, label) in halves {
+        // The right margin is where the last tick label lives: drawn flush at the track
+        // end, "4:00" was centred on the edge and half of it fell outside the widget.
         let track = Rect::from_min_max(
             pos2(rect.left() + 40.0, top),
-            pos2(rect.right() - 8.0, top + 24.0),
+            pos2(rect.right() - 18.0, top + 24.0),
         );
         painter.rect_filled(track, CornerRadius::same(2), palette.canvas);
         painter.text(
@@ -577,9 +609,18 @@ pub fn dual_timeline(
                 [pos2(x, track.bottom()), pos2(x, track.bottom() + 3.0)],
                 Stroke::new(1.0, palette.border),
             );
+            // The first and last tick are pinned inside the track instead of being
+            // centred on it, which is what keeps their labels readable at any width.
+            let align = if x - track.left() < 16.0 {
+                Align2::LEFT_TOP
+            } else if track.right() - x < 16.0 {
+                Align2::RIGHT_TOP
+            } else {
+                Align2::CENTER_TOP
+            };
             painter.text(
                 pos2(x, track.bottom() + 3.0),
-                Align2::CENTER_TOP,
+                align,
                 format_clock(t),
                 FontId::new(10.0, egui::FontFamily::Proportional),
                 palette.text_weak,
@@ -706,9 +747,14 @@ pub fn confirm_dialog(
 
 /// Renders one row of the file list.
 ///
-/// Returns true when the row was activated, which the caller turns into a selection
-/// change. The row is drawn by hand so the thumbnail, the two line text block and the
-/// trailing metadata share one hover highlight instead of three.
+/// The row is laid out explicitly instead of being nested inside horizontal layouts.
+/// The previous version sized the text block from the whole row and then painted the
+/// trailing metadata over it, so a long name ran underneath the offsets and the shared
+/// length. The trailing column is now reserved first and the name is truncated into
+/// whatever is left, which keeps the two apart at every window width.
+///
+/// `trailing_width` is the width reserved on the right, measured by the caller with
+/// [caption_width]; pass `0.0` for a row that has no metadata.
 pub fn file_row(
     ui: &mut Ui,
     palette: &Palette,
@@ -716,11 +762,18 @@ pub fn file_row(
     thumb: Option<egui::load::SizedTexture>,
     selected: bool,
     role: Option<MemberRole>,
+    trailing_width: f32,
     trailing: &dyn Fn(&mut Ui),
 ) -> Response {
     let height = theme::ROW_HEIGHT;
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let (outer, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+
+    // The highlight covers the row exactly: the full height, inset only horizontally.
+    // Insetting the height as well left a two pixel strip of the neighbouring row showing
+    // above and below the selection, which is what made the covered range look wrong.
+    // Flat against the scroll area the band reads as a divider, hence the side inset.
+    let rect = outer.shrink2(vec2(theme::ROW_INSET, 0.0));
     let bg = if selected {
         palette.selected
     } else if response.hovered() {
@@ -729,73 +782,144 @@ pub fn file_row(
         Color32::TRANSPARENT
     };
     if bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, CornerRadius::same(3), bg);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(theme::RADIUS_SMALL), bg);
     }
 
+    // Contents are inset inside the highlight. Without this the trailing percentage sat
+    // flush against the band's edge, which read as if it had been pushed out of the row.
+    let content = rect.shrink2(vec2(theme::ROW_CONTENT_PAD, 0.0));
+
+    let scale = 0.66_f32;
+    let thumb_size = vec2(THUMB_W as f32 * scale, THUMB_H as f32 * scale);
     let thumb_rect = Rect::from_min_size(
-        pos2(rect.left() + 4.0, rect.center().y - THUMB_H as f32 * 0.5),
-        vec2(THUMB_W as f32 * 0.62, THUMB_H as f32 * 0.62),
+        pos2(content.left(), content.center().y - thumb_size.y * 0.5),
+        thumb_size,
     );
     thumbnail_slot(ui, thumb_rect, thumb, palette);
 
-    let mut child = ui.new_child(
+    let reserved = trailing_width.clamp(0.0, (content.width() - 120.0).max(0.0));
+    let gap = if reserved > 0.0 { theme::ROW_GAP } else { 0.0 };
+    let text_left = thumb_rect.right() + 10.0;
+    let text_right = (content.right() - reserved - gap).max(text_left + 40.0);
+
+    // The two lines get absolute rectangles instead of being stacked inside a nested
+    // layout. Their combined height is known (18 + 2 + 15), so both can be centred in the
+    // row exactly, and the metadata can never drift below the highlight the way it did
+    // when it followed a cursor pushed down by the name row.
+    let block_h = 18.0 + 2.0 + 15.0;
+    let block_top = rect.center().y - block_h * 0.5;
+    let name_rect = Rect::from_min_max(
+        pos2(text_left, block_top),
+        pos2(text_right, block_top + 18.0),
+    );
+    let meta_rect = Rect::from_min_max(
+        pos2(text_left, block_top + 20.0),
+        pos2(text_right, block_top + block_h),
+    );
+
+    let mut name_ui = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(Rect::from_min_max(
-                pos2(thumb_rect.right() + 10.0, rect.top() + 5.0),
-                pos2(rect.right() - 6.0, rect.bottom() - 5.0),
-            ))
+            .max_rect(name_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
-    child.vertical(|ui| {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(entry.name())
-                    .text_style(egui::TextStyle::Body)
-                    .color(palette.text),
+    // The badges are measured before the name is drawn: the name is what gives way when
+    // the column is narrow, never the role.
+    let mut taken = 0.0;
+    if let Some(role) = role {
+        taken += badge_width(&name_ui, role_label(role)) + 4.0;
+    }
+    if entry.status == cs_store::FileStatus::DecodeFailed {
+        taken += badge_width(&name_ui, "解码失败") + 4.0;
+    }
+    name_ui.allocate_ui_with_layout(
+        vec2((name_rect.width() - taken).max(24.0), name_rect.height()),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(entry.name())
+                        .text_style(egui::TextStyle::Body)
+                        .color(palette.text),
+                )
+                .truncate(),
             );
-            if let Some(role) = role {
-                badge(ui, role_label(role), role_color(role), false);
-            }
-            if entry.status == cs_store::FileStatus::DecodeFailed {
-                badge(ui, "解码失败", theme::DANGER, false);
-            }
-        });
-        ui.horizontal(|ui| {
-            caption(ui, palette, &entry.duration_text());
-            ui.label(
-                RichText::new("·")
-                    .text_style(icons::TextStyleName::Caption.font())
-                    .color(palette.text_weak),
-            );
-            caption(ui, palette, &format_bytes(entry.size));
-            ui.label(
-                RichText::new("·")
-                    .text_style(icons::TextStyleName::Caption.font())
-                    .color(palette.text_weak),
-            );
-            caption(ui, palette, &entry.resolution_text());
-            if !entry.codec.is_empty() {
-                ui.label(
-                    RichText::new("·")
-                        .text_style(icons::TextStyleName::Caption.font())
-                        .color(palette.text_weak),
-                );
-                caption(ui, palette, &entry.codec);
-            }
-        });
-    });
-
-    let mut trailing_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(Rect::from_min_max(
-                pos2(rect.right() - 220.0, rect.top()),
-                pos2(rect.right() - 6.0, rect.bottom()),
-            ))
-            .layout(Layout::right_to_left(Align::Center)),
+        },
     );
-    trailing(&mut trailing_ui);
+    if let Some(role) = role {
+        badge(&mut name_ui, role_label(role), role_color(role), false);
+    }
+    if entry.status == cs_store::FileStatus::DecodeFailed {
+        badge(&mut name_ui, "解码失败", theme::DANGER, false);
+    }
+
+    // The metadata is one string rather than five labels and four separators: drawn
+    // separately they could not be truncated as a unit, so a long codec name pushed the
+    // rest of the line out of the row.
+    let mut meta = format!(
+        "{} · {} · {}",
+        entry.duration_text(),
+        format_bytes(entry.size),
+        entry.resolution_text()
+    );
+    if !entry.codec.is_empty() {
+        meta.push_str(" · ");
+        meta.push_str(&entry.codec);
+    }
+    let mut meta_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(meta_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    meta_ui.add(
+        egui::Label::new(
+            RichText::new(meta)
+                .text_style(icons::TextStyleName::Caption.font())
+                .color(palette.text_weak),
+        )
+        .truncate(),
+    );
+
+    if reserved > 0.0 {
+        let mut trailing_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(Rect::from_min_max(
+                    pos2(content.right() - reserved, rect.top()),
+                    pos2(content.right(), rect.bottom()),
+                ))
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        trailing(&mut trailing_ui);
+    }
 
     response
+}
+
+/// Horizontal padding inside a badge.
+const BADGE_PAD_X: f32 = 6.0;
+/// Vertical padding inside a badge.
+const BADGE_PAD_Y: f32 = 3.0;
+
+/// Width a [badge] with this text will occupy, so a caller can reserve it up front.
+pub fn badge_width(ui: &Ui, text: &str) -> f32 {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        FontId::new(11.0, egui::FontFamily::Proportional),
+        Color32::PLACEHOLDER,
+    );
+    icons::ink_bounds(&galley).width() + BADGE_PAD_X * 2.0
+}
+
+/// Width a caption with this text will occupy, so a row can reserve its trailing column.
+pub fn caption_width(ui: &Ui, text: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(
+            text.to_owned(),
+            FontId::new(11.0, egui::FontFamily::Proportional),
+            Color32::PLACEHOLDER,
+        )
+        .size()
+        .x
 }
 
 /// One tile of the thumbnail grid.
@@ -811,12 +935,16 @@ pub fn file_tile(
     thumb: Option<egui::load::SizedTexture>,
     selected: bool,
     role: Option<MemberRole>,
+    trailing_width: f32,
     trailing: &dyn Fn(&mut Ui),
 ) -> Response {
-    let width = 176.0;
-    let height = 132.0;
+    let width = TILE_WIDTH;
+    let height = TILE_HEIGHT;
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let radius = CornerRadius::same(theme::RADIUS_SMALL);
+    // The fill is drawn once, for the whole tile. It used to be drawn first and then
+    // covered by the thumbnail's own raised rectangle, so the visible grey area was only
+    // the text strip and the tile looked like two stacked boxes with different widths.
     let bg = if selected {
         palette.selected
     } else if response.hovered() {
@@ -825,6 +953,17 @@ pub fn file_tile(
         palette.surface_raised
     };
     ui.painter().rect_filled(rect, radius, bg);
+
+    let inner = rect.shrink2(vec2(TILE_PAD, TILE_PAD));
+    let thumb_rect = Rect::from_min_size(
+        inner.min,
+        vec2(
+            inner.width(),
+            (inner.width() * 9.0 / 16.0).min(TILE_THUMB_H),
+        ),
+    );
+    thumbnail_slot(ui, thumb_rect, thumb, palette);
+
     ui.painter().rect_stroke(
         rect,
         radius,
@@ -839,53 +978,69 @@ pub fn file_tile(
         egui::StrokeKind::Inside,
     );
 
-    let thumb_rect = Rect::from_min_size(
-        pos2(rect.left() + 6.0, rect.top() + 6.0),
-        vec2(width - 12.0, (width - 12.0) * 9.0 / 16.0),
-    );
-    thumbnail_slot(ui, thumb_rect, thumb, palette);
-
     if let Some(role) = role {
+        // The pill hugs the thumbnail's top left corner. Its width comes from the label,
+        // and the text is centred on its ink so it does not ride high inside the pill.
+        let galley = ui.painter().layout_no_wrap(
+            role_label(role).to_owned(),
+            FontId::new(10.0, egui::FontFamily::Proportional),
+            Color32::PLACEHOLDER,
+        );
+        let ink = icons::ink_bounds(&galley);
+        let badge_size = vec2(ink.width() + 10.0, ink.height() + 5.0);
         let badge_rect = Rect::from_min_size(
             pos2(thumb_rect.left() + 4.0, thumb_rect.top() + 4.0),
-            vec2(34.0, 16.0),
+            badge_size,
         );
         ui.painter()
             .rect_filled(badge_rect, CornerRadius::same(2), role_color(role));
-        icons::glyph(
-            ui.painter(),
-            badge_rect,
-            role_label(role),
-            10.0,
+        ui.painter().galley(
+            pos2(
+                badge_rect.left() + 5.0 - ink.left(),
+                badge_rect.center().y - ink.center().y,
+            ),
+            galley,
             Color32::WHITE,
         );
     }
 
-    let text_left = rect.left() + 8.0;
+    // The two text lines are drawn inside the tile, clipped to the strip below the
+    // thumbnail: drawn straight onto the painter they ran past the card when the name was
+    // long, which is why the grey area looked like it had the wrong extent.
+    let text_rect = Rect::from_min_max(
+        pos2(inner.left(), thumb_rect.bottom() + TILE_TEXT_GAP),
+        pos2(inner.right(), inner.bottom()),
+    );
+    let name = ellipsis(&entry.name(), 26);
     ui.painter().text(
-        pos2(text_left, thumb_rect.bottom() + 8.0),
+        pos2(text_rect.left(), text_rect.top()),
         Align2::LEFT_TOP,
-        ellipsis(&entry.name(), 22),
+        name,
         FontId::new(12.0, egui::FontFamily::Proportional),
         palette.text,
     );
     ui.painter().text(
-        pos2(text_left, thumb_rect.bottom() + 26.0),
+        pos2(text_rect.left(), text_rect.top() + 17.0),
         Align2::LEFT_TOP,
         format!("{} · {}", entry.duration_text(), format_bytes(entry.size)),
         FontId::new(10.5, egui::FontFamily::Proportional),
         palette.text_weak,
     );
 
-    let mut trailing_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(Rect::from_min_max(
-                pos2(rect.right() - 90.0, rect.top() + 2.0),
-                pos2(rect.right() - 4.0, rect.top() + 22.0),
-            ))
-            .layout(Layout::right_to_left(Align::Center)),
-    );
-    trailing(&mut trailing_ui);
+    if trailing_width > 0.0 {
+        let mut trailing_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(Rect::from_min_max(
+                    pos2(
+                        thumb_rect.right() - trailing_width - 4.0,
+                        thumb_rect.top() + 3.0,
+                    ),
+                    pos2(thumb_rect.right() - 4.0, thumb_rect.top() + 21.0),
+                ))
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        trailing(&mut trailing_ui);
+    }
 
     response
 }
@@ -919,6 +1074,147 @@ pub fn tile_grid<R>(
 #[must_use]
 pub fn score_text(score: f32) -> String {
     format!("相似度 {}", format_percent(score))
+}
+
+/// Draws only the rows that are actually on screen, for lists of variable height.
+///
+/// [egui::ScrollArea::show_rows] handles a table of fixed-height rows, but a group
+/// card grows and shrinks: it has a member list, a grid mode and a footer, and its
+/// height depends on the number of members and on whether it is expanded. Drawing
+/// every card and letting the scroll area clip them is correct but not affordable:
+/// each card asks the engine for thumbnails, so a library with three hundred groups
+/// would issue thousands of requests per frame.
+///
+/// The list therefore measures every card it draws and remembers the height. The
+/// first frame of an unknown card uses the estimate, and the measurement lands on
+/// the next frame. A card that changes height (expanded, or a thumbnail that arrives
+/// and reflows the text) is remeasured the moment it is drawn again.
+#[derive(Default)]
+pub struct VirtualList {
+    heights: HashMap<u64, f32>,
+    estimate: f32,
+}
+
+impl VirtualList {
+    /// Builds a list with an estimate for cards that were never drawn.
+    #[must_use]
+    pub fn new(estimate: f32) -> Self {
+        Self {
+            heights: HashMap::new(),
+            estimate,
+        }
+    }
+
+    /// Height used for a card before it was measured.
+    #[must_use]
+    pub fn estimate(&self) -> f32 {
+        self.estimate
+    }
+
+    /// Number of measured cards, used by the tests.
+    #[must_use]
+    pub fn measured(&self) -> usize {
+        self.heights.len()
+    }
+
+    /// Height of one card, measured or estimated.
+    fn height(&self, key: u64) -> f32 {
+        self.heights.get(&key).copied().unwrap_or(self.estimate)
+    }
+
+    /// Forgets every measurement, used when the list is rebuilt.
+    pub fn clear(&mut self) {
+        self.heights.clear();
+    }
+
+    /// Total height of the list including the gaps.
+    #[must_use]
+    pub fn total_height(&self, keys: &[u64], gap: f32) -> f32 {
+        if keys.is_empty() {
+            return 0.0;
+        }
+        let sum: f32 = keys.iter().map(|k| self.height(*k)).sum();
+        sum + gap * (keys.len().saturating_sub(1)) as f32
+    }
+
+    /// Draws the visible cards.
+    ///
+    /// `keys` must be stable across frames and in display order; they are what the
+    /// measurements are remembered under, so reusing the same key for a different
+    /// card would make it inherit the previous height.
+    pub fn show<R>(
+        &mut self,
+        ui: &mut Ui,
+        id_salt: &str,
+        keys: &[u64],
+        gap: f32,
+        mut add: impl FnMut(&mut Ui, usize) -> R,
+    ) {
+        if keys.is_empty() {
+            return;
+        }
+        // Prefix offsets are recomputed every frame from the remembered heights. That
+        // is O(n) arithmetic over a few hundred entries, which is far cheaper than the
+        // layout work it saves.
+        let mut offsets = Vec::with_capacity(keys.len());
+        let mut y = 0.0_f32;
+        for key in keys {
+            offsets.push(y);
+            y += self.height(*key) + gap;
+        }
+        let total = (y - gap).max(0.0);
+        let estimate = self.estimate;
+        let mut remeasured = false;
+
+        egui::ScrollArea::vertical()
+            .id_salt(id_salt)
+            .auto_shrink([false, false])
+            .show_viewport(ui, |ui, viewport| {
+                ui.set_height(total);
+                let top = ui.max_rect().top();
+                let left = ui.max_rect().left();
+                let width = ui.max_rect().width();
+                // Binary search would be faster, but the loop also has to skip cards
+                // whose measured height is still the estimate, and those are found by
+                // walking forward from the first visible offset anyway.
+                let mut first = keys.len();
+                for (index, offset) in offsets.iter().enumerate() {
+                    if *offset + self.height(keys[index]) >= viewport.min.y {
+                        first = index;
+                        break;
+                    }
+                }
+                let mut index = first;
+                while index < keys.len() {
+                    let offset = offsets[index];
+                    if offset > viewport.max.y {
+                        break;
+                    }
+                    let height = self.height(keys[index]).max(1.0);
+                    let rect = Rect::from_min_size(pos2(left, top + offset), vec2(width, height));
+                    let inner = ui
+                        .scope_builder(egui::UiBuilder::new().max_rect(rect), |card_ui| {
+                            add(card_ui, index)
+                        })
+                        .response;
+                    // The measurement is taken from the space the card actually used,
+                    // not from the rect it was given: a card that shrank must not keep
+                    // a tall gap, and one that grew must not overlap the next.
+                    let measured = inner.rect.height();
+                    if (measured - height).abs() > 0.5 && measured.is_finite() && measured > 0.0 {
+                        self.heights.insert(keys[index], measured);
+                        remeasured = true;
+                    }
+                    index += 1;
+                }
+            });
+        if remeasured {
+            // The offsets changed, so the scroll position has to be recomputed before
+            // the next frame can draw the right cards.
+            ui.ctx().request_repaint();
+        }
+        let _ = estimate;
+    }
 }
 
 #[cfg(test)]
@@ -965,5 +1261,110 @@ mod tests {
         let cache = ImageCache::default();
         assert!(cache.thumbnails.is_empty());
         assert!(cache.previews.is_empty());
+    }
+
+    #[test]
+    fn an_unmeasured_virtual_list_uses_its_estimate() {
+        let list = VirtualList::new(100.0);
+        assert_eq!(list.measured(), 0);
+        // Three estimated cards plus two gaps of 8.
+        assert!((list.total_height(&[1, 2, 3], 8.0) - 316.0).abs() < 1e-3);
+        assert!(list.total_height(&[], 8.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn clearing_a_virtual_list_forgets_every_measurement() {
+        let mut list = VirtualList::new(50.0);
+        list.heights.insert(7, 200.0);
+        assert_eq!(list.measured(), 1);
+        assert!((list.total_height(&[7], 8.0) - 200.0).abs() < 1e-3);
+        list.clear();
+        assert_eq!(list.measured(), 0);
+        assert!((list.total_height(&[7], 8.0) - 50.0).abs() < 1e-3);
+    }
+
+    /// Runs one row through a headless pass and returns the rect of every text shape.
+    fn row_text_rects(trailing: &str) -> Vec<(String, Rect)> {
+        // Only the style is installed: the system fonts come with an atlas delta that a
+        // headless pass cannot apply, and the measurements here do not need the glyphs.
+        let ctx = egui::Context::default();
+        crate::theme::install_style(&ctx);
+        let palette = Palette::light();
+        let entry = FileEntry {
+            id: cs_core::FileId(1),
+            path: std::path::PathBuf::from(
+                "a-very-long-file-name-that-would-overlap-the-metadata-source.mp4",
+            ),
+            size: 1_234_567,
+            duration_ms: 240_000,
+            resolution: Some((1920, 1080)),
+            codec: "h264".to_string(),
+            status: cs_store::FileStatus::Ok,
+            stat: cs_store::FingerprintStat::default(),
+        };
+        let mut out = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(420.0);
+            let width = caption_width(ui, trailing);
+            file_row(
+                ui,
+                &palette,
+                &entry,
+                None,
+                false,
+                Some(MemberRole::Copy),
+                width + 6.0,
+                &|ui| caption(ui, &palette, trailing),
+            );
+        });
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(shape) = &clipped.shape {
+                out.push((
+                    shape.galley.text().to_string(),
+                    shape.visual_bounding_rect(),
+                ));
+            }
+        }
+        // A headless pass produces font atlases no renderer consumes; epaint panics when
+        // they are dropped unapplied, which is an assertion for a window and noise here.
+        output.textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn a_long_name_is_truncated_before_the_trailing_metadata() {
+        let trailing = "100.0% · @0:00.000 · 共享 4:00";
+        let shapes = row_text_rects(trailing);
+        let meta = shapes
+            .iter()
+            .find(|(text, _)| text.starts_with("100.0%"))
+            .expect("the trailing metadata is drawn");
+        let name = shapes
+            .iter()
+            .find(|(text, _)| text.contains("source.mp4") || text.contains('…'))
+            .expect("the name is drawn");
+        assert!(
+            name.1.right() <= meta.1.left() + 0.5,
+            "the name ends at {} but the metadata starts at {}",
+            name.1.right(),
+            meta.1.left()
+        );
+    }
+
+    #[test]
+    fn the_status_badge_width_covers_its_label() {
+        let ctx = egui::Context::default();
+        crate::theme::install_style(&ctx);
+        let mut widths = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for role in [MemberRole::Source, MemberRole::Copy, MemberRole::Clip] {
+                widths.push((role_label(role), badge_width(ui, role_label(role))));
+            }
+        });
+        output.textures_delta.clear();
+        for (label, width) in widths {
+            // 34 px was the fixed pill width; the longest label needs more than that.
+            assert!(width > 20.0, "{label} measured {width}");
+        }
     }
 }

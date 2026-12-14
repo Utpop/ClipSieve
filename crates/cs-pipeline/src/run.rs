@@ -18,7 +18,7 @@ use cs_store::{FileRow, FileStatus};
 use tracing::{info, warn};
 
 use crate::compare::{compare_with_confirm, CompareInput};
-use crate::concurrency::{count_planned, is_cached, plan_groups, scan_all};
+use crate::concurrency::{count_planned, is_cached, plan_groups, scan_all, ScanMessage};
 use crate::error::PipelineError;
 use crate::report::{build_report, Report};
 use crate::walker::{walk, WalkOptions};
@@ -212,7 +212,7 @@ pub fn run_scan(
     let mut cached = 0usize;
     for f in found {
         match cs_store::find_file(&conn, &f.path)? {
-            Some(row) if is_cached(&row, f.size, &key) => cached += 1,
+            Some(row) if is_cached(&row, &f, &key, cfg.store.retry_failed) => cached += 1,
             _ => todo.push(f),
         }
     }
@@ -247,6 +247,12 @@ pub fn run_scan(
         // The plan order, not the arrival order, drives the reported progress: a
         // worker finishing early must not move the bar backwards.
         let mut done = 0usize;
+        // A checkpoint flushes the write-ahead log into the database file. Without
+        // one the log only flushes when SQLite decides it is large enough, so a scan
+        // that is killed after twenty minutes can lose all of it. Doing it on a
+        // timer bounds that loss to the interval.
+        let checkpoint_every = Duration::from_secs(cfg.store.checkpoint_secs.max(1));
+        let mut last_checkpoint = Instant::now();
         loop {
             // Pausing here stops the run without touching the workers. The result
             // channel is bounded, so a paused run blocks the workers once its
@@ -255,18 +261,35 @@ pub fn run_scan(
             if !pause.wait() {
                 break;
             }
-            let result = match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(r) => r,
+            let message = match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(m) => m,
                 // Every worker has dropped its sender, so nothing more is coming.
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if cancel.is_cancelled() {
                         break;
                     }
+                    if last_checkpoint.elapsed() >= checkpoint_every {
+                        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                        last_checkpoint = Instant::now();
+                    }
                     continue;
                 }
             };
+            let result = match message {
+                // A start is not progress: the file is still being decoded, and
+                // counting it as done would make the bar jump ahead of the work.
+                ScanMessage::Started { index, path } => {
+                    send(tx, RunEvent::FileStarted { index, total, path });
+                    continue;
+                }
+                ScanMessage::Finished(result) => *result,
+            };
             done += 1;
+            if last_checkpoint.elapsed() >= checkpoint_every {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                last_checkpoint = Instant::now();
+            }
             if cancel.is_cancelled() {
                 break;
             }
@@ -384,7 +407,21 @@ pub fn run_compare(
     let mut inputs: Vec<CompareInput> = Vec::with_capacity(files.len());
 
     send(tx, RunEvent::Stage(Stage::AudioMatch));
-    for row in &files {
+    // Loading the fingerprints is the first thing a comparison does and on a large
+    // library it is not instant: without progress here the window would sit at zero
+    // percent for the whole load and then jump.
+    let load_total = u64::try_from(files.len()).unwrap_or(0);
+    for (index, row) in files.iter().enumerate() {
+        if index % 64 == 0 {
+            send(
+                tx,
+                RunEvent::Progress {
+                    stage: Stage::AudioMatch,
+                    done: u64::try_from(index).unwrap_or(0),
+                    total: load_total,
+                },
+            );
+        }
         if row.status == FileStatus::DecodeFailed || row.duration_ms.is_none() {
             continue;
         }
@@ -422,6 +459,14 @@ pub fn run_compare(
             dense_interval_ms: interval,
         });
     }
+    send(
+        tx,
+        RunEvent::Progress {
+            stage: Stage::AudioMatch,
+            done: load_total,
+            total: load_total,
+        },
+    );
     cancel.check().map_err(|_| PipelineError::Cancelled)?;
 
     send(tx, RunEvent::Stage(Stage::AiMatch));
@@ -475,21 +520,62 @@ pub fn export_report(cfg: &Config, path: &Path) -> Result<Report, PipelineError>
 
 /// Drops files from the database after their bytes were removed elsewhere.
 ///
-/// The pairs and groups that referenced them are cleared as well; leaving them
-/// would make the next report quote files that no longer exist.
+/// Only the pairs and groups that mentioned a removed file are cleared. Wiping the
+/// whole comparison instead would be simpler and wrong: deleting one bad copy from a
+/// library of a thousand files would throw away every other result and force a full
+/// re-comparison, which on a large library is minutes of work for one deleted file.
+///
+/// A group survives if it still has at least two members; a group left with one
+/// member describes no relationship and is removed.
 pub fn forget_files(cfg: &Config, ids: &[FileId]) -> Result<usize, PipelineError> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
     let mut conn = open_database(cfg, None)?;
     let tx = conn.transaction()?;
+    let placeholders = (1..=ids.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let params: Vec<i64> = ids
+        .iter()
+        .map(|id| i64::try_from(id.0).unwrap_or(0))
+        .collect();
+
+    // The group numbers that will lose a member are collected before the rows are
+    // deleted: after the delete there is no way to tell which groups they belonged to.
+    let affected: Vec<u32> = {
+        let sql = format!("SELECT DISTINCT group_id FROM groups WHERE file_id IN ({placeholders})");
+        let mut stmt = tx.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(u32::try_from(row.get::<_, i64>(0)?).unwrap_or(0));
+        }
+        out
+    };
+
     let mut removed = 0usize;
-    for id in ids {
-        let n = tx.execute(
-            "DELETE FROM files WHERE id = ?1",
-            [i64::try_from(id.0).unwrap_or(0)],
-        )?;
-        removed += n;
+    for id in &params {
+        removed += tx.execute("DELETE FROM files WHERE id = ?1", [*id])?;
     }
-    tx.execute("DELETE FROM pairs", [])?;
-    tx.execute("DELETE FROM groups", [])?;
+    // Numbered placeholders are reused rather than repeated: `?1` in both the a and
+    // the b clause binds the same value, so the statement still takes one parameter
+    // per forgotten file instead of two.
+    let pair_sql =
+        format!("DELETE FROM pairs WHERE a_id IN ({placeholders}) OR b_id IN ({placeholders})");
+    tx.execute(&pair_sql, rusqlite::params_from_iter(params.iter()))?;
+
+    for group in affected {
+        let left: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM groups WHERE group_id = ?1",
+            [i64::from(group)],
+            |row| row.get(0),
+        )?;
+        if left < 2 {
+            tx.execute("DELETE FROM groups WHERE group_id = ?1", [i64::from(group)])?;
+        }
+    }
     tx.commit()?;
     Ok(removed)
 }
@@ -516,11 +602,100 @@ pub fn load_full_library(cfg: &Config) -> Result<FullLibrary, PipelineError> {
     })
 }
 
-/// Renders one RGB preview frame, discarding a decode failure as None.
+/// What the external media tools look like right now.
 ///
-/// The desktop front end calls this when the selection changes, so a file that
-/// cannot be decoded at the requested timestamp shows an empty preview instead of
-/// interrupting the user with an error dialog.
+/// The desktop front end cannot link cs-media, so this is the only way it can tell the
+/// user which ffmpeg a scan will run and whether one was found at all. Reporting the
+/// resolved paths rather than a bare "ok" matters for a portable install: the same
+/// executable behaves differently depending on what sits next to it.
+#[derive(Clone, Debug, Default)]
+pub struct ToolStatus {
+    /// Path of the ffmpeg binary that will be used.
+    pub ffmpeg: Option<PathBuf>,
+    /// Path of the ffprobe binary that will be used.
+    pub ffprobe: Option<PathBuf>,
+    /// Version key of the ffmpeg build, when it could be read.
+    pub version: Option<String>,
+    /// Why discovery failed, when it did.
+    pub error: Option<String>,
+}
+
+impl ToolStatus {
+    /// True when both binaries were located.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.ffmpeg.is_some() && self.ffprobe.is_some()
+    }
+}
+
+/// Discovers the media tools and reports them, without keeping them alive.
+pub fn media_tool_status(cfg: &Config) -> ToolStatus {
+    match MediaTools::discover(&cfg.media) {
+        Ok(tools) => ToolStatus {
+            ffmpeg: Some(tools.ffmpeg().to_path_buf()),
+            ffprobe: Some(tools.ffprobe().to_path_buf()),
+            version: Some(tools.version().key()),
+            error: None,
+        },
+        Err(e) => ToolStatus {
+            error: Some(e.to_string()),
+            ..ToolStatus::default()
+        },
+    }
+}
+
+/// A discovered pair of media tools, reused across preview requests.
+///
+/// Discovering costs two subprocesses: the ffmpeg and ffprobe banners are run to
+/// read their versions. That is fine once per run and ruinous once per thumbnail,
+/// because a list scroll requests dozens of them. The front end therefore holds one
+/// of these and calls it for every frame.
+#[derive(Clone, Debug)]
+pub struct Previewer {
+    tools: MediaTools,
+}
+
+impl Previewer {
+    /// Discovers the tools, returning why it failed when they are missing.
+    pub fn new(cfg: &Config) -> Result<Self, PipelineError> {
+        Ok(Self {
+            tools: MediaTools::discover(&cfg.media)?,
+        })
+    }
+
+    /// Renders one RGB preview frame, discarding a decode failure as None.
+    pub fn frame(
+        &self,
+        path: &Path,
+        ts_ms: u64,
+        width: u32,
+        height: u32,
+        cancel: &CancelToken,
+    ) -> Option<Vec<u8>> {
+        self.tools
+            .preview_rgb(path, ts_ms, width, height, cancel)
+            .ok()
+    }
+
+    /// Renders one JPEG thumbnail, or None when the file cannot be decoded.
+    pub fn thumbnail(
+        &self,
+        path: &Path,
+        ts_ms: u64,
+        width: u32,
+        height: u32,
+        cancel: &CancelToken,
+    ) -> Option<Vec<u8>> {
+        self.tools
+            .thumbnail_jpeg(path, ts_ms, width, height, cancel)
+            .ok()
+    }
+}
+
+/// Renders one RGB preview frame, discovering the tools first.
+///
+/// Convenience for callers that need a single frame; anything drawing more than one
+/// should build a [Previewer] instead.
 pub fn preview_frame(
     cfg: &Config,
     path: &Path,
@@ -529,11 +704,12 @@ pub fn preview_frame(
     height: u32,
     cancel: &CancelToken,
 ) -> Option<Vec<u8>> {
-    let tools = MediaTools::discover(&cfg.media).ok()?;
-    tools.preview_rgb(path, ts_ms, width, height, cancel).ok()
+    Previewer::new(cfg)
+        .ok()?
+        .frame(path, ts_ms, width, height, cancel)
 }
 
-/// Renders one JPEG thumbnail, or None when the file cannot be decoded.
+/// Renders one JPEG thumbnail, discovering the tools first.
 pub fn preview_thumbnail(
     cfg: &Config,
     path: &Path,
@@ -542,10 +718,9 @@ pub fn preview_thumbnail(
     height: u32,
     cancel: &CancelToken,
 ) -> Option<Vec<u8>> {
-    let tools = MediaTools::discover(&cfg.media).ok()?;
-    tools
-        .thumbnail_jpeg(path, ts_ms, width, height, cancel)
-        .ok()
+    Previewer::new(cfg)
+        .ok()?
+        .thumbnail(path, ts_ms, width, height, cancel)
 }
 
 fn file_facts(files: &[FileRow]) -> HashMap<FileId, (String, u64, u64)> {
@@ -561,4 +736,133 @@ fn file_facts(files: &[FileRow]) -> HashMap<FileId, (String, u64, u64)> {
         );
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cs_core::{Group, GroupMember, MatchEvidence, MemberRole, PairMatch, RelationKind, Side};
+
+    /// Builds a configuration pointing at a temporary database.
+    fn cfg_at(path: &Path) -> Config {
+        let mut cfg = Config::default();
+        cfg.store.db_path = Some(path.to_path_buf());
+        cfg
+    }
+
+    fn row(path: &str) -> FileRow {
+        FileRow {
+            id: FileId(0),
+            path: PathBuf::from(path),
+            size: 1024,
+            mtime_ns: 1,
+            duration_ms: Some(60_000),
+            width: Some(1920),
+            height: Some(1080),
+            fps: None,
+            codec: Some("h264".into()),
+            bitrate: None,
+            status: FileStatus::Ok,
+            audio_state: Some("ok".into()),
+            fingerprint_key: Some("key".into()),
+            indexed_at: Some(1),
+        }
+    }
+
+    fn pair(a: FileId, b: FileId) -> PairMatch {
+        PairMatch {
+            a,
+            b,
+            kind: RelationKind::SameContent,
+            clip_is: Side::B,
+            offset_ms: 0,
+            segments: vec![cs_core::TimeRange::new(0, 60_000)],
+            evidence: MatchEvidence::default(),
+        }
+    }
+
+    fn group(id: u32, members: &[FileId]) -> Group {
+        Group {
+            id,
+            kind: RelationKind::SameContent,
+            source: members[0],
+            members: members
+                .iter()
+                .enumerate()
+                .map(|(index, file)| GroupMember {
+                    file: *file,
+                    role: if index == 0 {
+                        MemberRole::Source
+                    } else {
+                        MemberRole::Copy
+                    },
+                    offset_ms: None,
+                    shared: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn forgetting_a_file_keeps_the_unrelated_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_at(&dir.path().join("test.db"));
+        let mut conn = open_database(&cfg, None).unwrap();
+        let mut ids = Vec::new();
+        for name in ["a.mp4", "b.mp4", "c.mp4", "d.mp4"] {
+            ids.push(cs_store::upsert_file(&conn, &row(name)).unwrap());
+        }
+        // Two independent duplicate sets: a+b, and c+d.
+        cs_store::replace_pairs(
+            &mut conn,
+            &[pair(ids[0], ids[1]), pair(ids[2], ids[3])],
+            "settings",
+        )
+        .unwrap();
+        cs_store::replace_groups(
+            &mut conn,
+            &[group(1, &[ids[0], ids[1]]), group(2, &[ids[2], ids[3]])],
+        )
+        .unwrap();
+        drop(conn);
+
+        let removed = forget_files(&cfg, &[ids[1]]).unwrap();
+        assert_eq!(removed, 1);
+
+        let lib = load_library(&cfg).unwrap();
+        assert_eq!(lib.files.len(), 3, "only the forgotten file is gone");
+        assert_eq!(
+            lib.pairs.len(),
+            1,
+            "the unrelated pair must survive a deletion elsewhere"
+        );
+        assert_eq!(lib.pairs[0].a, ids[2]);
+        assert_eq!(lib.groups.len(), 1);
+        assert_eq!(lib.groups[0].id, 2);
+    }
+
+    #[test]
+    fn a_group_left_with_one_member_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_at(&dir.path().join("test.db"));
+        let mut conn = open_database(&cfg, None).unwrap();
+        let a = cs_store::upsert_file(&conn, &row("a.mp4")).unwrap();
+        let b = cs_store::upsert_file(&conn, &row("b.mp4")).unwrap();
+        cs_store::replace_groups(&mut conn, &[group(1, &[a, b])]).unwrap();
+        drop(conn);
+
+        forget_files(&cfg, &[b]).unwrap();
+        let lib = load_library(&cfg).unwrap();
+        assert!(
+            lib.groups.is_empty(),
+            "a group of one describes no relationship"
+        );
+    }
+
+    #[test]
+    fn forgetting_nothing_is_a_no_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_at(&dir.path().join("test.db"));
+        assert_eq!(forget_files(&cfg, &[]).unwrap(), 0);
+    }
 }

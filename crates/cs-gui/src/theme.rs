@@ -31,11 +31,31 @@ pub const TOOLBAR_HEIGHT: f32 = 44.0;
 /// Height of the bottom status bar.
 pub const STATUS_HEIGHT: f32 = 26.0;
 /// Default width of the navigation rail.
-pub const NAV_WIDTH: f32 = 188.0;
+///
+/// Sized for the longest page label plus its count, not for the folder list at the
+/// bottom: the rail is chrome, and every pixel it takes is a pixel the library cannot
+/// use.
+pub const NAV_WIDTH: f32 = 176.0;
 /// Default width of the detail panel.
-pub const DETAIL_WIDTH: f32 = 320.0;
+pub const DETAIL_WIDTH: f32 = 300.0;
 /// Height of one row of the file list.
 pub const ROW_HEIGHT: f32 = 44.0;
+/// Inset of the selection highlight inside a list row.
+///
+/// A highlight that starts at the very edge of the scroll area looks like a divider
+/// rather than a selected row, and it bleeds into the card border next to it.
+pub const ROW_INSET: f32 = 4.0;
+/// Room kept between the trailing row of a list row and the text block.
+pub const ROW_GAP: f32 = 8.0;
+/// Padding between a row's highlight and its contents.
+///
+/// Text and metadata flush against the highlight edge read as clipped; the padding is
+/// what makes the band look like it surrounds the row rather than cut it.
+pub const ROW_CONTENT_PAD: f32 = 8.0;
+/// Narrowest the detail panel may become.
+pub const DETAIL_MIN_WIDTH: f32 = 240.0;
+/// Widest the detail panel may become.
+pub const DETAIL_MAX_WIDTH: f32 = 520.0;
 /// Height of one group header row.
 pub const GROUP_HEADER_HEIGHT: f32 = 34.0;
 /// Radius of panels and cards.
@@ -116,7 +136,7 @@ impl Palette {
 }
 
 /// Which theme the interface should use.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum ThemeChoice {
     /// Follow the Windows setting.
     #[default]

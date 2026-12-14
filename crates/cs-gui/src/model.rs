@@ -13,7 +13,7 @@ use cs_pipeline::FullLibrary;
 use cs_store::{FileRow, FileStatus, FingerprintStat};
 
 /// The pages the navigation rail can show.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Page {
     /// Scan tasks and their progress.
     Tasks,
@@ -88,10 +88,20 @@ impl Page {
     pub fn is_library(self) -> bool {
         matches!(self, Self::Duplicates | Self::Similar | Self::Clips)
     }
+
+    /// True when the detail panel belongs on this page.
+    ///
+    /// The panel used to appear whenever a file was focused as well, which meant that
+    /// after clicking one video it followed the user into 设置 and 扫描历史 and could
+    /// never be closed again. Visibility is a property of the page, not of the selection.
+    #[must_use]
+    pub fn shows_detail(self) -> bool {
+        self.is_library()
+    }
 }
 
 /// List or thumbnail presentation.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum ViewMode {
     /// One row per file, virtualised.
     #[default]
@@ -101,7 +111,7 @@ pub enum ViewMode {
 }
 
 /// How the file rows are ordered inside a group.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum SortKey {
     /// Longest first, then by path: the source ends up first.
     #[default]
@@ -131,7 +141,8 @@ impl SortKey {
 }
 
 /// User filter over the listed files.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Filter {
     /// Free text matched against the file name and the folder path.
     pub query: String,
@@ -627,11 +638,17 @@ impl LibraryView {
         out
     }
 
-    /// Pairs on a page, filtered.
+    /// Pairs on a page, filtered and sorted.
+    ///
+    /// The sort key means the same thing here as on the group pages, with one
+    /// mapping that is worth stating: "duration" orders by shared length, because on
+    /// the clip page the interesting number is how much of the clip matched, not how
+    /// long the file is.
     #[must_use]
-    pub fn pairs_for(&self, page: Page, filter: &Filter) -> Vec<PairView> {
+    pub fn pairs_for(&self, page: Page, filter: &Filter, sort: SortKey) -> Vec<PairView> {
         let kinds = page.kinds();
-        self.pairs
+        let mut out: Vec<PairView> = self
+            .pairs
             .iter()
             .filter(|p| kinds.contains(&p.kind))
             .filter(|p| {
@@ -640,14 +657,46 @@ impl LibraryView {
                 a_ok && b_ok
             })
             .cloned()
-            .collect()
+            .collect();
+        let name_of = |id: FileId| {
+            self.files
+                .get(&id)
+                .map_or_else(String::new, FileEntry::name)
+        };
+        match sort {
+            SortKey::Duration => out.sort_by(|x, y| {
+                y.shared_ms()
+                    .cmp(&x.shared_ms())
+                    .then(x.a.cmp(&y.a))
+                    .then(x.b.cmp(&y.b))
+            }),
+            SortKey::Size => out.sort_by(|x, y| {
+                let size = |p: &PairView| {
+                    self.files.get(&p.a).map_or(0, |e| e.size)
+                        + self.files.get(&p.b).map_or(0, |e| e.size)
+                };
+                size(y).cmp(&size(x)).then(x.a.cmp(&y.a))
+            }),
+            SortKey::Similarity => out.sort_by(|x, y| {
+                y.best_score()
+                    .partial_cmp(&x.best_score())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(x.a.cmp(&y.a))
+            }),
+            SortKey::Name => out.sort_by(|x, y| {
+                name_of(x.a)
+                    .cmp(&name_of(y.a))
+                    .then(name_of(x.b).cmp(&name_of(y.b)))
+            }),
+        }
+        out
     }
 
     /// Files that take part in any pair on the given page.
     #[must_use]
     pub fn involved_in(&self, page: Page) -> Vec<FileEntry> {
         let mut seen: HashSet<FileId> = HashSet::new();
-        for p in self.pairs_for(page, &Filter::default()) {
+        for p in self.pairs_for(page, &Filter::default(), SortKey::default()) {
             seen.insert(p.a);
             seen.insert(p.b);
         }
@@ -919,6 +968,22 @@ mod tests {
     }
 
     #[test]
+    fn the_detail_panel_is_shown_only_on_library_pages() {
+        // A focused file used to keep the panel open everywhere; the page decides now.
+        for page in Page::ALL {
+            assert_eq!(
+                page.shows_detail(),
+                page.is_library(),
+                "{:?} disagrees with the library set",
+                page.label()
+            );
+        }
+        assert!(!Page::Settings.shows_detail());
+        assert!(!Page::Tasks.shows_detail());
+        assert!(Page::Duplicates.shows_detail());
+    }
+
+    #[test]
     fn paths_are_shortened_from_the_head() {
         let p = Path::new(r"D:\a\very\long\folder\structure\file.mp4");
         let s = shorten_path(p, 12);
@@ -1008,6 +1073,90 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn clip_pairs_sort_by_shared_length_and_score() {
+        let lib = FullLibrary {
+            library: cs_pipeline::Library {
+                files: vec![
+                    FileRow {
+                        id: FileId(1),
+                        path: PathBuf::from("source.mp4"),
+                        size: 9_000,
+                        mtime_ns: 0,
+                        duration_ms: Some(240_000),
+                        width: None,
+                        height: None,
+                        fps: None,
+                        codec: None,
+                        bitrate: None,
+                        status: FileStatus::Ok,
+                        audio_state: None,
+                        fingerprint_key: None,
+                        indexed_at: None,
+                    },
+                    FileRow {
+                        id: FileId(2),
+                        path: PathBuf::from("clip30.mp4"),
+                        size: 1_000,
+                        mtime_ns: 0,
+                        duration_ms: Some(30_000),
+                        width: None,
+                        height: None,
+                        fps: None,
+                        codec: None,
+                        bitrate: None,
+                        status: FileStatus::Ok,
+                        audio_state: None,
+                        fingerprint_key: None,
+                        indexed_at: None,
+                    },
+                ],
+                pairs: vec![
+                    PairMatch {
+                        a: FileId(1),
+                        b: FileId(2),
+                        kind: RelationKind::SubClip,
+                        clip_is: Side::B,
+                        offset_ms: 0,
+                        segments: vec![TimeRange::new(0, 20_000)],
+                        evidence: MatchEvidence {
+                            visual_score: 0.0,
+                            audio_score: Some(0.70),
+                            ai_score: None,
+                            algorithms: cs_core::AlgorithmFlags::AUDIO,
+                        },
+                    },
+                    PairMatch {
+                        a: FileId(1),
+                        b: FileId(2),
+                        kind: RelationKind::SubClip,
+                        clip_is: Side::B,
+                        offset_ms: 90_000,
+                        segments: vec![TimeRange::new(0, 30_000)],
+                        evidence: MatchEvidence {
+                            visual_score: 0.0,
+                            audio_score: Some(0.95),
+                            ai_score: None,
+                            algorithms: cs_core::AlgorithmFlags::AUDIO,
+                        },
+                    },
+                ],
+                groups: Vec::new(),
+            },
+            stats: HashMap::new(),
+        };
+        let view = LibraryView::build(&lib);
+        let by_length = view.pairs_for(Page::Clips, &Filter::default(), SortKey::Duration);
+        assert_eq!(by_length.len(), 2);
+        assert_eq!(
+            by_length[0].shared_ms(),
+            30_000,
+            "the longer shared interval comes first"
+        );
+        let by_score = view.pairs_for(Page::Clips, &Filter::default(), SortKey::Similarity);
+        assert!((by_score[0].best_score() - 0.95).abs() < 1e-6);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use egui::{vec2, Align, Color32, Layout, RichText, Stroke, Ui};
 
 use crate::app::{AppAction, UiContext};
 use crate::components::{
-    self, algorithm_chips, badge, caption, kind_label, kv, role_color, role_label, section_title,
+    self, algorithm_chips, badge, caption, kind_label, role_color, role_label, section_title,
     PREVIEW_H, PREVIEW_W,
 };
 use crate::icons::{self, Icon};
@@ -17,21 +17,12 @@ use crate::state::AppState;
 use crate::theme::{self, Palette};
 
 /// The top toolbar.
+///
+/// The wordmark lives in the window title bar and in the taskbar, not here: repeating
+/// it inside the toolbar spent a third of the width on text the user already read, and
+/// pushed the actions away from the left edge where they are easiest to hit.
 pub fn toolbar(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &Palette) {
     ui.horizontal_centered(|ui| {
-        ui.label(
-            RichText::new("ClipSieve")
-                .text_style(egui::TextStyle::Heading)
-                .color(palette.text),
-        );
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new("重复视频与片段查找")
-                .text_style(icons::TextStyleName::Caption.font())
-                .color(palette.text_weak),
-        );
-        separator(ui, palette);
-
         if icons::labeled_button(
             ui,
             Icon::FolderPlus,
@@ -97,12 +88,9 @@ pub fn toolbar(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palet
             {
                 state.page = Page::Settings;
             }
-            if icons::button(ui, Icon::Filter, 16.0, palette.text_weak)
-                .on_hover_text("筛选")
-                .clicked()
-            {
-                state.filter_open = !state.filter_open;
-            }
+            // The filter button is deliberately absent here: every library page has its
+            // own filter button next to the search field, and two controls that open the
+            // same popup on the same screen is one control too many.
             if icons::button(ui, Icon::Export, 16.0, palette.text_weak)
                 .on_hover_text("导出报告")
                 .clicked()
@@ -127,12 +115,50 @@ pub fn toolbar(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palet
     });
 }
 
+/// The filter popup, drawn under the toolbar while it is open.
+///
+/// It is a separate function rather than part of the toolbar row because the toolbar
+/// is laid out horizontally at a fixed height: a popup inside it would be clipped to
+/// the toolbar strip.
+pub fn filter_popup(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
+    if !state.flags.filter_open {
+        return;
+    }
+    egui::Frame::new()
+        .fill(palette.surface_raised)
+        .stroke(Stroke::new(1.0, palette.border))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS))
+        .inner_margin(8)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                caption(ui, palette, "最短秒数");
+                ui.add(egui::DragValue::new(&mut state.filter.min_secs).range(0.0..=86_400.0));
+                caption(ui, palette, "最长秒数");
+                ui.add(egui::DragValue::new(&mut state.filter.max_secs).range(0.0..=86_400.0));
+                ui.checkbox(&mut state.filter.hide_failed, "隐藏解码失败");
+                ui.checkbox(&mut state.filter.require_audio, "仅含有音轨");
+                if ui.button("清除").clicked() {
+                    state.filter = crate::model::Filter::default();
+                    state.search.clear();
+                }
+                if ui.button("关闭").clicked() {
+                    state.flags.filter_open = false;
+                }
+            });
+        });
+}
+
 fn separator(ui: &mut Ui, palette: &Palette) {
     ui.add_space(4.0);
     let (rect, _) = ui.allocate_exact_size(vec2(1.0, 20.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, 0, palette.border);
     ui.add_space(4.0);
 }
+
+/// Centre of the icon column in the navigation rail.
+const NAV_ICON_X: f32 = 20.0;
+/// Left edge of the label column in the navigation rail.
+const NAV_LABEL_X: f32 = 36.0;
 
 /// The left navigation rail.
 pub fn nav(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
@@ -209,17 +235,64 @@ pub fn nav(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
     ui.add_space(10.0);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, 0, palette.border);
-    ui.add_space(8.0);
+    ui.add_space(6.0);
 
-    caption(ui, palette, "扫描目录");
+    // The folder list is drawn in the same two columns as the page entries above it:
+    // the icon under the page icons, the name under the page labels. Drawn flush with
+    // the rail edge it read as an unrelated block hanging off the navigation.
+    // The heading is one painted row in the same two columns as the page entries above
+    // it: folder icon under the page icons, label under the page labels. Built from a
+    // horizontal layout instead, the item spacing pushed the label eight pixels past the
+    // column and the block read as text floating next to the rail.
+    let (heading, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 18.0), egui::Sense::hover());
+    icons::paint(
+        ui.painter(),
+        egui::Rect::from_center_size(
+            egui::pos2(heading.left() + NAV_ICON_X, heading.center().y),
+            vec2(11.0, 11.0),
+        ),
+        Icon::Folder,
+        palette.text_weak,
+    );
+    ui.painter().text(
+        egui::pos2(heading.left() + NAV_LABEL_X, heading.center().y),
+        egui::Align2::LEFT_CENTER,
+        "扫描目录",
+        icons::TextStyleName::Caption
+            .font()
+            .resolve(ui.style())
+            .clone(),
+        palette.text_weak,
+    );
     ui.add_space(2.0);
-    if state.roots.is_empty() {
-        caption(ui, palette, "未添加");
-    } else {
-        for root in &state.roots {
-            ui.horizontal(|ui| {
-                icons::show(ui, 12.0, Icon::Folder, palette.text_weak);
-                ui.add(
+    egui::ScrollArea::vertical()
+        .id_salt("nav-roots")
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            if state.roots.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(NAV_LABEL_X);
+                    caption(ui, palette, "未添加");
+                });
+            }
+            for root in &state.roots {
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 20.0), egui::Sense::hover());
+                let icon_rect = egui::Rect::from_center_size(
+                    egui::pos2(rect.left() + NAV_ICON_X, rect.center().y),
+                    vec2(12.0, 12.0),
+                );
+                icons::paint(ui.painter(), icon_rect, Icon::Folder, palette.text_weak);
+                let mut row = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(egui::Rect::from_min_max(
+                            egui::pos2(rect.left() + NAV_LABEL_X, rect.top()),
+                            egui::pos2(rect.right() - 4.0, rect.bottom()),
+                        ))
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                row.add(
                     egui::Label::new(
                         RichText::new(
                             root.file_name()
@@ -232,9 +305,8 @@ pub fn nav(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
                     .truncate(),
                 )
                 .on_hover_text(root.display().to_string());
-            });
-        }
-    }
+            }
+        });
 }
 
 /// The right detail panel.
@@ -254,8 +326,12 @@ pub fn detail(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palett
         .images
         .preview(ctx.ctx, ctx.engine, &entry.path, preview_ts);
 
+    // The preview is capped rather than scaled to the pane width. At the default width
+    // the 16:9 frame alone was 180 px of an 700 px column, and with a file name, two
+    // sections of five key/value rows and a match list beneath it the panel scrolled for
+    // every file. A capped frame plus a two column grid puts everything above the fold.
     let width = ui.available_width();
-    let height = width * PREVIEW_H as f32 / PREVIEW_W as f32;
+    let height = (width * PREVIEW_H as f32 / PREVIEW_W as f32).min(DETAIL_PREVIEW_H);
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
     components::thumbnail_slot(ui, rect, texture, palette);
     if response.clicked() {
@@ -263,77 +339,130 @@ pub fn detail(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palett
     }
     response.on_hover_text("点击在资源管理器中显示");
 
-    ui.add_space(8.0);
-    ui.label(
-        RichText::new(entry.name())
-            .text_style(egui::TextStyle::Body)
-            .color(palette.text)
-            .strong(),
-    );
-    caption(ui, palette, &entry.folder());
     ui.add_space(6.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new(entry.name())
+                .text_style(egui::TextStyle::Body)
+                .color(palette.text)
+                .strong(),
+        )
+        .truncate(),
+    );
+    let folder = entry.folder();
+    ui.add(
+        egui::Label::new(
+            RichText::new(&folder)
+                .text_style(icons::TextStyleName::Caption.font())
+                .color(palette.text_weak),
+        )
+        .truncate(),
+    )
+    .on_hover_text(folder);
+    ui.add_space(4.0);
 
-    kv(ui, palette, "时长", &entry.duration_text());
-    kv(ui, palette, "大小", &format_bytes(entry.size));
-    kv(ui, palette, "分辨率", &entry.resolution_text());
-    if !entry.codec.is_empty() {
-        kv(ui, palette, "编码", &entry.codec);
-    }
-    kv(
+    // Two key/value pairs per row: five stacked rows spent 84 px on four facts and a
+    // codec, which is the bulk of the waste this panel had.
+    pair_kv(
         ui,
         palette,
-        "状态",
-        match entry.status {
-            cs_store::FileStatus::Ok => "正常",
-            cs_store::FileStatus::NoAudio => "无音轨",
-            cs_store::FileStatus::DecodeFailed => "解码失败",
-            cs_store::FileStatus::Missing => "文件缺失",
-        },
+        &[
+            ("时长", entry.duration_text()),
+            ("大小", format_bytes(entry.size)),
+        ],
+    );
+    pair_kv(
+        ui,
+        palette,
+        &[
+            ("分辨率", entry.resolution_text()),
+            (
+                "编码",
+                if entry.codec.is_empty() {
+                    "—".to_string()
+                } else {
+                    entry.codec.clone()
+                },
+            ),
+        ],
+    );
+    pair_kv(
+        ui,
+        palette,
+        &[
+            ("状态", status_text(entry.status)),
+            ("嵌入帧", entry.stat.dense_frames.to_string()),
+        ],
     );
 
-    ui.add_space(8.0);
-    section_title(ui, palette, "指纹");
-    kv(ui, palette, "画面样本", &entry.stat.samples.to_string());
-    kv(ui, palette, "音频词", &entry.stat.words.to_string());
+    ui.add_space(6.0);
+    // The fingerprint counters read as one sentence rather than as five more rows.
+    let mut stat_line = format!(
+        "画面样本 {} · 音频词 {}",
+        entry.stat.samples, entry.stat.words
+    );
     if let Some(state_name) = &entry.stat.audio_state {
-        kv(ui, palette, "音频状态", state_name);
+        stat_line.push_str(" · 音频 ");
+        stat_line.push_str(state_name);
     }
-    kv(ui, palette, "嵌入帧", &entry.stat.dense_frames.to_string());
     if let Some(interval) = entry.stat.dense_interval_ms {
-        kv(ui, palette, "采样间隔", &format!("{interval} ms"));
+        stat_line.push_str(&format!(" · 间隔 {interval} ms"));
     }
+    ui.add(
+        egui::Label::new(
+            RichText::new(stat_line)
+                .text_style(icons::TextStyleName::Caption.font())
+                .color(palette.text_weak),
+        )
+        .wrap(),
+    );
 
-    ui.add_space(8.0);
-    section_title(ui, palette, "匹配");
-    let mut matches = 0usize;
-    for pair in &state.library.pairs {
-        if pair.a != entry.id && pair.b != entry.id {
-            continue;
-        }
-        matches += 1;
+    ui.add_space(6.0);
+    let related: Vec<&crate::model::PairView> = state
+        .library
+        .pairs
+        .iter()
+        .filter(|pair| pair.a == entry.id || pair.b == entry.id)
+        .collect();
+    ui.horizontal(|ui| {
+        section_title(ui, palette, "匹配");
+        caption(ui, palette, &format!("{} 对", related.len()));
+    });
+    ui.add_space(2.0);
+    if related.is_empty() {
+        caption(ui, palette, "没有匹配对");
+    }
+    for pair in related {
         let other = if pair.a == entry.id { pair.b } else { pair.a };
         let other_name = state
             .library
             .files
             .get(&other)
             .map_or_else(|| format!("#{}", other.0), |e| e.name());
+        // One compact card per match: the kind and score on the first line, the other
+        // file on the second, and the numeric evidence on a third. The earlier version
+        // stacked a badge row, a name row, an offsets row and a chips row, which at four
+        // or more matches pushed the operations off the bottom of the panel.
         egui::Frame::new()
             .fill(palette.surface_raised)
             .corner_radius(egui::CornerRadius::same(theme::RADIUS_SMALL))
-            .inner_margin(6)
+            .inner_margin(egui::Margin::symmetric(6, 4))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     badge(ui, kind_label(pair.kind), palette.accent, false);
-                    ui.label(
-                        RichText::new(format_percent(pair.best_score()))
-                            .text_style(icons::TextStyleName::Caption.font())
-                            .color(palette.text_weak),
-                    );
+                    caption(ui, palette, &format_percent(pair.best_score()));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        algorithm_chips(ui, pair.algorithms, palette);
+                    });
                 });
-                ui.label(
-                    RichText::new(other_name)
-                        .text_style(egui::TextStyle::Body)
-                        .color(palette.text),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(other_name)
+                            .text_style(egui::TextStyle::Body)
+                            .color(palette.text),
+                    )
+                    .truncate(),
                 );
                 if pair.kind.is_containment() {
                     caption(
@@ -346,19 +475,11 @@ pub fn detail(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palett
                         ),
                     );
                 }
-                ui.horizontal(|ui| {
-                    algorithm_chips(ui, pair.algorithms, palette);
-                });
             });
-        ui.add_space(4.0);
-    }
-    if matches == 0 {
-        caption(ui, palette, "没有匹配对");
+        ui.add_space(3.0);
     }
 
-    ui.add_space(10.0);
-    section_title(ui, palette, "操作");
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     ui.horizontal(|ui| {
         if icons::labeled_button(ui, Icon::Folder, "显示", palette.accent, false, true).clicked()
         {
@@ -367,25 +488,66 @@ pub fn detail(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palett
         if icons::labeled_button(ui, Icon::Trash, "删除", theme::DANGER, false, true).clicked() {
             ctx.action = AppAction::AskDelete(vec![entry.id]);
         }
-    });
-    if let Some(group) = state
-        .library
-        .groups
-        .values()
-        .find(|g| g.members.iter().any(|m| m.entry.id == entry.id))
-    {
-        let role = group
-            .members
-            .iter()
-            .find(|m| m.entry.id == entry.id)
-            .map(|m| m.role)
-            .unwrap_or(MemberRole::Copy);
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        // The group this file belongs to is part of its identity, so it sits on the
+        // operations row instead of taking a section of its own.
+        if let Some(group) = state
+            .library
+            .groups
+            .values()
+            .find(|g| g.members.iter().any(|m| m.entry.id == entry.id))
+        {
+            let role = group
+                .members
+                .iter()
+                .find(|m| m.entry.id == entry.id)
+                .map_or(MemberRole::Copy, |m| m.role);
             badge(ui, role_label(role), role_color(role), false);
-            caption(ui, palette, &format!("属于组 {}", group.id));
-        });
+            caption(ui, palette, &format!("组 {}", group.id));
+        }
+    });
+}
+
+/// Height the detail preview is capped at.
+const DETAIL_PREVIEW_H: f32 = 132.0;
+
+/// Writes one or two key/value pairs side by side.
+///
+/// The detail panel is a narrow column, so a single pair per row wasted half of its
+/// width and turned five facts into five lines. Two per row keeps the labels aligned by
+/// giving each cell a fixed width instead of letting the value push the next label.
+fn pair_kv(ui: &mut Ui, palette: &Palette, pairs: &[(&str, String)]) {
+    let cell = (ui.available_width() / pairs.len().max(1) as f32).max(80.0);
+    ui.horizontal(|ui| {
+        for (label, value) in pairs {
+            ui.allocate_ui_with_layout(
+                vec2(cell, 18.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    caption(ui, palette, label);
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(value)
+                                .text_style(egui::TextStyle::Body)
+                                .color(palette.text),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+        }
+    });
+}
+
+/// Label of a file status.
+fn status_text(status: cs_store::FileStatus) -> String {
+    match status {
+        cs_store::FileStatus::Ok => "正常",
+        cs_store::FileStatus::NoAudio => "无音轨",
+        cs_store::FileStatus::DecodeFailed => "解码失败",
+        cs_store::FileStatus::Missing => "文件缺失",
     }
+    .to_string()
 }
 
 /// The bottom status bar.

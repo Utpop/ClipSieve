@@ -8,6 +8,7 @@
 #![warn(missing_docs)]
 
 pub mod compare;
+pub mod components;
 pub mod concurrency;
 pub mod error;
 pub mod events;
@@ -17,14 +18,17 @@ pub mod scan;
 pub mod walker;
 
 pub use compare::{compare, compare_with_confirm, CompareInput, CompareOutput};
-pub use concurrency::{count_planned, is_cached, plan_groups, scan_all, DriveGroup, ScanResult};
+pub use components::{download, installed, ComponentKind, ComponentPaths, DownloadProgress};
+pub use concurrency::{
+    count_planned, is_cached, plan_groups, scan_all, DriveGroup, ScanMessage, ScanResult,
+};
 pub use cs_ai::{grid_intervals, match_timelines, VoteConfig};
 pub use error::PipelineError;
 pub use events::{channel, drain, short_path, ChannelSink, EngineEvent};
 pub use run::{
-    database_path, export_report, forget_files, load_full_library, load_library, open_database,
-    preview_frame, preview_thumbnail, run_compare, run_scan, stored_report, CompareReport,
-    FullLibrary, Library, RunEvent, ScanReport, ScanRequest,
+    database_path, export_report, forget_files, load_full_library, load_library, media_tool_status,
+    open_database, preview_frame, preview_thumbnail, run_compare, run_scan, stored_report,
+    CompareReport, FullLibrary, Library, Previewer, RunEvent, ScanReport, ScanRequest, ToolStatus,
 };
 pub use scan::{scan_file, ScannedFile};
-pub use walker::{mtime_ns, walk, WalkOptions, WalkedFile, VIDEO_EXTENSIONS};
+pub use walker::{mtime_ns, mtime_of, walk, WalkOptions, WalkedFile, VIDEO_EXTENSIONS};

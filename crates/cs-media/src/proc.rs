@@ -89,14 +89,33 @@ impl Output {
 
 fn spawn(spec: &SpawnSpec) -> Result<Child, MediaError> {
     debug!(command = %spec.command_line(), label = %spec.label, "spawning external process");
-    Command::new(&spec.program)
+    let mut command = Command::new(&spec.program);
+    command
         .args(&spec.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(MediaError::Io)
+        .stderr(Stdio::piped());
+    hide_console(&mut command);
+    command.spawn().map_err(MediaError::Io)
 }
+
+/// Stops Windows opening a console window for the child process.
+///
+/// A console child launched from a process that has no console of its own gets a brand
+/// new console window, which is why a GUI build flashed a black window on every ffmpeg
+/// call: probe, thumbnail and preview each spawn one. `CREATE_NO_WINDOW` suppresses that
+/// window without taking away the pipes, so the child still talks over stdout. Setting
+/// it from a debug build that does own a console is harmless.
+#[cfg(windows)]
+pub(crate) fn hide_console(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    /// `CREATE_NO_WINDOW` from the process creation flags.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+pub(crate) fn hide_console(_command: &mut Command) {}
 
 /// Kills and reaps a child, ignoring errors; used on every abort path.
 fn abort(child: &mut Child) {

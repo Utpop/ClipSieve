@@ -531,7 +531,19 @@ pub struct StoreConfig {
     /// Keep one database per drive next to the media.
     pub per_drive: bool,
     /// Interval between durability checkpoints, in seconds.
+    ///
+    /// A checkpoint flushes the write-ahead log into the database file. Without
+    /// one, an interrupted scan loses everything since the log last grew large
+    /// enough for SQLite to flush it on its own, which on a slow disk can be
+    /// minutes of finished fingerprints.
     pub checkpoint_secs: u64,
+    /// Retry files whose last decode failed.
+    ///
+    /// A failed decode is cached like any other row so that a folder full of
+    /// broken files does not cost a full ffprobe pass on every scan. Turning this
+    /// on is the escape hatch for a file that was fixed in place without changing
+    /// its size or timestamp.
+    pub retry_failed: bool,
     /// Rows per insert transaction.
     pub batch_rows: usize,
     /// Enable SQLite WAL journaling.
@@ -544,6 +556,7 @@ impl Default for StoreConfig {
             db_path: None,
             per_drive: false,
             checkpoint_secs: 30,
+            retry_failed: false,
             batch_rows: 500,
             wal: true,
         }
@@ -651,6 +664,7 @@ mod tests {
         assert_eq!(m.watchdog_max_secs, 360);
         let s = StoreConfig::default();
         assert_eq!(s.checkpoint_secs, 30);
+        assert!(!s.retry_failed, "a failed decode is cached by default");
         assert_eq!(s.batch_rows, 500);
         assert!(s.wal);
         assert!(!s.per_drive);

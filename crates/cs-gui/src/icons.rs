@@ -54,6 +54,8 @@ pub enum Icon {
     Refresh,
     /// Warning triangle.
     Alert,
+    /// Downward arrow into a tray, used for component downloads.
+    Download,
 }
 
 /// Size of the icons in a toolbar button.
@@ -212,9 +214,30 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(p(0.50, 0.30), p(0.50, 0.33));
         }
         Icon::Refresh => {
-            circle(p(0.50, 0.50), 0.30);
-            line(p(0.80, 0.50), p(0.80, 0.24));
-            line(p(0.80, 0.24), p(0.56, 0.24));
+            // A broken circle with an arrow head: an arc drawn as short segments, then
+            // the head. The previous version was a full circle with two stray lines at
+            // the top right, which read as a scratched circle rather than as "reload".
+            let mut previous: Option<Pos2> = None;
+            let steps = 26;
+            for k in 0..=steps {
+                #[allow(clippy::cast_precision_loss)]
+                let t = k as f32 / steps as f32;
+                // Three quarters of a turn, starting at the top right.
+                let angle = -std::f32::consts::FRAC_PI_2 + t * std::f32::consts::TAU * 0.78;
+                let (sin, cos) = angle.sin_cos();
+                let centre = p(0.50, 0.50);
+                let radius = 0.30 * s;
+                let point = pos2(centre.x + cos * radius, centre.y + sin * radius);
+                if let Some(from) = previous {
+                    line(from, point);
+                }
+                previous = Some(point);
+            }
+            // The head sits at the end of the arc: two short strokes forming a chevron
+            // that points the way the circle turns.
+            let head = p(0.78, 0.24);
+            line(head, pos2(head.x - 0.20 * s, head.y));
+            line(head, pos2(head.x, head.y + 0.20 * s));
         }
         Icon::Alert => {
             line(p(0.50, 0.16), p(0.90, 0.82));
@@ -222,6 +245,15 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(p(0.10, 0.82), p(0.50, 0.16));
             line(p(0.50, 0.42), p(0.50, 0.62));
             line(p(0.50, 0.72), p(0.50, 0.75));
+        }
+        Icon::Download => {
+            // Stem, arrow head, and the tray the arrow drops into.
+            line(p(0.50, 0.14), p(0.50, 0.62));
+            line(p(0.30, 0.44), p(0.50, 0.64));
+            line(p(0.70, 0.44), p(0.50, 0.64));
+            line(p(0.16, 0.72), p(0.16, 0.86));
+            line(p(0.16, 0.86), p(0.84, 0.86));
+            line(p(0.84, 0.86), p(0.84, 0.72));
         }
     }
 }
@@ -261,6 +293,27 @@ pub fn button(ui: &mut Ui, icon: Icon, size: f32, tint: Color32) -> Response {
     };
     paint(ui.painter(), icon_rect, icon, color);
     response
+}
+
+/// Bounding box of the glyphs that will actually be painted inside a laid out text.
+///
+/// A galley's size is its line box: ascent, descent and any leading. Centring on that
+/// box puts Latin text a little high and CJK text visibly high, because CJK glyphs
+/// occupy the upper half of an em and nothing hangs below the baseline. Centring on the
+/// ink instead is what makes a label look centred to the eye.
+#[must_use]
+pub fn ink_bounds(galley: &egui::Galley) -> Rect {
+    let mut ink = Rect::NOTHING;
+    for row in &galley.rows {
+        if row.visuals.mesh_bounds.is_positive() {
+            ink = ink.union(row.visuals.mesh_bounds.translate(row.pos.to_vec2()));
+        }
+    }
+    if ink.is_positive() {
+        ink
+    } else {
+        Rect::from_min_size(Pos2::ZERO, galley.size())
+    }
 }
 
 /// A button with a leading icon and a label, drawn as one unit.
@@ -341,10 +394,13 @@ pub fn labeled_button(
         Vec2::splat(icon_side),
     );
     paint(ui.painter(), icon_rect, icon, fg);
+    // The label is placed from its ink, not from its line box, so a CJK label sits on
+    // the same optical line as the icon next to it instead of riding above it.
+    let ink = ink_bounds(&galley);
     ui.painter().galley(
         pos2(
-            icon_rect.right() + 7.0,
-            rect.center().y - galley.size().y * 0.5,
+            icon_rect.right() + 7.0 - ink.left(),
+            rect.center().y - ink.center().y,
         ),
         galley,
         fg,
@@ -425,6 +481,7 @@ mod tests {
             Icon::Info,
             Icon::Refresh,
             Icon::Alert,
+            Icon::Download,
         ];
         let unique: std::collections::HashSet<Icon> = all.iter().copied().collect();
         assert_eq!(unique.len(), all.len());

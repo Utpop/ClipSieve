@@ -68,6 +68,7 @@ pub fn plan_groups(files: &[WalkedFile], cfg: &Config, roots: &[PathBuf]) -> Vec
 }
 
 /// One finished file, tagged with the position it occupied in the plan.
+#[derive(Debug)]
 pub struct ScanResult {
     /// Position in the flattened plan, used to keep progress monotonic.
     pub index: usize,
@@ -75,6 +76,29 @@ pub struct ScanResult {
     pub path: PathBuf,
     /// Outcome; an error means this one file failed, not the run.
     pub outcome: Result<ScannedFile, PipelineError>,
+}
+
+/// What a worker reports while the scan runs.
+///
+/// Started and finished travel on one channel rather than two: the order between
+/// them is what lets a reader say "this file is decoding now" without a second
+/// synchronisation point, and a single bounded channel keeps the back pressure
+/// the same for both.
+#[derive(Debug)]
+pub enum ScanMessage {
+    /// A worker began decoding this file.
+    Started {
+        /// Position in the flattened plan.
+        index: usize,
+        /// File being read.
+        path: PathBuf,
+    },
+    /// A worker finished one file.
+    ///
+    /// Boxed because a finished file carries its decoded samples and word stream:
+    /// at several hundred bytes it would set the size of every message on the
+    /// channel, including the tiny "started" ones.
+    Finished(Box<ScanResult>),
 }
 
 /// Scans every group in parallel and delivers results through a bounded channel.
@@ -87,9 +111,9 @@ pub fn scan_all(
     cfg: &Config,
     sink: &dyn ProgressSink,
     cancel: &CancelToken,
-) -> std::sync::mpsc::Receiver<ScanResult> {
+) -> std::sync::mpsc::Receiver<ScanMessage> {
     let total: usize = groups.iter().map(|g| g.files.len()).sum();
-    let (tx, rx) = sync_channel::<ScanResult>(64);
+    let (tx, rx) = sync_channel::<ScanMessage>(64);
     sink.report(cs_core::Progress::new(
         Stage::Probing,
         0,
@@ -120,7 +144,7 @@ fn run_group(
     base_index: usize,
     workers: usize,
     cfg: &Config,
-    tx: &std::sync::mpsc::SyncSender<ScanResult>,
+    tx: &std::sync::mpsc::SyncSender<ScanMessage>,
     cancel: &CancelToken,
 ) {
     // A tiny work queue keeps the workers busy without spawning one thread per
@@ -143,21 +167,34 @@ fn run_group(
                 return;
             }
             let file = &files[i];
+            // The started message goes out before the decode so the interface can
+            // name the file that is being read right now rather than the one that
+            // finished a moment ago.
+            if tx
+                .send(ScanMessage::Started {
+                    index: base_index + i,
+                    path: file.path.clone(),
+                })
+                .is_err()
+            {
+                return;
+            }
             let outcome = scan_file(
                 &tools,
                 &file.path,
                 file.size,
+                file.mtime_ns,
                 &cfg,
                 &cs_core::NoopSink,
                 &cancel,
             );
             debug!(path = %file.path.display(), "worker finished");
             if tx
-                .send(ScanResult {
+                .send(ScanMessage::Finished(Box::new(ScanResult {
                     index: base_index + i,
                     path: file.path.clone(),
                     outcome,
-                })
+                })))
                 .is_err()
             {
                 return;
@@ -178,11 +215,28 @@ pub fn count_planned(groups: &[DriveGroup]) -> usize {
 }
 
 /// True when a file should be skipped because its cached row is current.
+///
+/// The modification time is part of the check, not just the size: a file that was
+/// re-encoded in place can keep its byte count exactly, and comparing size alone
+/// would then serve fingerprints of the old content forever. The timestamp is the
+/// one the walker already read, so the check costs no extra stat call.
+///
+/// A failed decode is cached too. Retrying it on every scan would cost a full
+/// probe pass over a folder of broken files each time, so retrying is opt in
+/// through [crate::ScanRequest]'s configuration.
 #[must_use]
-pub fn is_cached(row: &cs_store::FileRow, size: u64, key: &str) -> bool {
-    row.size == size
+pub fn is_cached(
+    row: &cs_store::FileRow,
+    file: &WalkedFile,
+    key: &str,
+    retry_failed: bool,
+) -> bool {
+    if row.status == FileStatus::DecodeFailed {
+        return !retry_failed && row.size == file.size && row.mtime_ns == file.mtime_ns;
+    }
+    row.size == file.size
+        && row.mtime_ns == file.mtime_ns
         && row.fingerprint_key.as_deref() == Some(key)
-        && row.status != FileStatus::DecodeFailed
 }
 #[cfg(test)]
 mod tests {
@@ -193,6 +247,7 @@ mod tests {
         WalkedFile {
             path: PathBuf::from(name),
             size,
+            mtime_ns: 1,
         }
     }
 
@@ -231,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_requires_the_same_key_and_size() {
+    fn cache_requires_the_same_key_size_and_timestamp() {
         let mut row = cs_store::FileRow {
             id: cs_core::FileId(1),
             path: PathBuf::from("a.mp4"),
@@ -248,10 +303,37 @@ mod tests {
             fingerprint_key: Some("key".into()),
             indexed_at: Some(1),
         };
-        assert!(is_cached(&row, 100, "key"));
-        assert!(!is_cached(&row, 101, "key"), "a changed size invalidates");
-        assert!(!is_cached(&row, 100, "other"), "a changed key invalidates");
+        let file = walked("a.mp4", 100);
+        assert!(is_cached(&row, &file, "key", false));
+        assert!(
+            !is_cached(&row, &walked("a.mp4", 101), "key", false),
+            "a changed size invalidates"
+        );
+        let touched = WalkedFile {
+            path: PathBuf::from("a.mp4"),
+            size: 100,
+            mtime_ns: 2,
+        };
+        assert!(
+            !is_cached(&row, &touched, "key", false),
+            "a same-size rewrite is caught by the timestamp"
+        );
+        assert!(
+            !is_cached(&row, &file, "other", false),
+            "a changed key invalidates"
+        );
         row.status = FileStatus::DecodeFailed;
-        assert!(!is_cached(&row, 100, "key"), "a failed file is retried");
+        assert!(
+            is_cached(&row, &file, "key", false),
+            "a failed file stays cached by default"
+        );
+        assert!(
+            !is_cached(&row, &file, "key", true),
+            "retry_failed asks for a retry"
+        );
+        assert!(
+            !is_cached(&row, &touched, "key", false),
+            "a rewritten failed file is retried even without the flag"
+        );
     }
 }

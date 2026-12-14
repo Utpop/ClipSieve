@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use cs_core::{CancelToken, Config, PauseToken, Stage};
 use cs_pipeline::{
-    run, CompareReport, FullLibrary, PipelineError, RunEvent, ScanReport, ScanRequest,
+    components::{self, ComponentKind, ComponentPaths, DownloadProgress},
+    run, CompareReport, FullLibrary, PipelineError, Previewer, RunEvent, ScanReport, ScanRequest,
+    ToolStatus,
 };
 
 /// A request from the interface to the engine.
@@ -38,6 +40,18 @@ pub enum Command {
         /// Database identities to forget afterwards.
         ids: Vec<u64>,
     },
+    /// Replace the configuration used by the next run.
+    ///
+    /// The settings page edits a copy of the configuration; without this command
+    /// the edits would only affect the window's own projection and the next scan
+    /// would silently run with the previous thresholds.
+    Configure(Box<Config>),
+    /// Report whether ffmpeg and ffprobe can be found.
+    CheckTools,
+    /// Download and install one external component.
+    Download(ComponentKind),
+    /// Stop the download currently in progress.
+    CancelDownload,
     /// Pause or resume the running scan.
     SetPaused(bool),
     /// Stop the running scan.
@@ -92,6 +106,11 @@ pub enum Event {
         groups: usize,
         /// Worker threads in total.
         workers: usize,
+    },
+    /// A worker began decoding a file.
+    Started {
+        /// File being read.
+        path: PathBuf,
     },
     /// A file was fingerprinted and stored.
     Stored {
@@ -150,6 +169,31 @@ pub enum Event {
         files: usize,
         /// Files the database forgot.
         rows: usize,
+    },
+    /// The media tools were checked.
+    Tools(Box<ToolStatus>),
+    /// A component download reported progress.
+    DownloadProgress {
+        /// Component being downloaded.
+        kind: ComponentKind,
+        /// Bytes received.
+        done: u64,
+        /// Total bytes, zero when unknown.
+        total: u64,
+    },
+    /// A component finished downloading.
+    Downloaded {
+        /// Component that was installed.
+        kind: ComponentKind,
+        /// Paths written to disk.
+        paths: ComponentPaths,
+    },
+    /// A component download failed or was cancelled.
+    DownloadFailed {
+        /// Component that was attempted.
+        kind: ComponentKind,
+        /// Why it failed.
+        error: String,
     },
     /// Something went wrong; the interface shows it in the error banner.
     Failed(String),
@@ -227,6 +271,18 @@ struct EngineThread {
     pause: PauseToken,
     busy: bool,
     cancelled_at: Option<Instant>,
+    /// Discovered ffmpeg and ffprobe, kept across preview requests.
+    ///
+    /// Discovery runs two subprocesses to read the tool versions. Doing that per
+    /// thumbnail made a fast scroll through a group issue a version probe per frame,
+    /// so the tools are discovered once and reused until the configuration changes.
+    previewer: Option<Previewer>,
+    /// Thread downloading a component, while one is running.
+    download_job: Option<std::thread::JoinHandle<()>>,
+    /// Cancellation token of the running download.
+    download_cancel: Option<CancelToken>,
+    /// Which component is being downloaded.
+    download_kind: Option<ComponentKind>,
 }
 
 impl EngineThread {
@@ -243,11 +299,29 @@ impl EngineThread {
             pause: PauseToken::new(),
             busy: false,
             cancelled_at: None,
+            previewer: None,
+            download_job: None,
+            download_cancel: None,
+            download_kind: None,
         }
     }
 
     fn run(mut self, rx: &Receiver<Command>) {
         loop {
+            // Reap a finished download as soon as it ends. The worker sends its own
+            // completion event, so nothing has to be forwarded here; joining only
+            // releases the thread handle and clears the "busy" flag.
+            if self
+                .download_job
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+            {
+                if let Some(handle) = self.download_job.take() {
+                    let _ = handle.join();
+                }
+                self.download_cancel = None;
+                self.download_kind = None;
+            }
             let Ok(command) = rx.recv_timeout(Duration::from_millis(80)) else {
                 continue;
             };
@@ -257,6 +331,22 @@ impl EngineThread {
                 Command::Reload => self.reload(),
                 Command::Export { path } => self.export(path),
                 Command::Delete { files, ids } => self.delete(&files, &ids),
+                Command::CheckTools => {
+                    let status = run::media_tool_status(&self.cfg);
+                    self.send(Event::Tools(Box::new(status)));
+                }
+                Command::Download(kind) => self.download(kind),
+                Command::CancelDownload => {
+                    if let Some(token) = &self.download_cancel {
+                        token.cancel();
+                    }
+                }
+                Command::Configure(cfg) => {
+                    self.cfg = *cfg;
+                    // The media paths live in the configuration, so a change may
+                    // point at a different ffmpeg; the next preview rediscovers it.
+                    self.previewer = None;
+                }
                 Command::SetPaused(paused) => {
                     if paused {
                         self.pause.pause();
@@ -278,9 +368,12 @@ impl EngineThread {
                     // Previews are best effort: a file that fails to decode is
                     // reported as an empty frame and the panel keeps its previous
                     // image rather than showing an error the user cannot act on.
-                    let pixels =
-                        run::preview_frame(&self.cfg, &path, ts_ms, width, height, &self.cancel)
-                            .unwrap_or_default();
+                    let pixels = match self.previewer() {
+                        Some(p) => p
+                            .frame(&path, ts_ms, width, height, &self.cancel)
+                            .unwrap_or_default(),
+                        None => Vec::new(),
+                    };
                     self.send(Event::Preview {
                         path,
                         ts_ms,
@@ -295,19 +388,97 @@ impl EngineThread {
                     width,
                     height,
                 } => {
-                    let jpeg = run::preview_thumbnail(
-                        &self.cfg,
-                        &path,
-                        ts_ms,
-                        width,
-                        height,
-                        &self.cancel,
-                    )
-                    .unwrap_or_default();
+                    let jpeg = match self.previewer() {
+                        Some(p) => p
+                            .thumbnail(&path, ts_ms, width, height, &self.cancel)
+                            .unwrap_or_default(),
+                        None => Vec::new(),
+                    };
                     self.send(Event::Thumbnail { path, ts_ms, jpeg });
                 }
             }
         }
+    }
+
+    /// Downloads one component on a worker thread.
+    ///
+    /// The download runs on its own thread rather than inside the engine loop because
+    /// it takes minutes: previews, a scan started meanwhile, and the cancel command all
+    /// have to keep being served while a model streams in. Progress arrives through the
+    /// event channel, which also wakes the window.
+    fn download(&mut self, kind: ComponentKind) {
+        if self.download_job.is_some() {
+            self.send(Event::DownloadFailed {
+                kind,
+                error: "已有组件正在下载".into(),
+            });
+            return;
+        }
+        let tx = self.tx.clone();
+        let repaint = std::sync::Arc::clone(&self.repaint);
+        let cancel = CancelToken::new();
+        self.download_cancel = Some(cancel.clone());
+        self.send(Event::DownloadProgress {
+            kind,
+            done: 0,
+            total: 0,
+        });
+        let handle = std::thread::Builder::new()
+            .name("clipsieve-download".into())
+            .spawn(move || {
+                let send = |event: Event| {
+                    let _ = tx.send(event);
+                    if let Ok(slot) = repaint.lock() {
+                        if let Some(ctx) = slot.as_ref() {
+                            ctx.request_repaint();
+                        }
+                    }
+                };
+                let result = components::download(kind, &cancel, |p: DownloadProgress| {
+                    send(Event::DownloadProgress {
+                        kind,
+                        done: p.done,
+                        total: p.total,
+                    });
+                });
+                match result {
+                    Ok(paths) => send(Event::Downloaded { kind, paths }),
+                    Err(PipelineError::Cancelled) => send(Event::DownloadFailed {
+                        kind,
+                        error: "已取消".into(),
+                    }),
+                    Err(e) => send(Event::DownloadFailed {
+                        kind,
+                        error: e.to_string(),
+                    }),
+                }
+            });
+        match handle {
+            Ok(handle) => {
+                self.download_job = Some(handle);
+                self.download_kind = Some(kind);
+            }
+            Err(e) => {
+                self.download_cancel = None;
+                self.send(Event::DownloadFailed {
+                    kind,
+                    error: format!("下载线程无法启动：{e}"),
+                });
+            }
+        }
+    }
+
+    /// Returns the discovered media tools, discovering them on first use.
+    ///
+    /// A missing ffmpeg is not an error the window can act on at this point: the
+    /// scan and compare commands report it with a full message, while a preview
+    /// simply stays empty. The handle is cloned rather than borrowed because the
+    /// caller also needs the cancellation token, and both live in `self`.
+    fn previewer(&mut self) -> Option<Previewer> {
+        if self.previewer.is_none() {
+            self.previewer = Previewer::new(&self.cfg).ok();
+        }
+        self.previewer.clone()
     }
 
     fn send(&self, event: Event) {
@@ -475,7 +646,9 @@ fn translate(event: RunEvent) -> Option<Event> {
             groups,
             workers,
         }),
-        RunEvent::FileStarted { total, path, .. } => Some(Event::Stored { total, path }),
+        // A start is not a completion: reporting it as Stored would advance the
+        // planned total and make the progress bar count the same file twice.
+        RunEvent::FileStarted { path, .. } => Some(Event::Started { path }),
         RunEvent::FileStored { total, path, .. } => Some(Event::Stored { total, path }),
         RunEvent::FileFailed { path, error } => Some(Event::FileFailed { path, error }),
         RunEvent::ScanFinished { report } => Some(Event::ScanDone(report)),

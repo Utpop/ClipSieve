@@ -41,12 +41,12 @@ pub fn scan_file(
     tools: &MediaTools,
     path: &Path,
     size: u64,
+    mtime_ns: i64,
     cfg: &Config,
     sink: &dyn ProgressSink,
     cancel: &CancelToken,
 ) -> Result<ScannedFile, PipelineError> {
     cancel.check().map_err(|_| PipelineError::Cancelled)?;
-    let mtime_ns = crate::walker::mtime_ns(path);
 
     let info = match tools.probe_with(path, cancel) {
         Ok(i) => i,

@@ -7,12 +7,14 @@
 use std::path::PathBuf;
 
 use cs_core::MemberRole;
-use egui::{Align, Layout, RichText, Stroke, Ui};
+use cs_pipeline::ComponentKind;
+use egui::{vec2, Align, Layout, RichText, Stroke, Ui};
 
 use crate::app::{AppAction, UiContext};
 use crate::components::{
-    self, badge, caption, card, dual_timeline, empty_state, file_row, file_tile, kind_color,
-    kind_label, page_header, progress_bar, role_color, section_title, tile_grid,
+    self, badge, caption, caption_width, card, dual_timeline, empty_state, file_row, file_tile,
+    kind_color, kind_label, page_header, page_header_with, progress_bar, role_color, section_title,
+    tile_grid,
 };
 use crate::icons::{self, Icon};
 use crate::model::{
@@ -50,7 +52,11 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
         section_title(ui, palette, "扫描目录");
         ui.add_space(4.0);
         if state.roots.is_empty() {
-            caption(ui, palette, "尚未添加目录。添加一个文件夹后即可开始扫描。");
+            caption(
+                ui,
+                palette,
+                "尚未添加目录。点「添加目录」，或直接把文件夹拖进窗口。",
+            );
         } else {
             let mut remove: Option<usize> = None;
             for (index, root) in state.roots.iter().enumerate() {
@@ -73,6 +79,9 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
             }
             if let Some(index) = remove {
                 state.roots.remove(index);
+                // Removing a folder is a session change like adding one; without this
+                // the folder would come back at the next start up.
+                ctx.action = AppAction::SaveSession;
             }
         }
         ui.add_space(8.0);
@@ -181,6 +190,7 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     metric(ui, palette, "已计划", &task.total.to_string());
+                    metric(ui, palette, "已入库", &task.stored.to_string());
                     metric(ui, palette, "已发现", &task.found.to_string());
                     metric(ui, palette, "缓存复用", &task.cached.to_string());
                     metric(ui, palette, "线程", &task.workers.to_string());
@@ -274,6 +284,11 @@ fn groups(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &
         _ => format!("{} 组相似视频", state.library.count_for(state.page)),
     };
     page_header(ui, palette, state.page.label(), &subtitle);
+    // The search field, the view switch and the sort menu belong on every page that
+    // lists files. Drawing them here rather than only in the toolbar is what makes a
+    // library page usable without hunting for the global search box.
+    library_toolbar(ui, ctx, state, palette);
+    ui.add_space(6.0);
 
     let list = state
         .library
@@ -308,14 +323,25 @@ fn groups(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &
         return;
     }
 
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for group in list {
-                group_card(ui, ctx, state, palette, &group);
-                ui.add_space(8.0);
-            }
-        });
+    // Only the visible cards are drawn. Every card asks the engine for thumbnails,
+    // so drawing a whole library of groups would issue thousands of requests per
+    // frame; the measured heights let the list place them without laying them out.
+    let keys: Vec<u64> = list.iter().map(|g| u64::from(g.id)).collect();
+    let mut pending: Option<AppAction> = None;
+    let mut cards = std::mem::take(&mut state.group_list);
+    cards.show(ui, "groups-list", &keys, 8.0, |card_ui, index| {
+        let Some(group) = list.get(index) else {
+            return;
+        };
+        group_card(card_ui, ctx, state, palette, group);
+        if !matches!(ctx.action, AppAction::None) && pending.is_none() {
+            pending = Some(std::mem::take(&mut ctx.action));
+        }
+    });
+    state.group_list = cards;
+    if let Some(action) = pending {
+        ctx.action = action;
+    }
 }
 
 /// One group card with a header and its members.
@@ -386,6 +412,16 @@ fn group_card(
                 let members = group.members.clone();
                 let mut action: Option<AppAction> = None;
                 tile_grid(ui, members, |ui, member| {
+                    let score = if member.role == MemberRole::Source {
+                        String::new()
+                    } else {
+                        format_percent(member.score)
+                    };
+                    let trailing_w = if score.is_empty() {
+                        0.0
+                    } else {
+                        caption_width(ui, &score) + 4.0
+                    };
                     let response = file_tile(
                         ui,
                         palette,
@@ -398,13 +434,10 @@ fn group_card(
                         ),
                         state.selection.contains(&member.entry.id),
                         Some(member.role),
+                        trailing_w,
                         &|ui| {
-                            if member.role != MemberRole::Source {
-                                ui.label(
-                                    RichText::new(format_percent(member.score))
-                                        .text_style(icons::TextStyleName::Caption.font())
-                                        .color(palette.text_weak),
-                                );
+                            if !score.is_empty() {
+                                caption(ui, palette, &score);
                             }
                         },
                     );
@@ -426,9 +459,33 @@ fn group_card(
                     let selected = state.selection.contains(&member.entry.id);
                     let entry = member.entry.clone();
                     let role = member.role;
-                    let score = member.score;
-                    let offset = member.offset_ms;
-                    let shared = member.shared.iter().map(cs_core::TimeRange::len_ms).max();
+                    // The trailing column is assembled as one string and measured before
+                    // the row is drawn, because the row truncates the name into whatever
+                    // width is left. Drawn as three separate right-to-left labels it read
+                    // backwards and could not be measured, which is what let a long name
+                    // run underneath it.
+                    let mut trailing = String::new();
+                    if role != MemberRole::Source {
+                        trailing.push_str(&format_percent(member.score));
+                        if let Some(offset) = member.offset_ms {
+                            trailing.push_str(" · @");
+                            trailing.push_str(&format_clock_precise(offset));
+                        }
+                        // The shared length is what actually tells the user how much of
+                        // the clip matched: a 90 s excerpt with 89 s shared is a copy, a
+                        // 90 s excerpt with 20 s shared is two files that overlap briefly.
+                        if let Some(shared) =
+                            member.shared.iter().map(cs_core::TimeRange::len_ms).max()
+                        {
+                            trailing.push_str(" · 共享 ");
+                            trailing.push_str(&format_clock(shared));
+                        }
+                    }
+                    let trailing_w = if trailing.is_empty() {
+                        0.0
+                    } else {
+                        caption_width(ui, &trailing) + 6.0
+                    };
                     let response = file_row(
                         ui,
                         palette,
@@ -441,31 +498,10 @@ fn group_card(
                         ),
                         selected,
                         Some(role),
+                        trailing_w,
                         &|ui| {
-                            if role != MemberRole::Source {
-                                ui.label(
-                                    RichText::new(format_percent(score))
-                                        .text_style(icons::TextStyleName::Caption.font())
-                                        .color(palette.text_weak),
-                                );
-                                if let Some(offset) = offset {
-                                    ui.label(
-                                        RichText::new(format!("@{}", format_clock_precise(offset)))
-                                            .text_style(icons::TextStyleName::Caption.font())
-                                            .color(palette.text_weak),
-                                    );
-                                }
-                                // The shared length is what actually tells the user how much
-                                // of the clip matched: a 90 s excerpt with 89 s shared is a
-                                // copy, a 90 s excerpt with 20 s shared is two files that
-                                // overlap briefly.
-                                if let Some(shared) = shared {
-                                    ui.label(
-                                        RichText::new(format!("共享 {}", format_clock(shared)))
-                                            .text_style(icons::TextStyleName::Caption.font())
-                                            .color(palette.text_weak),
-                                    );
-                                }
+                            if !trailing.is_empty() {
+                                caption(ui, palette, &trailing);
                             }
                         },
                     );
@@ -525,8 +561,12 @@ fn clips(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
         "重复片段",
         &format!("{} 对片段包含", state.library.count_for(Page::Clips)),
     );
+    library_toolbar(ui, ctx, state, palette);
+    ui.add_space(6.0);
 
-    let pairs = state.library.pairs_for(Page::Clips, &state.filter);
+    let pairs = state
+        .library
+        .pairs_for(Page::Clips, &state.filter, state.sort);
     if pairs.is_empty() {
         let (title, hint) = if state.library.is_empty() {
             ("库是空的", "先扫描目录并运行比对，再回到这里。")
@@ -542,14 +582,24 @@ fn clips(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
         return;
     }
 
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for pair in &pairs {
-                pair_card(ui, ctx, state, palette, pair);
-                ui.add_space(8.0);
-            }
-        });
+    // The same treatment as the group list: a comparison card is the most expensive
+    // widget on any page, so only the ones on screen are built.
+    let keys: Vec<u64> = (0..pairs.len() as u64).collect();
+    let mut pending: Option<AppAction> = None;
+    let mut cards = std::mem::take(&mut state.pair_list);
+    cards.show(ui, "pairs-list", &keys, 8.0, |card_ui, index| {
+        let Some(pair) = pairs.get(index) else {
+            return;
+        };
+        pair_card(card_ui, ctx, state, palette, pair);
+        if !matches!(ctx.action, AppAction::None) && pending.is_none() {
+            pending = Some(std::mem::take(&mut ctx.action));
+        }
+    });
+    state.pair_list = cards;
+    if let Some(action) = pending {
+        ctx.action = action;
+    }
 }
 
 /// One side by side comparison card.
@@ -628,32 +678,51 @@ fn pair_card(
             response.on_hover_text("上排为源文件时间轴，下排为片段自身时间轴");
 
             ui.add_space(6.0);
+            // Both halves are given an explicit width. ui.available_width() inside the
+            // loop is the running remainder, so measuring from it made the second column
+            // narrower than the first and pushed its metadata out of the card.
+            let half = ((ui.available_width() - 8.0) * 0.5).max(120.0);
             ui.horizontal(|ui| {
-                for (entry, role) in [(&source, MemberRole::Source), (&clip, MemberRole::Clip)] {
+                for (index, (entry, role)) in
+                    [(&source, MemberRole::Source), (&clip, MemberRole::Clip)]
+                        .into_iter()
+                        .enumerate()
+                {
+                    if index > 0 {
+                        ui.add_space(8.0);
+                    }
                     let selected = state.selection.contains(&entry.id);
-                    ui.vertical(|ui| {
-                        ui.set_width(ui.available_width() / 2.0 - 8.0);
-                        let response = file_row(
-                            ui,
-                            palette,
-                            entry,
-                            state.images.thumbnail(
-                                ctx.ctx,
-                                ctx.engine,
-                                &entry.path,
-                                entry.duration_ms / 3,
-                            ),
-                            selected,
-                            Some(role),
-                            &|_ui| {},
-                        );
-                        if response.clicked() {
-                            ctx.action = AppAction::Select(entry.id, ui.input(|i| i.modifiers));
-                        }
-                        if response.double_clicked() {
-                            ctx.action = AppAction::Reveal(entry.path.clone());
-                        }
-                    });
+                    let thumb = state.images.thumbnail(
+                        ctx.ctx,
+                        ctx.engine,
+                        &entry.path,
+                        entry.duration_ms / 3,
+                    );
+                    let response = ui
+                        .allocate_ui_with_layout(
+                            vec2(half, theme::ROW_HEIGHT),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_width(half);
+                                file_row(
+                                    ui,
+                                    palette,
+                                    entry,
+                                    thumb,
+                                    selected,
+                                    Some(role),
+                                    0.0,
+                                    &|_ui| {},
+                                )
+                            },
+                        )
+                        .inner;
+                    if response.clicked() {
+                        ctx.action = AppAction::Select(entry.id, ui.input(|i| i.modifiers));
+                    }
+                    if response.double_clicked() {
+                        ctx.action = AppAction::Reveal(entry.path.clone());
+                    }
                 }
             });
 
@@ -696,7 +765,23 @@ fn pair_card(
 
 /// The history page: what previous runs did.
 fn history(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &Palette) {
-    page_header(ui, palette, "扫描历史", "本次会话的运行记录");
+    page_header(
+        ui,
+        palette,
+        "扫描历史",
+        &format!("{} 条运行记录", state.history.len()),
+    );
+    if !state.history.is_empty() {
+        ui.horizontal(|ui| {
+            if icons::labeled_button(ui, Icon::Trash, "清空历史", palette.text_weak, false, true)
+                .on_hover_text("只清除记录，不影响数据库里的结果")
+                .clicked()
+            {
+                ctx.action = AppAction::ClearHistory;
+            }
+        });
+        ui.add_space(6.0);
+    }
     if state.history.is_empty() {
         empty_state(
             ui,
@@ -753,7 +838,30 @@ fn history(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: 
 
 /// The settings page: theme, thresholds and the AI switch.
 fn settings(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &Palette) {
-    page_header(ui, palette, "设置", "参数改动会在下一次运行时生效");
+    // The reset button lives in the header rather than at the bottom of the page: the
+    // page scrolls for several screens, and an action that rewrites every setting has to
+    // be reachable without scrolling past the settings it is about to change.
+    page_header_with(
+        ui,
+        palette,
+        "设置",
+        "参数改动会在下一次运行时生效",
+        |ui| {
+            if icons::labeled_button(
+                ui,
+                Icon::Refresh,
+                "恢复默认值",
+                palette.text_weak,
+                false,
+                true,
+            )
+            .on_hover_text("把所有参数恢复成文档默认值；已下载的组件路径会保留")
+            .clicked()
+            {
+                ctx.action = AppAction::ResetConfig;
+            }
+        },
+    );
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -767,7 +875,9 @@ fn settings(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette:
                             .selectable_label(state.theme == choice, choice.label())
                             .clicked()
                         {
-                            state.theme = choice;
+                            // The action applies the theme and records it in the
+                            // session; assigning it here as well would make the radio
+                            // react a frame before the palette does.
                             ctx.action = AppAction::ApplyTheme(choice);
                         }
                     }
@@ -833,6 +943,79 @@ fn settings(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette:
 
             ui.add_space(10.0);
             card(ui, palette, |ui| {
+                section_title(ui, palette, "外部组件");
+                ui.add_space(2.0);
+                caption(
+                    ui,
+                    palette,
+                    "程序本体不内置这些组件。点击下载后自动解压并写入配置，无需手动改路径。",
+                );
+                ui.add_space(6.0);
+                component_row(
+                    ui,
+                    ctx,
+                    state,
+                    palette,
+                    ComponentKind::Ffmpeg,
+                    "FFmpeg",
+                    "视频解码与探测，扫描和缩略图都依赖它（约 120 MB）",
+                    state.tools.is_ready(),
+                    state.tools.ffmpeg.as_ref(),
+                );
+                component_row(
+                    ui,
+                    ctx,
+                    state,
+                    palette,
+                    ComponentKind::OnnxRuntime,
+                    "ONNX Runtime",
+                    "AI 片段检测的推理运行时（约 20 MB）",
+                    cs_pipeline::components::installed(ComponentKind::OnnxRuntime)
+                        || state
+                            .cfg
+                            .ai
+                            .runtime_path
+                            .as_ref()
+                            .is_some_and(|p| p.is_file()),
+                    state.cfg.ai.runtime_path.as_ref(),
+                );
+                component_row(
+                    ui,
+                    ctx,
+                    state,
+                    palette,
+                    ComponentKind::Model,
+                    "DINOv2 模型",
+                    "画面嵌入模型，用于识别无音轨片段（约 88 MB）",
+                    cs_pipeline::components::installed(ComponentKind::Model)
+                        || state
+                            .cfg
+                            .ai
+                            .model_path
+                            .as_ref()
+                            .is_some_and(|p| p.is_file()),
+                    state.cfg.ai.model_path.as_ref(),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if icons::labeled_button(
+                        ui,
+                        Icon::Refresh,
+                        "重新检查",
+                        palette.accent,
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        ctx.action = AppAction::CheckTools;
+                    }
+                    caption(ui, palette, "FFmpeg 查找顺序：配置路径 → 程序同目录 → PATH");
+                });
+            });
+
+            ui.add_space(10.0);
+            card(ui, palette, |ui| {
                 section_title(ui, palette, "AI 片段检测");
                 ui.add_space(6.0);
                 ui.checkbox(&mut state.cfg.ai.enabled, "启用嵌入通道（需要 ONNX 模型）");
@@ -888,6 +1071,28 @@ fn settings(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette:
                     ),
                 );
                 ui.checkbox(&mut state.cfg.store.per_drive, "每个磁盘单独存放数据库");
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut state.cfg.store.retry_failed,
+                    "重新尝试上次解码失败的文件",
+                );
+                ui.label(
+                    RichText::new(
+                        "默认关闭：坏文件会被缓存，避免每次扫描都重跑一整轮解码。\
+                         文件被改写后会自动重试。",
+                    )
+                    .text_style(icons::TextStyleName::Caption.font())
+                    .color(palette.text_weak),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    caption(ui, palette, "落盘间隔（秒）");
+                    ui.add(egui::Slider::new(
+                        &mut state.cfg.store.checkpoint_secs,
+                        5..=300,
+                    ));
+                    caption(ui, palette, "扫描中每隔这么久把 WAL 刷进数据库文件");
+                });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if icons::labeled_button(
@@ -917,11 +1122,121 @@ fn settings(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette:
                 });
             });
 
+            // The window notices an edit by comparing the configuration against the
+            // copy it last pushed, so nothing has to be reported from here.
             if let Some(err) = state.cfg.validate().err() {
                 ui.add_space(8.0);
                 ui.colored_label(theme::DANGER, format!("配置不合法：{err}"));
             }
         });
+}
+
+/// One downloadable external component: status, description, download or cancel.
+///
+/// Installing a component is a single click that both downloads and configures; the
+/// row therefore shows where the file ended up once it is there, so the user can see
+/// that the button did something and where.
+fn component_row(
+    ui: &mut Ui,
+    ctx: &mut UiContext<'_>,
+    state: &AppState,
+    palette: &Palette,
+    kind: ComponentKind,
+    title: &str,
+    detail: &str,
+    ready: bool,
+    path: Option<&PathBuf>,
+) {
+    let downloading = state.download.as_ref().filter(|d| d.kind == kind);
+    egui::Frame::new()
+        .fill(palette.surface_raised)
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS_SMALL))
+        .inner_margin(8)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(title)
+                                .text_style(egui::TextStyle::Body)
+                                .color(palette.text)
+                                .strong(),
+                        );
+                        badge(
+                            ui,
+                            if downloading.is_some() {
+                                "下载中"
+                            } else if ready {
+                                "已安装"
+                            } else {
+                                "未安装"
+                            },
+                            if ready {
+                                theme::SUCCESS
+                            } else if downloading.is_some() {
+                                palette.accent
+                            } else {
+                                palette.text_weak
+                            },
+                            ready || downloading.is_some(),
+                        );
+                    });
+                    caption(ui, palette, detail);
+                    if let Some(path) = path {
+                        caption(ui, palette, &shorten_path(path, 72));
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if downloading.is_some() {
+                        if icons::labeled_button(
+                            ui,
+                            Icon::Close,
+                            "取消",
+                            theme::DANGER,
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            ctx.action = AppAction::CancelDownload;
+                        }
+                    } else {
+                        let label = if ready {
+                            "重新下载"
+                        } else {
+                            "下载并配置"
+                        };
+                        if icons::labeled_button(
+                            ui,
+                            Icon::Download,
+                            label,
+                            palette.accent,
+                            !ready,
+                            state.download.is_none(),
+                        )
+                        .clicked()
+                        {
+                            ctx.action = AppAction::Download(kind);
+                        }
+                    }
+                });
+            });
+            if let Some(download) = downloading {
+                ui.add_space(4.0);
+                progress_bar(ui, download.ratio(), palette, palette.accent);
+                let done = format_bytes(download.done);
+                caption(
+                    ui,
+                    palette,
+                    &if download.total > 0 {
+                        format!("{done} / {}", format_bytes(download.total))
+                    } else {
+                        format!("已接收 {done}")
+                    },
+                );
+            }
+        });
+    ui.add_space(6.0);
 }
 
 /// The header strip above every library page: search, filter and view switch.
@@ -942,13 +1257,19 @@ pub fn library_toolbar(
         if response.changed() {
             state.filter.query.clone_from(&state.search);
         }
+        // Ctrl+F sets the flag; taking the focus here is what makes the shortcut land
+        // in the field the user is looking at rather than nowhere.
+        if state.flags.focus_search {
+            response.request_focus();
+            state.flags.focus_search = false;
+        }
         icons::show(ui, 13.0, Icon::Search, palette.text_weak);
 
         if icons::button(ui, Icon::Filter, 14.0, palette.text_weak)
             .on_hover_text("筛选")
             .clicked()
         {
-            state.filter_open = !state.filter_open;
+            state.flags.filter_open = !state.flags.filter_open;
         }
         if !state.filter.is_empty() {
             badge(ui, "已筛选", palette.accent, false);
@@ -967,6 +1288,7 @@ pub fn library_toolbar(
                     ViewMode::List => ViewMode::Thumbnails,
                     ViewMode::Thumbnails => ViewMode::List,
                 };
+                ctx.action = AppAction::SaveSession;
             }
             egui::ComboBox::from_id_salt("sort-combo")
                 .selected_text(state.sort.label())
@@ -993,38 +1315,190 @@ pub fn library_toolbar(
             }
         });
     });
-    if state.filter_open {
-        egui::Frame::new()
-            .fill(palette.surface_raised)
-            .corner_radius(egui::CornerRadius::same(RADIUS))
-            .inner_margin(8)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    caption(ui, palette, "最短秒数");
-                    ui.add(egui::DragValue::new(&mut state.filter.min_secs).range(0.0..=86_400.0));
-                    caption(ui, palette, "最长秒数");
-                    ui.add(egui::DragValue::new(&mut state.filter.max_secs).range(0.0..=86_400.0));
-                    ui.checkbox(&mut state.filter.hide_failed, "隐藏解码失败");
-                    ui.checkbox(&mut state.filter.require_audio, "仅含有音轨");
-                    if ui.button("清除").clicked() {
-                        state.filter = crate::model::Filter::default();
-                        state.search.clear();
-                    }
-                });
-            });
-        ui.add_space(4.0);
-    }
+    // The popup itself lives in the window chrome (shell::filter_popup) so that the
+    // toolbar button works from every page, including the ones with no library list.
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cs_core::Config;
+    use cs_pipeline::FullLibrary;
+
+    /// Draws one page into a headless egui pass and returns the text it produced.
+    ///
+    /// This is the closest a test can get to "the page renders" without a window:
+    /// egui builds the same layout and the same text galleys with no GPU, so a page
+    /// that panics, loops or draws nothing is caught here rather than by a user. The
+    /// text is returned so a test can assert that the page actually said something
+    /// rather than merely surviving.
+    fn render_page(page: Page, state: &mut AppState) -> String {
+        let ctx = egui::Context::default();
+        // The named text styles (PageTitle, SectionTitle, Caption) live in the theme, so
+        // a bare context panics on the first heading. Installing the real style is also
+        // what makes this a test of the page rather than of a default egui look.
+        crate::theme::install_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let engine = crate::engine::Engine::start(Config::default());
+        let palette = Palette::light();
+        state.page = page;
+        let mut action = AppAction::None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut ctx_action = UiContext {
+                ctx: &ctx,
+                engine: &engine,
+                action: AppAction::None,
+            };
+            show(ui, &mut ctx_action, state, &palette);
+            action = ctx_action.action;
+        });
+        // A headless pass produces font and image deltas that no renderer consumes.
+        // epaint panics when they are dropped unapplied, which is a real assertion for
+        // a window and noise for a test, so they are discarded explicitly.
+        output.textures_delta.clear();
+        let _ = action;
+        let mut text = String::new();
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(shape) = &clipped.shape {
+                text.push_str(shape.galley.text());
+                text.push('\n');
+            }
+        }
+        text
+    }
+
+    /// Builds a small library that exercises every list: a duplicate group, a
+    /// similar pair and a clip pair.
+    fn sample_state() -> AppState {
+        use cs_core::{Group, GroupMember, MatchEvidence, PairMatch, RelationKind, Side};
+        let mut state = AppState::new(Config::default());
+        let row = |id: u64, name: &str, secs: u64| cs_store::FileRow {
+            id: cs_core::FileId(id),
+            path: PathBuf::from(name),
+            size: 1_000 * id,
+            mtime_ns: 0,
+            duration_ms: Some(secs * 1000),
+            width: Some(1920),
+            height: Some(1080),
+            fps: None,
+            codec: Some("h264".into()),
+            bitrate: None,
+            status: cs_store::FileStatus::Ok,
+            audio_state: Some("ok".into()),
+            fingerprint_key: None,
+            indexed_at: None,
+        };
+        let pair = |a: u64, b: u64, kind, offset: u64| PairMatch {
+            a: cs_core::FileId(a),
+            b: cs_core::FileId(b),
+            kind,
+            clip_is: Side::B,
+            offset_ms: offset,
+            segments: vec![cs_core::TimeRange::new(0, 30_000)],
+            evidence: MatchEvidence {
+                visual_score: 0.9,
+                audio_score: Some(0.95),
+                ai_score: None,
+                algorithms: cs_core::AlgorithmFlags::AUDIO,
+            },
+        };
+        let lib = FullLibrary {
+            library: cs_pipeline::Library {
+                files: vec![
+                    row(1, "source.mp4", 240),
+                    row(2, "copy.mp4", 240),
+                    row(3, "clip30.mp4", 30),
+                ],
+                pairs: vec![
+                    pair(1, 2, RelationKind::SameContent, 0),
+                    pair(1, 3, RelationKind::SubClip, 90_000),
+                ],
+                groups: vec![Group {
+                    id: 1,
+                    kind: RelationKind::SubClip,
+                    source: cs_core::FileId(1),
+                    members: vec![
+                        GroupMember {
+                            file: cs_core::FileId(1),
+                            role: MemberRole::Source,
+                            offset_ms: None,
+                            shared: Vec::new(),
+                        },
+                        GroupMember {
+                            file: cs_core::FileId(2),
+                            role: MemberRole::Copy,
+                            offset_ms: None,
+                            shared: Vec::new(),
+                        },
+                        GroupMember {
+                            file: cs_core::FileId(3),
+                            role: MemberRole::Clip,
+                            offset_ms: Some(90_000),
+                            shared: Vec::new(),
+                        },
+                    ],
+                }],
+            },
+            stats: std::collections::HashMap::new(),
+        };
+        state.absorb_library(&lib);
+        state.roots.push(PathBuf::from(r"D:media"));
+        state
+    }
+
+    #[test]
+    fn every_page_draws_text() {
+        for page in Page::ALL {
+            let mut state = sample_state();
+            let text = render_page(page, &mut state);
+            assert!(
+                !text.trim().is_empty(),
+                "{:?} drew no text at all",
+                page.label()
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_library_still_draws_every_page() {
+        // The empty state is the first thing a new user sees, so it must not be the
+        // one branch that panics.
+        for page in Page::ALL {
+            let mut state = AppState::new(Config::default());
+            let text = render_page(page, &mut state);
+            assert!(
+                !text.trim().is_empty(),
+                "{:?} drew nothing when empty",
+                page.label()
+            );
+        }
+    }
+
+    #[test]
+    fn the_clip_page_names_both_files() {
+        let mut state = sample_state();
+        let text = render_page(Page::Clips, &mut state);
+        assert!(text.contains("clip30.mp4"), "the clip is named: {text}");
+        assert!(text.contains("source.mp4"), "the source is named: {text}");
+    }
 
     #[test]
     fn short_durations_scale_their_unit() {
         assert_eq!(short_duration(std::time::Duration::from_secs(42)), "42s");
         assert_eq!(short_duration(std::time::Duration::from_secs(90)), "1m30s");
         assert_eq!(short_duration(std::time::Duration::from_mins(65)), "1h05m");
+    }
+
+    #[test]
+    fn the_settings_page_offers_a_reset_button() {
+        // The reset rewrites every parameter, so it has to be visible without scrolling
+        // the settings it is about to change; that means it is drawn in the page header.
+        let mut state = sample_state();
+        let text = render_page(Page::Settings, &mut state);
+        assert!(
+            text.contains("恢复默认值"),
+            "the reset button is drawn: {text}"
+        );
     }
 
     #[test]

@@ -7,16 +7,17 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use cs_core::{Config, FileId, PauseToken};
+use cs_core::{Config, FileId};
 use cs_pipeline::FullLibrary;
 use egui::{Context, Ui};
 
 use crate::components::{self, ConfirmResult};
 use crate::engine::{Command, Engine, Event};
-use crate::model::{Page, ViewMode};
+use crate::model::Page;
 use crate::pages;
+use crate::session::{Session, SessionWriter};
 use crate::shell;
-use crate::state::{AppState, Dialog, TaskKind, TaskState};
+use crate::state::{AppState, Dialog, DownloadState, TaskKind, TaskState};
 use crate::theme::{self, Palette, ThemeChoice};
 
 /// Something a page asked the window to do.
@@ -57,6 +58,18 @@ pub enum AppAction {
     AskDeleteSelection,
     /// Switch the theme.
     ApplyTheme(ThemeChoice),
+    /// Record the current page, view, sort and filter in the session file.
+    SaveSession,
+    /// Forget every run history entry.
+    ClearHistory,
+    /// Re-run the ffmpeg discovery and show the result.
+    CheckTools,
+    /// Download and install one external component.
+    Download(cs_pipeline::ComponentKind),
+    /// Cancel the download in progress.
+    CancelDownload,
+    /// Put every setting back to its documented default.
+    ResetConfig,
 }
 
 /// What a page receives: the drawing context, the engine and one action slot.
@@ -89,10 +102,29 @@ pub struct ClipSieveApp {
     engine: Engine,
     /// Width of the detail column, adjustable by dragging the divider.
     detail_width: f32,
-    /// Paths returned by the folder picker, consumed on the next frame.
-    pending_roots: Vec<PathBuf>,
+    /// Receiver of the folder picker's answer, polled on later frames.
+    ///
+    /// The picker runs on its own thread because the native dialog blocks for as
+    /// long as it is open. Waiting for its answer inside the draw callback would
+    /// freeze the whole window for that time, which is exactly the kind of stall the
+    /// engine thread exists to avoid.
+    picker: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
     /// True while the folder picker is open, so it is not opened twice.
     picker_open: bool,
+    /// Throttled writer for the remembered session.
+    session_writer: SessionWriter,
+    /// Page and filter the session file currently agrees with.
+    saved_page: Page,
+    /// Configuration the engine and the config file currently agree with.
+    saved_cfg: Config,
+    /// Set when the configuration file is behind the edited configuration.
+    ///
+    /// Writing on every change would rewrite the file once per frame while a slider
+    /// is being dragged. The edit reaches the engine immediately because that is what
+    /// makes the sliders honest, while the file waits for the drag to stop.
+    config_dirty_at: Option<std::time::Instant>,
+    /// Number of history entries the session file currently holds.
+    saved_history: usize,
 }
 
 impl ClipSieveApp {
@@ -103,17 +135,259 @@ impl ClipSieveApp {
         theme::install_style(&cc.egui_ctx);
         cc.egui_ctx.set_theme(egui::ThemePreference::System);
         let engine = Engine::start(cfg.clone());
+        let saved_cfg = cfg.clone();
         let mut state = AppState::new(cfg);
-        state.theme = ThemeChoice::System;
+        let session_path = crate::session::session_path();
+        let (session, session_error) = Session::load(&session_path);
+        // Restoring the folders, the page and the theme is the difference between a
+        // tool and a demo: without it every restart starts from an empty window and
+        // the user has to find their library again.
+        state.roots.clone_from(&session.roots);
+        state.page = session.page;
+        state.view = session.view;
+        state.sort = session.sort;
+        state.filter = session.filter.clone();
+        state.search.clone_from(&session.filter.query);
+        state.theme = session.theme;
+        state.restore_history(session.history.clone());
+        let saved_history_len = state.history.len();
+        state.error = session_error;
+        cc.egui_ctx.set_theme(session.theme.preference());
         // The first load is queued rather than awaited: the window opens immediately
         // and fills in when the database answers.
         engine.send(Command::Reload);
+        // Checking the tools on the first frame means the settings page can say whether
+        // ffmpeg was found before the user tries to scan and hits a failure.
+        engine.send(Command::CheckTools);
+        // Writing once on the first frame is deliberate: it makes the file exist after
+        // the very first launch, which is what lets a user find it, back it up or
+        // inspect what the window remembers.
+        let mut session_writer = SessionWriter::at(session_path);
+        session_writer.mark_dirty();
         Self {
             state,
             engine,
-            detail_width: theme::DETAIL_WIDTH,
-            pending_roots: Vec::new(),
+            detail_width: session.detail_width,
+            picker: None,
             picker_open: false,
+            session_writer,
+            saved_page: session.page,
+            saved_cfg,
+            saved_history: saved_history_len,
+            config_dirty_at: None,
+        }
+    }
+
+    /// Records a problem found before the window was built.
+    ///
+    /// A configuration file that cannot be parsed is discovered by `main` before the
+    /// application exists; the banner is the only place the user would ever see it.
+    pub fn report_startup_error(&mut self, message: String) {
+        if self.state.error.is_none() {
+            self.state.error = Some(message);
+        }
+    }
+
+    /// Pushes an edited configuration to the engine and writes it to disk.
+    ///
+    /// The settings page edits `state.cfg` directly so the sliders stay responsive
+    /// while dragging. Comparing against the last pushed copy is what turns those
+    /// direct edits into one command per change instead of one per frame, and it also
+    /// stops the session file from being rewritten continuously by the dirty flag.
+    fn sync_config(&mut self) {
+        if self.state.cfg != self.saved_cfg {
+            self.saved_cfg.clone_from(&self.state.cfg);
+            self.engine
+                .send(Command::Configure(Box::new(self.state.cfg.clone())));
+            self.config_dirty_at = Some(std::time::Instant::now());
+        }
+        let Some(changed_at) = self.config_dirty_at else {
+            return;
+        };
+        if changed_at.elapsed() < Duration::from_millis(700) {
+            return;
+        }
+        self.config_dirty_at = None;
+        // The settings page has no save button on purpose: every edit is applied
+        // immediately, and a status line is how the user learns that it stuck.
+        match crate::config::save(&self.state.cfg) {
+            Ok(()) => self.state.notify("设置已保存", false),
+            Err(e) => self.state.error = Some(e),
+        }
+    }
+
+    /// Writes the paths of a freshly downloaded component into the configuration.
+    ///
+    /// The user clicked "download", not "download and then find the settings to type a
+    /// path into": the component is only usable once the configuration points at it,
+    /// so installing and configuring happen in one step. The engine hears about the new
+    /// configuration immediately and the file is flushed on exit.
+    fn apply_downloaded(
+        &mut self,
+        kind: cs_pipeline::ComponentKind,
+        paths: &cs_pipeline::ComponentPaths,
+    ) {
+        use cs_pipeline::ComponentKind;
+        match kind {
+            ComponentKind::Ffmpeg => {
+                self.state.cfg.media.ffmpeg_path.clone_from(&paths.ffmpeg);
+                self.state.cfg.media.ffprobe_path.clone_from(&paths.ffprobe);
+            }
+            ComponentKind::OnnxRuntime => {
+                self.state
+                    .cfg
+                    .ai
+                    .runtime_path
+                    .clone_from(&paths.onnxruntime);
+            }
+            ComponentKind::Model => {
+                self.state.cfg.ai.model_path.clone_from(&paths.model);
+            }
+        }
+        // A model with no runtime is useless and a runtime with no model does nothing,
+        // so the AI switch is turned on only once both halves are on disk.
+        if kind == ComponentKind::Model || kind == ComponentKind::OnnxRuntime {
+            let runtime = self
+                .state
+                .cfg
+                .ai
+                .runtime_path
+                .as_ref()
+                .is_some_and(|p| p.is_file())
+                || cs_pipeline::components::installed(ComponentKind::OnnxRuntime);
+            let model = self
+                .state
+                .cfg
+                .ai
+                .model_path
+                .as_ref()
+                .is_some_and(|p| p.is_file())
+                || cs_pipeline::components::installed(ComponentKind::Model);
+            if runtime && model {
+                self.state.cfg.ai.enabled = true;
+            }
+        }
+        self.state
+            .notify(format!("{} 已安装并配置完成", kind.label()), false);
+        self.saved_cfg.clone_from(&self.state.cfg);
+        self.engine
+            .send(Command::Configure(Box::new(self.state.cfg.clone())));
+        if let Err(e) = crate::config::save(&self.state.cfg) {
+            self.state.error = Some(e);
+        }
+        if kind == ComponentKind::Ffmpeg {
+            self.state.tools_checked = false;
+            self.engine.send(Command::CheckTools);
+        }
+    }
+
+    /// Writes an edited configuration that is still waiting for its debounce.
+    fn flush_config(&mut self) {
+        if self.config_dirty_at.is_none() {
+            return;
+        }
+        self.config_dirty_at = None;
+        if let Err(e) = crate::config::save(&self.state.cfg) {
+            self.state.error = Some(e);
+        }
+    }
+
+    /// Builds the session that should be written to disk.
+    fn session(&self) -> Session {
+        Session {
+            version: crate::session::FORMAT_VERSION,
+            roots: self.state.roots.clone(),
+            page: self.state.page,
+            view: self.state.view,
+            sort: self.state.sort,
+            filter: self.state.filter.clone(),
+            theme: self.state.theme,
+            detail_width: self.detail_width,
+            history: self.state.history.clone(),
+        }
+    }
+
+    /// Adds folders dropped onto the window.
+    ///
+    /// Dragging a folder onto the window is the fastest way to add a library, and the
+    /// drop arrives as plain input rather than through the native dialog, so it costs
+    /// no thread and no round trip. A dropped file contributes its parent folder:
+    /// scanning the one file the user happened to grab is never what they meant.
+    fn poll_dropped(&mut self, ctx: &Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if dropped.is_empty() {
+            return;
+        }
+        let mut added = 0usize;
+        for path in dropped {
+            let folder = if path.is_dir() {
+                path
+            } else {
+                match path.parent() {
+                    Some(parent) => parent.to_path_buf(),
+                    None => continue,
+                }
+            };
+            if !self.state.roots.contains(&folder) {
+                self.state.roots.push(folder);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.session_writer.mark_dirty();
+            self.state.notify(format!("已添加 {added} 个目录"), false);
+        }
+    }
+
+    /// Collects the folder picker's answer once it is ready.
+    fn poll_picker(&mut self) {
+        let Some(rx) = &self.picker else {
+            return;
+        };
+        let Ok(paths) = rx.try_recv() else {
+            // Still open: keep drawing and ask for another frame so the answer is
+            // noticed even if the user does nothing afterwards.
+            self.state.flags.pending_repaint = true;
+            return;
+        };
+        self.picker = None;
+        self.picker_open = false;
+        let mut added = 0usize;
+        for root in paths {
+            if !self.state.roots.contains(&root) {
+                self.state.roots.push(root);
+                added += 1;
+            }
+        }
+        if added == 0 {
+            self.state.notify("没有添加新目录", false);
+        } else {
+            self.session_writer.mark_dirty();
+        }
+    }
+
+    /// Marks the session dirty when something worth remembering changed.
+    ///
+    /// Comparing against the last saved page rather than hooking every assignment
+    /// keeps the check in one place: the pages are drawn by free functions that
+    /// mutate the state directly, so there is no single setter to notify from.
+    fn note_session_change(&mut self) {
+        if self.state.page != self.saved_page {
+            self.saved_page = self.state.page;
+            self.session_writer.mark_dirty();
+        }
+        // A finished run is worth remembering even if the window closes right after
+        // it: the history page is the only record of what previous runs did.
+        if self.state.history.len() != self.saved_history {
+            self.saved_history = self.state.history.len();
+            self.session_writer.mark_dirty();
         }
     }
 
@@ -160,10 +434,16 @@ impl ClipSieveApp {
                         task.workers = workers;
                     }
                 }
+                Event::Started { path } => {
+                    if let Some(task) = &mut self.state.task {
+                        task.current = Some(path);
+                    }
+                }
                 Event::Stored { total, path } => {
                     if let Some(task) = &mut self.state.task {
                         task.total = u64::try_from(total).unwrap_or(u64::MAX);
                         task.current = Some(path);
+                        task.stored += 1;
                     }
                 }
                 Event::FileFailed { path, error } => {
@@ -173,21 +453,36 @@ impl ClipSieveApp {
                     self.state.error = Some(format!("{}: {error}", path.display()));
                 }
                 Event::ScanDone(report) => {
-                    self.state.toast = Some((
+                    self.state.notify(
                         format!(
                             "扫描完成：新增 {}，复用 {}，失败 {}",
                             report.scanned, report.cached, report.failed
                         ),
                         false,
-                    ));
+                    );
                     self.state.record_scan(&report);
                 }
                 Event::CompareDone(report) => {
-                    self.state.toast = Some((
+                    self.state.notify(
                         format!("比对完成：{} 对，{} 组", report.pairs, report.groups),
                         false,
-                    ));
+                    );
                     self.state.record_compare(&report);
+                }
+                Event::Tools(status) => {
+                    self.state.tools = *status;
+                    self.state.tools_checked = true;
+                }
+                Event::DownloadProgress { kind, done, total } => {
+                    self.state.download = Some(DownloadState { kind, done, total });
+                }
+                Event::Downloaded { kind, paths } => {
+                    self.state.download = None;
+                    self.apply_downloaded(kind, &paths);
+                }
+                Event::DownloadFailed { kind, error } => {
+                    self.state.download = None;
+                    self.state.error = Some(format!("{} 下载失败：{error}", kind.label()));
                 }
                 Event::Library(lib) => self.absorb(&lib),
                 Event::Preview {
@@ -209,16 +504,16 @@ impl ClipSieveApp {
                     pairs,
                     groups,
                 } => {
-                    self.state.toast = Some((
+                    self.state.notify(
                         format!("已导出 {} · {} 对 · {} 组", path.display(), pairs, groups),
                         false,
-                    ));
+                    );
                 }
                 Event::Deleted { files, rows } => {
-                    self.state.toast = Some((
+                    self.state.notify(
                         format!("已移入回收站 {files} 个文件，清理 {rows} 行"),
                         false,
-                    ));
+                    );
                     self.state.selection.clear();
                 }
                 Event::Failed(message) => {
@@ -248,25 +543,13 @@ impl ClipSieveApp {
             AppAction::PickFolders => {
                 if !self.picker_open {
                     self.picker_open = true;
-                    // The picker blocks, so it runs on its own thread and the result is
-                    // collected on a later frame. Opening it inside the draw callback
-                    // freezes the window for as long as the dialog is up.
+                    // The picker blocks on its own thread; the answer is collected by
+                    // poll_picker on a later frame so the window keeps drawing.
                     let (tx, rx) = std::sync::mpsc::channel();
                     std::thread::spawn(move || {
                         let _ = tx.send(shell::pick_folders());
                     });
-                    self.pending_roots = rx.recv().unwrap_or_default();
-                    self.picker_open = false;
-                    let mut added = 0usize;
-                    for root in std::mem::take(&mut self.pending_roots) {
-                        if !self.state.roots.contains(&root) {
-                            self.state.roots.push(root);
-                            added += 1;
-                        }
-                    }
-                    if added == 0 {
-                        self.state.toast = Some(("没有添加新目录".into(), false));
-                    }
+                    self.picker = Some(rx);
                 }
             }
             AppAction::StartScan => {
@@ -323,7 +606,17 @@ impl ClipSieveApp {
             }
             AppAction::Reveal(path) => {
                 if let Some(parent) = path.parent() {
-                    let _ = std::process::Command::new("explorer").arg(parent).spawn();
+                    let mut command = std::process::Command::new("explorer");
+                    command.arg(parent);
+                    // explorer opens its own window; the flag only stops a console from
+                    // flashing before it does.
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                        command.creation_flags(CREATE_NO_WINDOW);
+                    }
+                    let _ = command.spawn();
                 }
             }
             AppAction::Select(id, modifiers) => {
@@ -356,6 +649,42 @@ impl ClipSieveApp {
             AppAction::ApplyTheme(choice) => {
                 self.state.theme = choice;
                 ctx.set_theme(choice.preference());
+                self.session_writer.mark_dirty();
+            }
+            AppAction::SaveSession => self.session_writer.mark_dirty(),
+            AppAction::CheckTools => {
+                self.state.tools_checked = false;
+                self.engine.send(Command::CheckTools);
+            }
+            AppAction::Download(kind) => {
+                if self.state.download.is_some() {
+                    self.state.notify("已有组件正在下载", true);
+                } else {
+                    self.state.download = Some(DownloadState {
+                        kind,
+                        done: 0,
+                        total: 0,
+                    });
+                    self.engine.send(Command::Download(kind));
+                }
+            }
+            AppAction::CancelDownload => {
+                self.engine.send(Command::CancelDownload);
+            }
+            AppAction::ResetConfig => {
+                // The defaults are taken from the type, not from a second literal table:
+                // a hand written copy would drift the first time a default changes. The
+                // component paths are kept because they describe where the files are,
+                // not what the user prefers.
+                crate::config::reset_to_defaults(&mut self.state.cfg);
+                self.state.notify("设置已恢复默认值", false);
+                // sync_config notices the difference next frame, pushes it to the engine
+                // and writes the file after the debounce, so nothing else is needed here.
+            }
+            AppAction::ClearHistory => {
+                self.state.history.clear();
+                self.state.notify("历史已清空", false);
+                self.session_writer.mark_dirty();
             }
         }
     }
@@ -383,9 +712,30 @@ impl ClipSieveApp {
             {
                 self.state.selection = self.state.library.files.keys().copied().collect();
             }
+            // Ctrl+1..6 jumps to a page in rail order. A media manager is used with
+            // one hand on the mouse and one on the keyboard, and reaching for the rail
+            // between every comparison is the most common interruption.
+            for (index, page) in Page::ALL.iter().enumerate() {
+                let key = match index {
+                    0 => egui::Key::Num1,
+                    1 => egui::Key::Num2,
+                    2 => egui::Key::Num3,
+                    3 => egui::Key::Num4,
+                    4 => egui::Key::Num5,
+                    _ => egui::Key::Num6,
+                };
+                if input.consume_key(egui::Modifiers::CTRL, key) {
+                    self.state.page = *page;
+                }
+            }
+            if input.consume_key(egui::Modifiers::CTRL, egui::Key::F) {
+                self.state.flags.focus_search = true;
+            }
             if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
                 self.state.selection.clear();
                 self.state.dialog = Dialog::None;
+                self.state.flags.filter_open = false;
+                self.state.flags.focus_search = false;
             }
         });
         action
@@ -430,6 +780,8 @@ impl eframe::App for ClipSieveApp {
         // the queue until the user moved the mouse.
         self.engine.attach(&ctx);
         self.drain_events(&ctx);
+        self.poll_picker();
+        self.poll_dropped(&ctx);
         // Shortcuts are resolved before the drawing context borrows the engine: the
         // handler needs the whole state mutably, and the borrow of self.engine that
         // UiContext holds would otherwise overlap it.
@@ -447,6 +799,18 @@ impl eframe::App for ClipSieveApp {
             .show(ui, |ui| {
                 shell::toolbar(ui, &mut ctx_action, &mut self.state, &palette);
             });
+
+        if self.state.flags.filter_open {
+            egui::Panel::top("filter")
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.surface)
+                        .inner_margin(egui::Margin::symmetric(10, 4)),
+                )
+                .show(ui, |ui| {
+                    shell::filter_popup(ui, &mut self.state, &palette);
+                });
+        }
 
         egui::Panel::bottom("status")
             .exact_size(theme::STATUS_HEIGHT)
@@ -488,9 +852,12 @@ impl eframe::App for ClipSieveApp {
         // looked correct in the state but reserved nothing: a child Ui keeps the parent
         // width unless a panel claims it, so the page drew across the whole window and
         // the detail column ended up past the right edge.
-        let show_detail = self.state.page.is_library() || self.state.focus.is_some();
+        // The detail panel belongs to the library pages only. It used to stay open
+        // whenever a file had been focused, which meant that after clicking one video the
+        // panel followed the user into 设置 and 扫描历史 and never went away again.
+        let show_detail = self.state.page.shows_detail();
         if show_detail {
-            egui::Panel::right("detail")
+            let panel = egui::Panel::right("detail")
                 .resizable(true)
                 .default_size(self.detail_width)
                 // min_size is load bearing, not decoration: the panel remembers the
@@ -498,8 +865,8 @@ impl eframe::App for ClipSieveApp {
                 // briefly narrow stores a width of a few pixels. Without a floor that
                 // stored value wins and the detail text is clipped for the rest of the
                 // session.
-                .min_size(260.0)
-                .size_range(260.0..=520.0)
+                .min_size(theme::DETAIL_MIN_WIDTH)
+                .size_range(theme::DETAIL_MIN_WIDTH..=theme::DETAIL_MAX_WIDTH)
                 .frame(
                     egui::Frame::new()
                         .fill(palette.surface)
@@ -513,6 +880,16 @@ impl eframe::App for ClipSieveApp {
                             shell::detail(ui, &mut ctx_action, &mut self.state, &palette);
                         });
                 });
+            // The panel remembers its width internally, but the session file needs the
+            // number as well: without copying it back, a width the user dragged would be
+            // forgotten at the next start up and the panel would snap to the default.
+            // The response rect is the outer panel rect, which is exactly the value the
+            // panel will restore next frame.
+            let width = panel.response.rect.width();
+            if (width - self.detail_width).abs() > 0.5 && width >= theme::DETAIL_MIN_WIDTH {
+                self.detail_width = width;
+                self.session_writer.mark_dirty();
+            }
         }
 
         egui::CentralPanel::default()
@@ -535,16 +912,33 @@ impl eframe::App for ClipSieveApp {
         }
 
         self.dialogs(&ctx, &palette);
+        self.note_session_change();
+        self.sync_config();
+        // A message that stays in the status bar forever stops being a message and
+        // becomes part of the furniture; it expires on its own after a few seconds.
+        self.state.expire_toast(Duration::from_secs(8));
+        if let Some(error) = self.session_writer.flush(&self.session()) {
+            self.state.error = Some(error);
+        }
 
         if self.state.is_busy() {
             // The engine reports on its own schedule; without an explicit repaint
             // request the progress bar would only move when the pointer moves.
             ctx.request_repaint_after(Duration::from_millis(120));
         }
-        if self.state.view == ViewMode::List {
-            // Thumbnails arrive asynchronously; one extra frame after they land is
-            // enough to draw them, so no continuous animation is scheduled here.
-            let _ = PauseToken::new();
+        if self.state.flags.pending_repaint {
+            // The folder picker answers on its own thread and nothing else would
+            // wake the window to read it.
+            self.state.flags.pending_repaint = false;
+            ctx.request_repaint_after(Duration::from_millis(60));
         }
+    }
+
+    fn on_exit(&mut self) {
+        // The throttled writers may be holding a change made in the last second; a
+        // window that closes right after the user adds a folder or moves a slider must
+        // still remember it.
+        self.flush_config();
+        let _ = self.session_writer.flush_now(&self.session());
     }
 }
