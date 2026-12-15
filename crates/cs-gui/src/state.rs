@@ -321,6 +321,8 @@ pub struct AppState {
     pub group_list: VirtualList,
     /// Row measurements of the pair list on the clip page.
     pub pair_list: VirtualList,
+    /// Duplicate groups whose credibility calculation is expanded.
+    pub credibility_open: HashSet<u32>,
     /// True while the first library load is outstanding.
     pub loading: bool,
     /// Whether ffmpeg and ffprobe were found, and which ones.
@@ -392,6 +394,7 @@ impl AppState {
             last_reload: None,
             group_list: VirtualList::new(180.0),
             pair_list: VirtualList::new(260.0),
+            credibility_open: HashSet::new(),
             loading: true,
             tools: cs_pipeline::ToolStatus::default(),
             tools_checked: false,
@@ -424,6 +427,7 @@ impl AppState {
         // replace every one of them with a group of a different size.
         self.group_list.clear();
         self.pair_list.clear();
+        self.credibility_open.clear();
     }
 
     /// Selected files, in path order.

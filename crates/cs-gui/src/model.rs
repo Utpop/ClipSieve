@@ -269,6 +269,90 @@ impl FileEntry {
     }
 }
 
+/// One row in the transparent credibility calculation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CredibilityItem {
+    /// Evidence dimension name shown to the user.
+    pub label: &'static str,
+    /// Measured value and any conversion to a 0-100 evidence strength.
+    pub evidence: String,
+    /// Evidence strength in 0..=100, or None when the channel is not counted.
+    pub strength_pct: Option<f32>,
+    /// Original weight of this dimension in percent (15/25/25/20/15).
+    pub weight_pct: f32,
+    /// Contribution to the normalized weighted score in percentage points.
+    pub contribution_pct: f32,
+}
+
+/// Credibility breakdown for one duplicate pair relative to its source.
+///
+/// The score answers "how likely is this video a duplicate", not "how similar
+/// does it look". Duration, both-side coverage and every available modality are
+/// normalized over the dimensions that actually have evidence, then a small
+/// corroboration bonus is added when independent modalities agree. A relation
+/// backed by only one modality is capped below certainty.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Credibility {
+    /// Final credibility, 0..=100.
+    pub score_pct: f32,
+    /// Weighted average of available evidence before bonus and cap, 0..=100.
+    pub base_pct: f32,
+    /// Multi-modality corroboration bonus in percentage points.
+    pub bonus_pct: f32,
+    /// Upper bound applied for this number of supporting modalities.
+    pub ceiling_pct: f32,
+    /// Sum of original weights that had usable evidence, in percent.
+    pub active_weight_pct: f32,
+    /// How many of audio / visual / AI independently support the relation.
+    pub support_channels: u8,
+    /// Every dimension, including unavailable ones and their explanation.
+    pub items: Vec<CredibilityItem>,
+}
+
+impl Credibility {
+    /// Final score as a 0..=1 fraction for bars and formatting.
+    #[must_use]
+    pub fn score(&self) -> f32 {
+        (self.score_pct / 100.0).clamp(0.0, 1.0)
+    }
+
+    /// True when the single-modality ceiling lowered the weighted total.
+    #[must_use]
+    pub fn was_capped(&self) -> bool {
+        self.base_pct + self.bonus_pct > self.ceiling_pct + 0.05
+    }
+}
+
+/// Clamps intervals to a timeline and returns the covered share in 0..=1.
+fn timeline_coverage(ranges: &[TimeRange], total_ms: u64) -> f32 {
+    if total_ms == 0 {
+        return 0.0;
+    }
+    let clipped: Vec<TimeRange> = ranges
+        .iter()
+        .filter_map(|r| {
+            let end = r.end_ms.min(total_ms);
+            (end > r.start_ms).then(|| TimeRange::new(r.start_ms, end))
+        })
+        .collect();
+    let covered: u64 = cs_core::types::merge_ranges(clipped)
+        .iter()
+        .map(TimeRange::len_ms)
+        .sum();
+    (covered as f32 / total_ms as f32).clamp(0.0, 1.0)
+}
+
+/// Credibility weights in percent: duration 15, coverage 25, audio 25, visual 20, AI 15.
+const CRED_W_DURATION: f32 = 15.0;
+const CRED_W_COVERAGE: f32 = 25.0;
+const CRED_W_AUDIO: f32 = 25.0;
+const CRED_W_VISUAL: f32 = 20.0;
+const CRED_W_AI: f32 = 15.0;
+/// Visual sample agreement needed for the visual channel to count as corroboration.
+const CRED_VISUAL_SUPPORT_FLOOR: f32 = 0.80;
+/// A single supporting modality never claims more than this.
+const CRED_SINGLE_CHANNEL_CAP: f32 = 95.0;
+
 /// A member of a displayed group.
 #[derive(Clone, Debug)]
 pub struct MemberView {
@@ -282,6 +366,9 @@ pub struct MemberView {
     pub shared: Vec<TimeRange>,
     /// Evidence score of this member against the source.
     pub score: f32,
+    /// Transparent "how likely is this a duplicate" breakdown; None for the
+    /// source itself and for groups that are only similarity leads.
+    pub credibility: Option<Credibility>,
 }
 
 /// One duplicate group ready to render.
@@ -342,6 +429,38 @@ impl GroupView {
         } else {
             (sum / count as f32).clamp(0.0, 1.0)
         }
+    }
+
+    /// Mean credibility of the non-source members that have a direct pair to the
+    /// source. None means the transparency calculation was not available for any
+    /// member (for example a hand-built test projection).
+    #[must_use]
+    pub fn credibility(&self) -> Option<f32> {
+        let mut sum = 0.0_f32;
+        let mut count = 0usize;
+        for member in &self.members {
+            if member.role != MemberRole::Source {
+                if let Some(cred) = &member.credibility {
+                    sum += cred.score();
+                    count += 1;
+                }
+            }
+        }
+        if count == 0 {
+            None
+        } else {
+            Some((sum / count as f32).clamp(0.0, 1.0))
+        }
+    }
+
+    /// Lowest member credibility and its file, for the weak-member warning.
+    #[must_use]
+    pub fn weakest_credibility(&self) -> Option<(FileId, f32)> {
+        self.members
+            .iter()
+            .filter(|m| m.role != MemberRole::Source)
+            .filter_map(|m| m.credibility.as_ref().map(|c| (m.entry.id, c.score())))
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
     }
 
     /// Total shared length with the source, over all members.
@@ -484,6 +603,195 @@ impl PairView {
         let total = u128::from(self.clip_ms);
         covered * 100 >= total * 98 && self.uncovered_ms() <= 5_000
     }
+
+    /// Computes the credibility of this pair being a duplicate, with every
+    /// intermediate reason kept for the UI.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn credibility(&self, duration_a: u64, duration_b: u64) -> Credibility {
+        let (clip_duration, source_duration) = match self.clip_is {
+            cs_core::Side::A => (duration_a, duration_b),
+            cs_core::Side::B => (duration_b, duration_a),
+        };
+        let (shorter, longer) = if duration_a <= duration_b {
+            (duration_a, duration_b)
+        } else {
+            (duration_b, duration_a)
+        };
+        let duration_strength = if longer > 0 {
+            (shorter as f32 / longer as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut items: Vec<CredibilityItem> = Vec::with_capacity(5);
+        let mut active_weight = 0.0_f32;
+
+        items.push(CredibilityItem {
+            label: "时长一致",
+            evidence: format!("较短 ÷ 较长 = {:.1}%", duration_strength * 100.0),
+            strength_pct: Some(duration_strength * 100.0),
+            weight_pct: CRED_W_DURATION,
+            contribution_pct: 0.0,
+        });
+        active_weight += CRED_W_DURATION / 100.0;
+
+        let aligned = self.algorithms.contains(cs_core::AlgorithmFlags::AUDIO)
+            || self.algorithms.contains(cs_core::AlgorithmFlags::AI);
+        if aligned {
+            let clip_cov = timeline_coverage(&self.clip_segments(), clip_duration);
+            let source_cov = timeline_coverage(&self.segments, source_duration);
+            let cov = clip_cov.min(source_cov);
+            items.push(CredibilityItem {
+                label: "双侧覆盖",
+                evidence: format!(
+                    "片段侧 {:.1}% / 源侧 {:.1}%，取较弱一侧 {:.1}%",
+                    clip_cov * 100.0,
+                    source_cov * 100.0,
+                    cov * 100.0
+                ),
+                strength_pct: Some(cov * 100.0),
+                weight_pct: CRED_W_COVERAGE,
+                contribution_pct: 0.0,
+            });
+            active_weight += CRED_W_COVERAGE / 100.0;
+        } else {
+            items.push(CredibilityItem {
+                label: "双侧覆盖",
+                evidence: "仅画面抽样判定，没有时间对齐区间（未计入）".to_owned(),
+                strength_pct: None,
+                weight_pct: CRED_W_COVERAGE,
+                contribution_pct: 0.0,
+            });
+        }
+
+        let mut support = 0u8;
+        let audio_strength = self
+            .audio_score
+            .filter(|s| *s > 0.0)
+            .map(|raw| ((raw.clamp(0.0, 1.0) - 0.5) / 0.5).clamp(0.0, 1.0));
+        if let Some(raw) = self.audio_score.filter(|s| *s > 0.0) {
+            let strength = audio_strength.unwrap_or(0.0);
+            support += 1;
+            items.push(CredibilityItem {
+                label: "音频证据",
+                evidence: format!(
+                    "位一致率 {:.1}%，按 50% 随机基线换算强度 {:.1}%",
+                    raw.clamp(0.0, 1.0) * 100.0,
+                    strength * 100.0
+                ),
+                strength_pct: Some(strength * 100.0),
+                weight_pct: CRED_W_AUDIO,
+                contribution_pct: 0.0,
+            });
+            active_weight += CRED_W_AUDIO / 100.0;
+        } else {
+            items.push(CredibilityItem {
+                label: "音频证据",
+                evidence: "没有可用的音频对齐证据（未计入）".to_owned(),
+                strength_pct: None,
+                weight_pct: CRED_W_AUDIO,
+                contribution_pct: 0.0,
+            });
+        }
+
+        if self.visual_score > 0.0 {
+            let visual = self.visual_score.clamp(0.0, 1.0);
+            let note = if visual >= CRED_VISUAL_SUPPORT_FLOOR {
+                format!(
+                    "抽样帧一致 {:.1}%，换算强度 {:.1}%",
+                    visual * 100.0,
+                    visual * 100.0
+                )
+            } else {
+                format!(
+                    "抽样帧一致 {:.1}%，低于 {:.0}% 重复门槛，仅作弱印证",
+                    visual * 100.0,
+                    CRED_VISUAL_SUPPORT_FLOOR * 100.0
+                )
+            };
+            if visual >= CRED_VISUAL_SUPPORT_FLOOR {
+                support += 1;
+            }
+            items.push(CredibilityItem {
+                label: "画面证据",
+                evidence: note,
+                strength_pct: Some(visual * 100.0),
+                weight_pct: CRED_W_VISUAL,
+                contribution_pct: 0.0,
+            });
+            active_weight += CRED_W_VISUAL / 100.0;
+        } else {
+            items.push(CredibilityItem {
+                label: "画面证据",
+                evidence: "未检测到抽样帧一致（未计入）".to_owned(),
+                strength_pct: None,
+                weight_pct: CRED_W_VISUAL,
+                contribution_pct: 0.0,
+            });
+        }
+
+        if let Some(raw) = self.ai_score.filter(|s| *s > 0.0) {
+            let strength = raw.clamp(0.0, 1.0);
+            support += 1;
+            items.push(CredibilityItem {
+                label: "AI 嵌入",
+                evidence: format!(
+                    "命中嵌入余弦 {:.1}%，强度 {:.1}%",
+                    raw * 100.0,
+                    strength * 100.0
+                ),
+                strength_pct: Some(strength * 100.0),
+                weight_pct: CRED_W_AI,
+                contribution_pct: 0.0,
+            });
+            active_weight += CRED_W_AI / 100.0;
+        } else {
+            items.push(CredibilityItem {
+                label: "AI 嵌入",
+                evidence: "未检测到 AI 嵌入印证（未计入）".to_owned(),
+                strength_pct: None,
+                weight_pct: CRED_W_AI,
+                contribution_pct: 0.0,
+            });
+        }
+
+        let mut weighted_sum = 0.0_f32;
+        for item in &items {
+            if let Some(strength) = item.strength_pct {
+                weighted_sum += (item.weight_pct / 100.0) * (strength / 100.0);
+            }
+        }
+        let base_pct = if active_weight > 0.0 {
+            (weighted_sum / active_weight * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        for item in &mut items {
+            item.contribution_pct = item.strength_pct.map_or(0.0, |strength| {
+                (item.weight_pct / 100.0) * (strength / 100.0) / active_weight * 100.0
+            });
+        }
+        let bonus_pct = match support {
+            2 => 3.0,
+            n if n >= 3 => 5.0,
+            _ => 0.0,
+        };
+        let ceiling_pct = match support {
+            0 => 60.0,
+            1 => CRED_SINGLE_CHANNEL_CAP,
+            _ => 100.0,
+        };
+        let score_pct = (base_pct + bonus_pct).clamp(0.0, ceiling_pct);
+        Credibility {
+            score_pct,
+            base_pct,
+            bonus_pct,
+            ceiling_pct,
+            active_weight_pct: active_weight * 100.0,
+            support_channels: support,
+            items,
+        }
+    }
 }
 
 /// The whole interface library projection.
@@ -598,6 +906,10 @@ impl LibraryView {
             shared_of.insert((source, clip), p.segments.clone());
         }
 
+        let pair_lookup: HashMap<(FileId, FileId), &PairView> = pairs
+            .iter()
+            .map(|p| ((p.a.min(p.b), p.a.max(p.b)), p))
+            .collect();
         let mut groups: BTreeMap<u32, GroupView> = BTreeMap::new();
         let mut reclaimable_total = 0u64;
         for g in &lib.library.groups {
@@ -606,6 +918,17 @@ impl LibraryView {
                     .iter()
                     .filter_map(|m| {
                         let entry = files.get(&m.file)?.clone();
+                        let credibility = if m.file == g.source {
+                            None
+                        } else {
+                            pair_lookup
+                                .get(&(m.file.min(g.source), m.file.max(g.source)))
+                                .and_then(|p| {
+                                    let da = files.get(&p.a)?.duration_ms;
+                                    let db = files.get(&p.b)?.duration_ms;
+                                    Some(p.credibility(da, db))
+                                })
+                        };
                         Some(MemberView {
                             score: score_of.get(&(m.file, g.source)).copied().unwrap_or_else(
                                 || score_of.get(&(g.source, m.file)).copied().unwrap_or(0.0),
@@ -617,6 +940,7 @@ impl LibraryView {
                                 .get(&(m.file, g.source))
                                 .cloned()
                                 .unwrap_or_default(),
+                            credibility,
                         })
                     })
                     .collect();
@@ -864,8 +1188,20 @@ impl LibraryView {
                 bd.cmp(&ad).then(a.id.cmp(&b.id))
             }),
             SortKey::Similarity => out.sort_by(|a, b| {
-                b.degree()
-                    .partial_cmp(&a.degree())
+                // Duplicate cards sort by their displayed credibility; Similar cards
+                // keep sorting by similarity degree, which is their displayed metric.
+                let left = if a.is_similar() {
+                    a.degree()
+                } else {
+                    a.credibility().unwrap_or_else(|| a.degree())
+                };
+                let right = if b.is_similar() {
+                    b.degree()
+                } else {
+                    b.credibility().unwrap_or_else(|| b.degree())
+                };
+                right
+                    .partial_cmp(&left)
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then(a.id.cmp(&b.id))
             }),
@@ -1179,6 +1515,7 @@ mod tests {
             offset_ms: None,
             shared: Vec::new(),
             score: 0.9,
+            credibility: None,
         }
     }
 
@@ -1222,6 +1559,107 @@ mod tests {
             "degree should show the average 90%, got {}",
             group.degree()
         );
+    }
+
+    #[test]
+    fn credibility_weights_available_evidence_and_caps_single_channel() {
+        let mut p = pair(1, 2, RelationKind::SameContent);
+        p.clip_is = Side::A;
+        p.clip_ms = 100_000;
+        p.segments = vec![TimeRange::new(0, 100_000)];
+        p.clip_ranges = vec![TimeRange::new(0, 100_000)];
+        p.visual_score = 0.0;
+        p.audio_score = Some(0.94);
+        p.ai_score = None;
+        p.algorithms = cs_core::AlgorithmFlags::AUDIO;
+        let c = p.credibility(100_000, 100_000);
+        // Duration 100, coverage 100, audio normalized (0.94 - 0.5) / 0.5 = 88.
+        // (15*1 + 25*1 + 25*0.88) / 65 = 95.3846, then single-channel cap 95.
+        assert!((c.base_pct - 95.3846).abs() < 0.05, "base {}", c.base_pct);
+        assert_eq!(c.support_channels, 1);
+        assert!(c.bonus_pct.abs() < 1e-6);
+        assert!((c.ceiling_pct - 95.0).abs() < 1e-4);
+        assert!(c.was_capped());
+        assert!((c.score_pct - 95.0).abs() < 0.01);
+        assert!((c.active_weight_pct - 65.0).abs() < 0.01);
+        let summed: f32 = c.items.iter().map(|i| i.contribution_pct).sum();
+        assert!(
+            (summed - c.base_pct).abs() < 0.05,
+            "reported contributions must add up to the displayed weighted score"
+        );
+        let visual = c.items.iter().find(|i| i.label == "画面证据").unwrap();
+        assert!(visual.strength_pct.is_none());
+        let audio = c.items.iter().find(|i| i.label == "音频证据").unwrap();
+        assert!(audio.evidence.contains("94.0%"));
+        assert!(audio.evidence.contains("88.0%"));
+    }
+
+    #[test]
+    fn credibility_rewards_audio_and_visual_corroboration() {
+        let mut p = pair(1, 2, RelationKind::SameContent);
+        p.clip_is = Side::A;
+        p.clip_ms = 100_000;
+        p.segments = vec![TimeRange::new(0, 100_000)];
+        p.clip_ranges = vec![TimeRange::new(0, 100_000)];
+        p.visual_score = 0.9;
+        p.audio_score = Some(0.94);
+        p.ai_score = None;
+        p.algorithms = cs_core::AlgorithmFlags::AUDIO.with(cs_core::AlgorithmFlags::PDQ);
+        let c = p.credibility(100_000, 100_000);
+        // (15*1 + 25*1 + 25*0.88 + 20*0.90) / 85 = 94.1176; +3 corroboration.
+        assert!((c.base_pct - 94.1176).abs() < 0.05, "base {}", c.base_pct);
+        assert_eq!(c.support_channels, 2);
+        assert!((c.bonus_pct - 3.0).abs() < 1e-6);
+        assert!(!c.was_capped());
+        assert!(
+            (c.score_pct - 97.1176).abs() < 0.05,
+            "score {}",
+            c.score_pct
+        );
+    }
+
+    #[test]
+    fn a_much_shorter_heavily_uncovered_file_has_low_credibility() {
+        let mut p = pair(1, 2, RelationKind::SameContent);
+        p.clip_is = Side::A;
+        p.clip_ms = 30_000;
+        p.segments = vec![TimeRange::new(0, 30_000)];
+        p.clip_ranges = vec![TimeRange::new(0, 30_000)];
+        p.visual_score = 0.0;
+        p.audio_score = Some(0.95);
+        p.ai_score = None;
+        p.algorithms = cs_core::AlgorithmFlags::AUDIO;
+        let c = p.credibility(30_000, 300_000);
+        // Duration strength 10%, coverage takes the weaker source side 10%,
+        // audio normalized (0.95 - 0.5)/0.5 = 90%.
+        assert!((c.base_pct - 40.7692).abs() < 0.05, "base {}", c.base_pct);
+        assert_eq!(c.support_channels, 1);
+        assert!(c.score_pct < 50.0, "score {}", c.score_pct);
+        let coverage = c.items.iter().find(|i| i.label == "双侧覆盖").unwrap();
+        assert!(coverage.evidence.contains("片段侧 100.0%"));
+        assert!(coverage.evidence.contains("源侧 10.0%"));
+        assert!(coverage.evidence.contains("取较弱一侧 10.0%"));
+    }
+
+    #[test]
+    fn credibility_ignores_unavailable_channels_instead_of_scoring_zero() {
+        let mut p = pair(1, 2, RelationKind::Identical);
+        p.visual_score = 0.8;
+        p.audio_score = None;
+        p.ai_score = None;
+        p.algorithms = cs_core::AlgorithmFlags::PDQ;
+        let c = p.credibility(5_000, 5_000);
+        // Visual only: duration 15% at 100, visual 20% at 80, total active 35%.
+        assert!((c.active_weight_pct - 35.0).abs() < 0.01);
+        assert!((c.base_pct - 88.5714).abs() < 0.05, "base {}", c.base_pct);
+        assert_eq!(c.support_channels, 1);
+        assert!((c.score_pct - 88.5714).abs() < 0.05);
+        for label in ["双侧覆盖", "音频证据", "AI 嵌入"] {
+            let item = c.items.iter().find(|i| i.label == label).unwrap();
+            assert!(item.strength_pct.is_none());
+            assert!(item.contribution_pct.abs() < 1e-6);
+            assert!(item.evidence.contains("未计入"));
+        }
     }
 
     #[test]
@@ -1417,6 +1855,7 @@ mod tests {
                 offset_ms: Some(1000),
                 shared: Vec::new(),
                 score: 0.99,
+                credibility: None,
             },
             MemberView {
                 entry: entry(2, "source.mp4", 600, 10_000),
@@ -1424,6 +1863,7 @@ mod tests {
                 offset_ms: None,
                 shared: Vec::new(),
                 score: 0.0,
+                credibility: None,
             },
         ];
         sort_members(&mut members, SortKey::Similarity);

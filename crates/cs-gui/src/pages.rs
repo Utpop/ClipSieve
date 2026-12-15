@@ -358,7 +358,7 @@ fn short_duration(d: std::time::Duration) -> String {
 fn groups(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &Palette) {
     let subtitle = match state.page {
         Page::Duplicates => format!(
-            "{} 组整段重复 · 重复程度越高，内容越接近",
+            "{} 组整段重复 · 可信度越高，是重复副本的把握越大",
             state.library.count_for(state.page)
         ),
         _ => format!(
@@ -430,14 +430,91 @@ fn groups(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &
 /// Plain-language verdict for a duplicate group.
 fn duplicate_review_message(kind: RelationKind, count: usize) -> String {
     match kind {
-        RelationKind::Identical => format!("这 {count} 个视频内容完全相同，保留 1 个即可。"),
-        RelationKind::Flipped => {
-            format!("这 {count} 个视频内容一致，其中包含镜像副本，可只保留源文件。")
+        RelationKind::Identical => {
+            format!("证据显示这 {count} 个视频内容几乎完全一致，可信度很高，保留 1 个即可。")
         }
-        RelationKind::Cropped => {
-            format!("这 {count} 个视频内容一致，其中包含裁剪副本，可只保留源文件。")
+        RelationKind::Flipped => format!(
+            "综合时长、画面和音频证据，这 {count} 个视频很可能是重复副本（含镜像），可只保留源文件。"
+        ),
+        RelationKind::Cropped => format!(
+            "综合时长、画面和音频证据，这 {count} 个视频很可能是重复副本（含裁剪），可只保留源文件。"
+        ),
+        _ => format!(
+            "综合时长、画面和音频证据，这 {count} 个视频很可能是重复副本，可只保留源文件。"
+        ),
+    }
+}
+
+/// Shows how each copy's credibility was obtained: every dimension, its measured
+/// value, the converted strength, the original weight and the contribution.
+fn credibility_process(ui: &mut Ui, palette: &Palette, group: &GroupView) {
+    ui.add_space(6.0);
+    caption(ui, palette, "可信度计算过程（每个副本相对源文件）");
+    let mut shown = false;
+    for member in &group.members {
+        if member.role == MemberRole::Source {
+            continue;
         }
-        _ => format!("这 {count} 个视频内容基本一致（可能重新编码过），可只保留源文件。"),
+        let Some(cred) = &member.credibility else {
+            continue;
+        };
+        shown = true;
+        ui.add_space(4.0);
+        caption(
+            ui,
+            palette,
+            &format!("{} · 可信度 {:.1}%", member.entry.name(), cred.score_pct),
+        );
+        egui::Grid::new(format!("cred-{}-{}", group.id, member.entry.id.0))
+            .num_columns(4)
+            .spacing([10.0, 3.0])
+            .show(ui, |ui| {
+                caption(ui, palette, "依据");
+                caption(ui, palette, "实测与换算");
+                caption(ui, palette, "权重");
+                caption(ui, palette, "贡献分");
+                ui.end_row();
+                for item in &cred.items {
+                    caption(ui, palette, item.label);
+                    caption(ui, palette, &item.evidence);
+                    let weight = if item.strength_pct.is_some() {
+                        format!("{:.0}%", item.weight_pct)
+                    } else {
+                        format!("{:.0}%（未计入）", item.weight_pct)
+                    };
+                    caption(ui, palette, &weight);
+                    let contribution = if item.strength_pct.is_some() {
+                        format!("+{:.1}", item.contribution_pct)
+                    } else {
+                        "0".to_owned()
+                    };
+                    caption(ui, palette, &contribution);
+                    ui.end_row();
+                }
+            });
+        let mut formula = format!(
+            "加权得分 = 各有效项贡献之和 = {:.1} 分（有效权重合计 {:.0}%）",
+            cred.base_pct, cred.active_weight_pct
+        );
+        if cred.bonus_pct > 0.0 {
+            formula.push_str(&format!(
+                "；{} 个独立通道印证，加成 +{:.0} 分",
+                cred.support_channels, cred.bonus_pct
+            ));
+        } else {
+            formula.push_str("；支持通道不足 2 个，无印证加成");
+        }
+        if cred.was_capped() {
+            formula.push_str(&format!(
+                "；按当前通道数的上限 {:.0}% 封顶",
+                cred.ceiling_pct
+            ));
+        }
+        formula.push_str(&format!("；最终可信度 {:.1}%", cred.score_pct));
+        caption(ui, palette, &formula);
+    }
+    if !shown {
+        caption(ui, palette, "缺少直接配对数据，暂时无法展示计算过程。");
     }
 }
 
@@ -456,11 +533,17 @@ fn group_card(
         .is_none_or(|g| g.expanded);
     let view = state.view;
     let similar_group = group.is_similar();
-    let degree = group.degree();
+    // Duplicate cards show the evidence-based credibility of being duplicates;
+    // Similar cards keep the old similarity degree because they are review leads.
+    let degree = if similar_group {
+        group.degree()
+    } else {
+        group.credibility().unwrap_or_else(|| group.degree())
+    };
     let (degree_label, degree_color) = if similar_group {
         ("相似程度", theme::WARN)
     } else {
-        ("重复程度", theme::SUCCESS)
+        ("可信度", theme::SUCCESS)
     };
     let verdict = if similar_group {
         "只有部分内容对得上，请逐个人工审查，不要批量删除。".to_owned()
@@ -529,6 +612,40 @@ fn group_card(
             degree_bar(ui, degree, palette, degree_color);
             ui.add_space(5.0);
             caption(ui, palette, &verdict);
+            if !similar_group {
+                if let Some((_, weakest)) = group.weakest_credibility() {
+                    if weakest < 0.85 {
+                        ui.label(
+                            RichText::new(format!(
+                                "有成员可信度仅 {:.1}%，低于 85%，建议单独核查。",
+                                weakest * 100.0
+                            ))
+                            .text_style(icons::TextStyleName::Caption.font())
+                            .color(theme::WARN),
+                        );
+                    }
+                }
+                ui.add_space(6.0);
+                let open = state.credibility_open.contains(&group.id);
+                let toggle = if open {
+                    "收起可信度计算过程"
+                } else {
+                    "查看可信度计算过程"
+                };
+                if icons::labeled_button(ui, Icon::Info, toggle, palette.accent, false, true)
+                    .on_hover_text("展开时长、覆盖率、音频、画面和 AI 证据如何合成可信度")
+                    .clicked()
+                {
+                    if open {
+                        state.credibility_open.remove(&group.id);
+                    } else {
+                        state.credibility_open.insert(group.id);
+                    }
+                }
+                if open {
+                    credibility_process(ui, palette, group);
+                }
+            }
 
             if !expanded {
                 return;
@@ -538,12 +655,20 @@ fn group_card(
                 let members = group.members.clone();
                 let mut action: Option<AppAction> = None;
                 tile_grid(ui, members, |ui, member| {
-                    let score = if member.role == MemberRole::Source || member.score <= 0.0 {
+                    let score = if member.role == MemberRole::Source {
                         String::new()
                     } else if similar_group {
-                        format!("相似 {}", format_percent(member.score))
-                    } else {
+                        if member.score > 0.0 {
+                            format!("相似 {}", format_percent(member.score))
+                        } else {
+                            String::new()
+                        }
+                    } else if let Some(cred) = &member.credibility {
+                        format!("可信 {:.1}%", cred.score_pct)
+                    } else if member.score > 0.0 {
                         format!("重复 {}", format_percent(member.score))
+                    } else {
+                        String::new()
                     };
                     let trailing_w = if score.is_empty() {
                         0.0
@@ -595,16 +720,18 @@ fn group_card(
                     // source. Offsets, shared-length clocks and the group numeral were
                     // removed from this page because they repeated the headline or
                     // described a clip timeline that duplicate review does not use.
-                    let trailing = if role != MemberRole::Source && member.score > 0.0 {
-                        format!(
-                            "{} {}",
-                            if similar_group {
-                                "相似程度"
-                            } else {
-                                "重复程度"
-                            },
-                            format_percent(member.score)
-                        )
+                    let trailing = if role == MemberRole::Source {
+                        String::new()
+                    } else if similar_group {
+                        if member.score > 0.0 {
+                            format!("相似程度 {}", format_percent(member.score))
+                        } else {
+                            String::new()
+                        }
+                    } else if let Some(cred) = &member.credibility {
+                        format!("可信度 {:.1}%", cred.score_pct)
+                    } else if member.score > 0.0 {
+                        format!("重复程度 {}", format_percent(member.score))
                     } else {
                         String::new()
                     };
@@ -2151,25 +2278,42 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_cards_lead_with_plain_verdict_and_degree() {
+    fn duplicate_cards_lead_with_credibility_and_plain_verdict() {
         let mut state = sample_state();
         let text = render_page(Page::Duplicates, &mut state);
-        assert!(text.contains("重复程度"), "degree label missing: {text}");
-        assert!(text.contains("95.0%"), "group degree missing: {text}");
+        assert!(text.contains("可信度"), "credibility label missing: {text}");
         assert!(
-            text.contains("这 3 个视频内容基本一致"),
-            "plain-language verdict missing: {text}"
+            !text.contains("重复程度"),
+            "the old similarity degree wording must be gone from duplicate cards: {text}"
+        );
+        assert!(
+            text.contains("77.1%"),
+            "group credibility average missing: {text}"
+        );
+        assert!(
+            text.contains("综合时长、画面和音频证据"),
+            "plain-language credibility verdict missing: {text}"
         );
         assert!(
             text.contains("可只保留源文件"),
             "verdict must say what to keep: {text}"
         );
         assert!(
+            text.contains("可信度 97.7%") && text.contains("可信度 56.5%"),
+            "each copy must show its own credibility: {text}"
+        );
+        assert!(
+            text.contains("有成员可信度仅 56.5%"),
+            "a weak member must be called out instead of hidden by the average: {text}"
+        );
+        assert!(
+            text.contains("查看可信度计算过程"),
+            "the calculation must be reachable from the card: {text}"
+        );
+        assert!(
             text.contains("3 个视频 · 可释放"),
             "member count and reclaimable size belong in the summary: {text}"
         );
-        // The duplicate page no longer repeats technical clip metadata or a group
-        // numeral; the degree and verdict carry the decision.
         assert!(
             !text.contains("偏移"),
             "offset clutter should be gone: {text}"
@@ -2185,9 +2329,55 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_degree_bar_fills_to_the_displayed_percentage() {
+    fn credibility_panel_shows_every_dimension_weight_and_formula() {
+        let mut state = sample_state();
+        state.credibility_open.insert(1);
+        let text = render_page(Page::Duplicates, &mut state);
+        assert!(
+            text.contains("收起可信度计算过程"),
+            "open toggle should offer collapse: {text}"
+        );
+        for expected in [
+            "可信度计算过程（每个副本相对源文件）",
+            "时长一致",
+            "双侧覆盖",
+            "音频证据",
+            "画面证据",
+            "AI 嵌入",
+            "实测与换算",
+            "权重",
+            "贡献分",
+            "位一致率 95.0%",
+            "加权得分",
+            "有效权重合计",
+            "最终可信度 97.7%",
+            "最终可信度 56.5%",
+        ] {
+            assert!(
+                text.contains(expected),
+                "breakdown missing {expected}: {text}"
+            );
+        }
+        assert!(
+            text.contains("按 50% 随机基线换算强度"),
+            "audio normalization must be explained: {text}"
+        );
+        assert!(
+            text.contains("2 个独立通道印证，加成 +3 分"),
+            "corroboration bonus must be explained: {text}"
+        );
+    }
+
+    #[test]
+    fn duplicate_credibility_bar_fills_to_the_displayed_average() {
         let mut state = sample_state();
         state.page = Page::Duplicates;
+        let expected = state
+            .library
+            .groups
+            .get(&1)
+            .and_then(GroupView::credibility)
+            .expect("sample group has credibility");
         let ctx = egui::Context::default();
         crate::theme::install_style(&ctx);
         ctx.set_theme(egui::ThemePreference::Light);
@@ -2218,14 +2408,14 @@ mod tests {
                 }
             }
         }
-        let fill = fill.expect("the green degree fill is drawn");
+        let fill = fill.expect("the green credibility fill is drawn");
         let track = track
             .filter(|t| (t.height() - fill.height()).abs() < 0.1 && t.width() >= fill.width())
             .expect("a track of the same height must back the fill");
         let ratio = fill.width() / track.width();
         assert!(
-            (ratio - 0.95).abs() < 0.02,
-            "degree bar should fill about 95% of the track, got {ratio}"
+            (ratio - expected).abs() < 0.02,
+            "bar should fill about {expected} of the track, got {ratio}"
         );
     }
 

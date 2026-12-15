@@ -129,7 +129,8 @@ clipsieve init-config [PATH]          # 写默认配置
 | AI 扫描开关 | 可用 | 扫描页「启用 AI 扫描（嵌入通道）」直接切换 `ai.enabled`；组件（模型+运行时）未就绪时复选框禁用并提示先下载；设置页仍有同名开关 |
 | 推理预处理 | 可用 | ONNX 输入归一化改为每通道 256 项查表（`lut`），去掉每像素两次浮点运算和除法 |
 | 整段重复标签 | 可用 | 重复页分组按组内最强关系对显示：完全相同 / 整段重复（重编码）/ 镜像重复 / 裁剪重复；分数标签对非相似关系显示「重复度」，只有 `RelationKind::Similar` 显示「相似度」 |
-| 重复/相似页面易读性 | 可用 | v0.3.3：重复视频与相似视频页共用新卡片：去掉无意义的「组 N」、偏移/共享时钟等技术字段；先给白话结论（完全相同/重编码/镜像/裁剪或仅相似需人工审查），再给大号百分比 + 10 px 圆角程度条（重复用 SUCCESS 绿、相似用 WARN 琥珀），条长 = `GroupView::degree()`（非源成员对源证据分的平均值，不再只取最强一对；源成员 0 分不计；按相似度排序也用 degree）。展开后才显示视频列表与操作；相似组仍无「可释放」「删除全部副本」。折叠卡片仍显示徽标/成员数/程度条/结论。回归测试校验文字、95% 条长比例与相似组安全措辞 |
+| 重复/相似页面易读性 | 可用 | v0.3.3/v0.3.5：重复页卡片显示「可信度」，相似页仍显示琥珀色「相似程度」（`GroupView::degree()` 原始证据分均值）；去掉组号、偏移/共享时钟；白话结论 + 大号百分比 + 10px 圆角条；折叠仍显示结论/程度；展开才显示成员与操作。相似组仍无「可释放」「删除全部副本」。 |
+| 可信度模型与计算过程 | 可用 | v0.3.5：`PairView::credibility` 给每个副本相对源文件计算 0–100 可信度，保存 `CredibilityItem` 五项：时长一致 15%（较短÷较长）、双侧覆盖 25%（AUDIO/AI 对齐段在两侧分别夹取合并后取较弱侧；纯画面无对齐段不计）、音频证据 25%（位一致率按 `(raw-0.5)/0.5` 从 50% 随机基线归一）、画面证据 20%（visual_score；<80% 为弱印证不计支持通道）、AI 嵌入 15%（命中余弦）。无证据的通道 `strength_pct=None`、贡献 0，有效权重重新归一化；`contribution_pct=weight*strength/active_weight*100`，五项贡献之和等于 `base_pct`。AUDIO、画面≥80%、AI 各算独立支持通道：2 个加 3 分，≥3 个加 5 分；支持 1 个时上限 95%，0 个上限 60%，≥2 上限 100%，最终 `score_pct=clamp(base+bonus,0,ceiling)`。`MemberView.credibility` 在 LibraryView 投影时按成员与源直接配对计算；`GroupView::credibility()` 取非源成员均值，`weakest_credibility()` 低于 85% 在卡片警告；按相似度排序时重复组用可信度、相似组用 degree。展开重复卡片点「查看可信度计算过程」/「收起可信度计算过程」（`state.credibility_open: HashSet<u32>`）显示每成员逐项实测、换算强度、权重、贡献分及加权/加成/封顶/最终公式。 |
 | 相似视频页 | 可用 | v0.3.2：比较阶段会真正产出 `Similar`：画面采样弱一致（≥ `min_matching_samples` 且 < 重复门槛）或音频对齐重叠低于包含门槛但 ≥ `similar_min_share` 且 ≥ `similar_min_secs`，或等长/近等长文件只有部分内容对齐；只列 `kind == Similar` 且组内没有任何整段重复对（`is_duplicate_pair`）或包含对（`SubClip`）的分组；`similar_groups` 在构建投影时缓存；Similar 组 `reclaimable_bytes = 0`、不显示「可释放」与「删除全部副本」，只保留逐文件删除（仍需确认） |
 | 比对完成后刷新 | 可用 | `EngineThread::reap_job` 在 join 完成后先 `reload()` 再发 `Idle`；`ScanDone/CompareDone` 只带计数，结果页不再等 F5 才更新；重复的 `ScanDone/CompareDone` 发射已移除，避免历史记录两遍 |
 | 音频候选裁剪 | 可用 | `audio_candidates`：采样词查倒排、逐词核对同行位置，只把共享词够多的配对送进窗口投票；`audio.max_pairs` 封顶并 warn |
@@ -151,7 +152,7 @@ clipsieve init-config [PATH]          # 写默认配置
 | 应用图标 | 可用 | v0.3.1：`crates/cs-gui/assets/clipsieve-source.png`（透明 PNG）经 `scripts/make_icon.py` 裁掉透明边并居中，生成 512×512 `clipsieve.png` 与 16/20/24/32/40/48/64/128/256 多尺寸 `clipsieve.ico`；`build.rs`（winresource）嵌入 exe 资源，`main.rs` 用 PNG 设置窗口/任务栏/Alt+Tab 图标 |
 | 发布包 | 可用 | `scripts/package.sh` → `EXE/ClipSieve-<version>.zip`（单个 exe + 使用说明，不内置 ffmpeg/模型） |
 
-## 8. 十七个必踩的坑（都已修，别改回去）
+## 8. 十八个必踩的坑（都已修，别改回去）
 
 1. **PDQ 质量分必须是标准差，不是梯度。**
    32×32 是面积加权降采样，邻域差极小，梯度度量会把所有真实帧判为低质（<50），
@@ -234,6 +235,9 @@ clipsieve init-config [PATH]          # 写默认配置
 
 17. **弱相似不是重复：相似档必须有下限且不能被当成可删除。**
     `RelationKind::Similar` 以前没有任何生产者，相似页永远为空；若简单把 3/5 画面一致或任意共享音频都算重复，会制造大量假重复。现在画面 3/5 只进 Similar（≥4/5 才可能是重复），音频低于 min_share 但 ≥similar_min_share 且 ≥similar_min_secs 才进 Similar；2/5 或只是一小段 10 秒窗不报。dedup 不能让 Similar 覆盖 SameContent/SubClip 或把分数/算法标记并入已确认重复。Similar 组不是副本：`reclaimable_bytes=0`，报告/界面不计可释放，界面不提供「删除全部副本」。把 Similar 的最低阈值降到 0.5、去掉 15 秒绝对下限或让弱证据覆盖强关系，都会重新引入误报。
+
+18. **可信度不是改个标签，也不能把不可用通道算 0 分。**
+    旧的「重复程度」只是各通道原始相似分的均值，没有纳入时长一致和双侧覆盖，也不是重复概率。现在 `Credibility` 必须保留五项依据：时长 15% + 覆盖 25% + 音频 25% + 画面 20% + AI 15%；音频原始位一致率要按 50% 随机基线归一；缺失/无证据的通道 `strength_pct=None`、贡献 0 并重新归一化有效权重，不能当 0 分拉低；贡献分之和必须等于加权得分。支持通道只数 AUDIO、画面≥80%、AI：2 个 +3、3 个 +5；单通道最高 95%，防止只有音频时虚报 100%。每组可展开计算过程，改权重/阈值时必须同步更新分母、贡献分、加成、封顶与测试；Similar 页继续用 degree，不能把相似当成重复概率。
 
 ## 8.5 AI 通道的四个必知约束
 
