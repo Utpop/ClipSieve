@@ -208,6 +208,14 @@ pub struct PairMatch {
     pub offset_ms: u64,
     /// Shared intervals, expressed on the source timeline.
     pub segments: Vec<TimeRange>,
+    /// Shared intervals, expressed on the clip timeline.
+    ///
+    /// The clip can align to the source with more than one offset when one file has
+    /// an insertion, so the clip-side position of a shared stretch is not derivable
+    /// from `offset_ms` alone. Empty on rows written before schema v5; readers fall
+    /// back to shifting `segments` by `offset_ms` in that case.
+    #[serde(default)]
+    pub clip_segments: Vec<TimeRange>,
     /// Scores backing the decision.
     pub evidence: MatchEvidence,
 }
@@ -355,6 +363,7 @@ mod tests {
             clip_is: Side::B,
             offset_ms: 1000,
             segments: vec![TimeRange::new(1000, 2000), TimeRange::new(1500, 2500)],
+            clip_segments: Vec::new(),
             evidence: MatchEvidence::default(),
         };
         assert_eq!(p.clip_id(), FileId(2));

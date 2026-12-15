@@ -845,6 +845,7 @@ mod tests {
             clip_is: Side::B,
             offset_ms: 0,
             segments: vec![cs_core::TimeRange::new(0, 60_000)],
+            clip_segments: Vec::new(),
             evidence: MatchEvidence::default(),
         }
     }

@@ -915,10 +915,9 @@ fn pair_card(
                     ui,
                     palette,
                     &format!(
-                        "源 {} · 片段 {} · 偏移 {}",
+                        "源 {} · 片段 {}",
                         format_clock(source.duration_ms),
-                        format_clock(clip.duration_ms),
-                        format_clock_precise(pair.offset_ms)
+                        format_clock(clip.duration_ms)
                     ),
                 );
             });
@@ -1654,6 +1653,7 @@ mod tests {
                 clip_is: Side::B,
                 offset_ms: offset,
                 segments,
+                clip_segments: Vec::new(),
                 evidence: MatchEvidence {
                     visual_score: 0.9,
                     audio_score: Some(0.95),

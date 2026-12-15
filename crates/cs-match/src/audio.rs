@@ -323,6 +323,10 @@ fn compare_pair(
         .into_iter()
         .map(|s| refine_edges(a.words, b.words, s, max_len, cfg))
         .collect();
+    // Refinement can grow neighbouring segments into one another. Merging again
+    // after the edge walks keeps overlapping same-offset runs from being counted
+    // twice in shared_words and in the reported intervals.
+    let refined = merge_segments(refined, cfg);
     dedup_covered(refined)
 }
 
@@ -487,6 +491,16 @@ fn dedup_covered(segments: Vec<Segment>) -> Vec<Segment> {
 /// anything, so the walk stops rather than judging a handful of words.
 const MIN_EDGE_BLOCK: usize = 4;
 
+/// Margin below `edge_similarity` that still counts as a matched edge block.
+///
+/// A 16-word block of identical audio from two different encodes can dip into the
+/// 0.7s while unrelated audio stays around 0.5. Below this bar the walk may bridge
+/// at most [EDGE_BRIDGE_BLOCKS] blocks, and only commits them if matching resumes.
+const EDGE_WEAK_MARGIN: f32 = 0.12;
+
+/// Consecutive below-margin blocks an edge walk may cross before it must recover.
+const EDGE_BRIDGE_BLOCKS: usize = 2;
+
 /// Extends a segment backwards and forwards while short blocks still agree.
 ///
 /// Each side is grown independently so that a clip whose match starts mid window
@@ -502,6 +516,12 @@ fn refine_edges(
 ) -> Segment {
     let block = cfg.edge_block_words.max(1) as usize;
     let threshold = cfg.edge_similarity;
+    // Heavily re-encoded audio routinely dips below the strict edge bar for a
+    // block or two while the content is still the same: unrelated audio sits near
+    // 0.5 bit agreement, while a re-encode of identical sound stays near 0.7-0.9.
+    // The walk therefore accepts blocks at a slightly lower bar and may bridge a
+    // short gap of blocks below it, but only commits the gap once matching resumes.
+    let weak = (threshold - EDGE_WEAK_MARGIN).max(0.5);
     let mut start_a = usize::try_from(seg.start_a).unwrap_or(0);
     let mut start_b = usize::try_from(seg.start_b).unwrap_or(0);
 
@@ -511,20 +531,35 @@ fn refine_edges(
     // cursors are at least that far from their starts, and stopping there threw
     // away up to fifteen words of a genuine match at the edge of an excerpt.
     let min_block = MIN_EDGE_BLOCK.min(block);
-    while start_a > 0 && start_b > 0 {
-        let step = block.min(start_a).min(start_b);
+    let mut cursor_a = start_a;
+    let mut cursor_b = start_b;
+    let mut committed_a = cursor_a;
+    let mut committed_b = cursor_b;
+    let mut gap_blocks = 0usize;
+    while cursor_a > 0 && cursor_b > 0 {
+        let step = block.min(cursor_a).min(cursor_b);
         if step < min_block {
             break;
         }
-        let from_a = start_a - step;
-        let from_b = start_b - step;
+        let from_a = cursor_a - step;
+        let from_b = cursor_b - step;
         let sim = bit_similarity(&a[from_a..from_a + step], &b[from_b..from_b + step]);
-        if sim < threshold {
+        if sim >= weak {
+            cursor_a = from_a;
+            cursor_b = from_b;
+            committed_a = cursor_a;
+            committed_b = cursor_b;
+            gap_blocks = 0;
+        } else if gap_blocks < EDGE_BRIDGE_BLOCKS {
+            cursor_a = from_a;
+            cursor_b = from_b;
+            gap_blocks += 1;
+        } else {
             break;
         }
-        start_a = from_a;
-        start_b = from_b;
     }
+    start_a = committed_a;
+    start_b = committed_b;
 
     // Walk forwards one block at a time. The two cursors advance together and
     // each is checked against its own track: the second cursor is *not* the
@@ -536,6 +571,9 @@ fn refine_edges(
         .unwrap_or(0)
         .saturating_add(end_a.saturating_sub(usize::try_from(seg.start_a).unwrap_or(0)))
         .min(b.len());
+    let mut committed_end_a = end_a;
+    let mut committed_end_b = end_b;
+    let mut gap_blocks = 0usize;
     while end_a < a.len() && end_b < b.len() && end_a - start_a < max_len {
         let step = block
             .min(a.len() - end_a)
@@ -545,12 +583,22 @@ fn refine_edges(
             break;
         }
         let sim = bit_similarity(&a[end_a..end_a + step], &b[end_b..end_b + step]);
-        if sim < threshold {
+        if sim >= weak {
+            end_a += step;
+            end_b += step;
+            committed_end_a = end_a;
+            committed_end_b = end_b;
+            gap_blocks = 0;
+        } else if gap_blocks < EDGE_BRIDGE_BLOCKS {
+            end_a += step;
+            end_b += step;
+            gap_blocks += 1;
+        } else {
             break;
         }
-        end_a += step;
-        end_b += step;
     }
+    end_a = committed_end_a;
+    end_b = committed_end_b;
 
     #[allow(clippy::cast_possible_truncation)]
     {
@@ -788,6 +836,51 @@ mod tests {
         let merged = merge_segments(segs, &cfg);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].len, 80);
+    }
+
+    #[test]
+    fn overlapping_segments_with_the_same_offset_merge() {
+        let cfg = AudioConfig::default();
+        let segs = vec![
+            Segment {
+                start_a: 0,
+                start_b: 0,
+                len: 120,
+                sim: 0.9,
+            },
+            Segment {
+                start_a: 80,
+                start_b: 80,
+                len: 100,
+                sim: 0.95,
+            },
+        ];
+        let merged = merge_segments(segs, &cfg);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].start_a, 0);
+        assert_eq!(merged[0].len, 180);
+    }
+
+    #[test]
+    fn a_short_low_similarity_dip_does_not_split_a_segment() {
+        // A re-encode can drop one block into the 0.6s while the surrounding
+        // blocks still match at 1.0. Stopping at the first bad block used to leave
+        // half of a real recording unmatched; the walk bridges short dips and only
+        // commits them when matching resumes.
+        let cfg = AudioConfig::default();
+        let source = sequence(41, 900);
+        let mut clip: Vec<AudioWord> = source[100..700].to_vec();
+        // 16 words with 13 of 32 bits flipped (~0.59 bit agreement) in one block.
+        for w in &mut clip[240..256] {
+            *w ^= 0x1FFF_1FFF;
+        }
+        let found = find_shared_audio(&[track(1, &source), track(2, &clip)], &cfg);
+        assert_eq!(found.len(), 1);
+        let total: u32 = found[0].segments.iter().map(|s| s.len).sum();
+        assert!(
+            total >= 580,
+            "the dip should be bridged, only {total} of 600 words matched"
+        );
     }
 
     #[test]

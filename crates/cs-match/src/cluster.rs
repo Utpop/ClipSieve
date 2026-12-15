@@ -353,6 +353,7 @@ mod tests {
             clip_is: Side::B,
             offset_ms: 0,
             segments: vec![TimeRange::new(0, 1000)],
+            clip_segments: Vec::new(),
             evidence: MatchEvidence {
                 visual_score: score,
                 audio_score: None,

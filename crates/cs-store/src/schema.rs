@@ -8,10 +8,25 @@ use rusqlite::Connection;
 use crate::error::StoreError;
 
 /// Ordered list of schema migrations; index plus one is the schema version.
-pub const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4];
+pub const MIGRATIONS: &[&str] = &[
+    MIGRATION_V1,
+    MIGRATION_V2,
+    MIGRATION_V3,
+    MIGRATION_V4,
+    MIGRATION_V5,
+];
 
 /// Version this build writes.
-pub const CURRENT_VERSION: u32 = 4;
+pub const CURRENT_VERSION: u32 = 5;
+
+/// Records shared intervals on the clip timeline alongside the source intervals.
+///
+/// A pair can align through multiple offsets when one of the files contains an
+/// insertion, so the clip position of every shared stretch cannot be recovered
+/// from the single offset_ms value.
+const MIGRATION_V5: &str = "
+ALTER TABLE pairs ADD COLUMN clip_segments BLOB;
+";
 
 /// Records the embedding sampling interval per file.
 const MIGRATION_V4: &str = "
@@ -218,6 +233,8 @@ pub fn migrate(conn: &Connection) -> Result<u32, StoreError> {
             // migration is skipped rather than retried.
         } else if idx == 2 && column_exists(&tx, "groups", "seq")? {
             // Same reasoning as above for the insertion-order column.
+        } else if idx == 4 && column_exists(&tx, "pairs", "clip_segments")? {
+            // The clip-side interval column is already present.
         } else {
             tx.execute_batch(sql)?;
         }

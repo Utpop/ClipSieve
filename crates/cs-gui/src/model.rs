@@ -353,6 +353,8 @@ pub struct PairView {
     pub clip_ms: u64,
     /// Shared intervals on the source timeline.
     pub segments: Vec<TimeRange>,
+    /// Shared intervals on the clip timeline when the matcher recorded them.
+    pub clip_ranges: Vec<TimeRange>,
     /// Visual score.
     pub visual_score: f32,
     /// Audio score.
@@ -390,15 +392,28 @@ impl PairView {
     /// the shorter file from inflating its coverage.
     #[must_use]
     pub fn clip_segments(&self) -> Vec<TimeRange> {
-        let clip_end = self.offset_ms.saturating_add(self.clip_ms);
-        cs_core::types::merge_ranges(self.segments.clone())
-            .into_iter()
-            .filter_map(|range| {
-                let start = range.start_ms.max(self.offset_ms);
-                let end = range.end_ms.min(clip_end);
-                (end > start).then(|| TimeRange::new(start - self.offset_ms, end - self.offset_ms))
-            })
-            .collect()
+        let clamp = |range: TimeRange| {
+            let start = range.start_ms.min(self.clip_ms);
+            let end = range.end_ms.min(self.clip_ms);
+            (end > start).then(|| TimeRange::new(start, end))
+        };
+        if self.clip_ranges.is_empty() {
+            // Rows written before schema v5 carry only source intervals and one
+            // offset; shift them onto the clip timeline as a best-effort fallback.
+            let clip_end = self.offset_ms.saturating_add(self.clip_ms);
+            return cs_core::types::merge_ranges(
+                cs_core::types::merge_ranges(self.segments.clone())
+                    .into_iter()
+                    .filter_map(|range| {
+                        let start = range.start_ms.max(self.offset_ms);
+                        let end = range.end_ms.min(clip_end);
+                        (end > start)
+                            .then(|| TimeRange::new(start - self.offset_ms, end - self.offset_ms))
+                    })
+                    .collect(),
+            );
+        }
+        cs_core::types::merge_ranges(self.clip_ranges.iter().copied().filter_map(clamp).collect())
     }
 
     /// Part of the clip covered by shared intervals, in milliseconds.
@@ -515,6 +530,7 @@ impl LibraryView {
                     // have no duration; the card shows 0% rather than guessing.
                     clip_ms: files.get(&clip_id).map_or(0, |entry| entry.duration_ms),
                     segments: p.segments.clone(),
+                    clip_ranges: p.clip_segments.clone(),
                     visual_score: p.evidence.visual_score,
                     audio_score: p.evidence.audio_score,
                     ai_score: p.evidence.ai_score,
@@ -1139,6 +1155,7 @@ mod tests {
             offset_ms: 0,
             clip_ms: 1000,
             segments: vec![TimeRange::new(0, 1000)],
+            clip_ranges: Vec::new(),
             visual_score: 0.9,
             audio_score: None,
             ai_score: None,
@@ -1422,6 +1439,7 @@ mod tests {
             clip_is: Side::B,
             offset_ms: 0,
             segments: vec![TimeRange::new(0, 30_000)],
+            clip_segments: Vec::new(),
             evidence: MatchEvidence::default(),
         };
         let lib = FullLibrary {
@@ -1515,6 +1533,7 @@ mod tests {
                         clip_is: Side::B,
                         offset_ms: 0,
                         segments: vec![TimeRange::new(0, 20_000)],
+                        clip_segments: Vec::new(),
                         evidence: MatchEvidence {
                             visual_score: 0.0,
                             audio_score: Some(0.70),
@@ -1529,6 +1548,7 @@ mod tests {
                         clip_is: Side::B,
                         offset_ms: 90_000,
                         segments: vec![TimeRange::new(0, 30_000)],
+                        clip_segments: Vec::new(),
                         evidence: MatchEvidence {
                             visual_score: 0.0,
                             audio_score: Some(0.95),
@@ -1604,6 +1624,28 @@ mod tests {
     }
 
     #[test]
+    fn stored_clip_ranges_handle_a_shifted_alignment() {
+        // The source can contain a stretch of the clip at a different offset after
+        // an insertion. Clip-side coverage must use the stored clip intervals, not
+        // subtract one global offset from every source interval.
+        let mut p = pair(1, 2, RelationKind::SubClip);
+        p.clip_ms = 100_000;
+        p.offset_ms = 5_000;
+        p.segments = vec![TimeRange::new(0, 40_000), TimeRange::new(45_000, 100_000)];
+        p.clip_ranges = vec![TimeRange::new(0, 50_000), TimeRange::new(50_000, 100_000)];
+        assert_eq!(p.covered_ms(), 100_000);
+        assert!(p.is_fully_contained());
+
+        // Old rows have no clip ranges; the shifted projection remains the fallback.
+        p.clip_ranges.clear();
+        assert_eq!(p.covered_ms(), 90_000);
+        assert!(
+            !p.is_fully_contained(),
+            "10 s of a 100 s clip is not fully contained"
+        );
+    }
+
+    #[test]
     fn clip_counts_split_the_two_categories() {
         let lib = FullLibrary {
             library: cs_pipeline::Library {
@@ -1665,6 +1707,7 @@ mod tests {
                         clip_is: Side::B,
                         offset_ms: 90_000,
                         segments: vec![TimeRange::new(90_200, 120_000)],
+                        clip_segments: Vec::new(),
                         evidence: MatchEvidence::default(),
                     },
                     PairMatch {
@@ -1674,6 +1717,7 @@ mod tests {
                         clip_is: Side::B,
                         offset_ms: 10_000,
                         segments: vec![TimeRange::new(10_000, 25_000)],
+                        clip_segments: Vec::new(),
                         evidence: MatchEvidence::default(),
                     },
                 ],
@@ -1711,6 +1755,7 @@ mod tests {
                     clip_is: Side::B,
                     offset_ms: 1000,
                     segments: vec![TimeRange::new(1000, 2000)],
+                    clip_segments: Vec::new(),
                     evidence: MatchEvidence {
                         visual_score: 0.0,
                         audio_score: Some(0.92),

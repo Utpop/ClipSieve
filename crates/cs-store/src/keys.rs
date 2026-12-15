@@ -33,7 +33,10 @@ pub fn settings_key(cfg: &Config) -> String {
     // covered roughly a third of them, so editing the audio window, the vote spread or
     // the embedding quorum left the stored pairs in place and they were presented as
     // results of the new configuration.
-    hasher.update(b"clipsieve-settings-v2");
+    // v3: audio edge walks bridge brief low-agreement blocks, refined overlaps are
+    // merged again, and pairs now carry separate clip-side intervals for every
+    // matched stretch instead of a single global offset.
+    hasher.update(b"clipsieve-settings-v3");
     hash_match(&mut hasher, &cfg.match_cfg);
     hash_audio_match(&mut hasher, &cfg.audio);
     hash_ai_match(&mut hasher, &cfg.ai);

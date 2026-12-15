@@ -59,6 +59,8 @@ pub struct ReportPair {
     pub offset_ms: u64,
     /// Shared intervals on the source timeline.
     pub segments: Vec<TimeRange>,
+    /// Shared intervals on the clip timeline.
+    pub clip_segments: Vec<TimeRange>,
     /// Visual score.
     pub visual_score: f32,
     /// Audio score.
@@ -100,6 +102,7 @@ pub fn build_report(
             clip_is: p.clip_is.as_str().to_string(),
             offset_ms: p.offset_ms,
             segments: p.segments.clone(),
+            clip_segments: p.clip_segments.clone(),
             visual_score: p.evidence.visual_score,
             audio_score: p.evidence.audio_score,
             ai_score: p.evidence.ai_score,
@@ -230,6 +233,7 @@ mod tests {
             clip_is: Side::B,
             offset_ms: 60_000,
             segments: vec![TimeRange::new(60_000, 120_000)],
+            clip_segments: Vec::new(),
             evidence: MatchEvidence {
                 visual_score: 0.0,
                 audio_score: Some(0.93),

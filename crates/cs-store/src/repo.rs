@@ -482,8 +482,8 @@ pub fn replace_pairs(
     tx.execute("DELETE FROM pairs", [])?;
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO pairs (a_id, b_id, kind, clip_is, offset_ms, segments, visual_score, audio_score, ai_score, algorithms, settings_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO pairs (a_id, b_id, kind, clip_is, offset_ms, segments, clip_segments, visual_score, audio_score, ai_score, algorithms, settings_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )?;
         for p in pairs {
             // A serialization failure must not be swallowed: writing an empty blob stores a
@@ -492,6 +492,11 @@ pub fn replace_pairs(
                 table: "pairs",
                 detail: e.to_string(),
             })?;
+            let clip_segments =
+                serde_json::to_vec(&p.clip_segments).map_err(|e| StoreError::Corrupt {
+                    table: "pairs",
+                    detail: e.to_string(),
+                })?;
             stmt.execute(params![
                 i64::try_from(p.a.0).unwrap_or(0),
                 i64::try_from(p.b.0).unwrap_or(0),
@@ -499,6 +504,7 @@ pub fn replace_pairs(
                 p.clip_is.as_str(),
                 i64::try_from(p.offset_ms).unwrap_or(i64::MAX),
                 segments,
+                clip_segments,
                 p.evidence.visual_score,
                 p.evidence.audio_score,
                 p.evidence.ai_score,
@@ -514,7 +520,7 @@ pub fn replace_pairs(
 /// Reads every stored pair.
 pub fn list_pairs(conn: &Connection) -> Result<Vec<PairMatch>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT a_id, b_id, kind, clip_is, offset_ms, segments, visual_score, audio_score, ai_score, algorithms
+        "SELECT a_id, b_id, kind, clip_is, offset_ms, segments, clip_segments, visual_score, audio_score, ai_score, algorithms
          FROM pairs ORDER BY a_id, b_id",
     )?;
     let mut rows = stmt.query([])?;
@@ -523,6 +529,10 @@ pub fn list_pairs(conn: &Connection) -> Result<Vec<PairMatch>, StoreError> {
         let kind: String = row.get(2)?;
         let clip_is: String = row.get(3)?;
         let segments_blob: Vec<u8> = row.get(5)?;
+        let clip_blob: Option<Vec<u8>> = row.get(6)?;
+        let clip_segments = clip_blob
+            .and_then(|b| serde_json::from_slice::<Vec<TimeRange>>(&b).ok())
+            .unwrap_or_default();
         out.push(PairMatch {
             a: FileId(u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0)),
             b: FileId(u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0)),
@@ -530,12 +540,13 @@ pub fn list_pairs(conn: &Connection) -> Result<Vec<PairMatch>, StoreError> {
             clip_is: Side::from_str_exact(&clip_is).unwrap_or(Side::A),
             offset_ms: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
             segments: serde_json::from_slice::<Vec<TimeRange>>(&segments_blob).unwrap_or_default(),
+            clip_segments,
             evidence: cs_core::MatchEvidence {
-                visual_score: row.get::<_, Option<f64>>(6)?.unwrap_or(0.0) as f32,
-                audio_score: row.get::<_, Option<f64>>(7)?.map(|v| v as f32),
-                ai_score: row.get::<_, Option<f64>>(8)?.map(|v| v as f32),
+                visual_score: row.get::<_, Option<f64>>(7)?.unwrap_or(0.0) as f32,
+                audio_score: row.get::<_, Option<f64>>(8)?.map(|v| v as f32),
+                ai_score: row.get::<_, Option<f64>>(9)?.map(|v| v as f32),
                 algorithms: cs_core::AlgorithmFlags(
-                    u8::try_from(row.get::<_, i64>(9)?).unwrap_or(0),
+                    u8::try_from(row.get::<_, i64>(10)?).unwrap_or(0),
                 ),
             },
         });
@@ -728,6 +739,7 @@ mod tests {
             clip_is: Side::B,
             offset_ms: 12_345,
             segments: vec![TimeRange::new(0, 1000)],
+            clip_segments: vec![TimeRange::new(0, 1000)],
             evidence: cs_core::MatchEvidence {
                 visual_score: 0.9,
                 audio_score: Some(0.95),
@@ -799,6 +811,7 @@ mod tests {
             clip_is: Side::B,
             offset_ms: 1,
             segments: vec![TimeRange::new(0, 1000)],
+            clip_segments: Vec::new(),
             evidence: cs_core::MatchEvidence::default(),
         };
         replace_pairs(&mut conn, std::slice::from_ref(&p), "settings-a").unwrap();

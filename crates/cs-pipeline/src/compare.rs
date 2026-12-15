@@ -158,13 +158,17 @@ pub fn compare_with_confirm(
         if kind == RelationKind::Flipped {
             flags = flags.with(AlgorithmFlags::GRAY);
         }
+        let shared = TimeRange::new(0, b.duration_ms.min(a.duration_ms));
         pairs.push(PairMatch {
             a: a.id,
             b: b.id,
             kind,
             clip_is: cs_match::clip_side(a.duration_ms, b.duration_ms),
             offset_ms: 0,
-            segments: vec![TimeRange::new(0, b.duration_ms.min(a.duration_ms))],
+            segments: vec![shared],
+            // Visual pairs always start both files at zero, so the clip timeline is
+            // the same interval as the source timeline.
+            clip_segments: vec![shared],
             evidence: MatchEvidence {
                 visual_score: counts.share(),
                 audio_score: None,
@@ -271,7 +275,12 @@ fn audio_pairs(
             Some((s, c)) => s.start_ms.saturating_sub(c.start_ms),
             None => 0,
         };
-        let segments = src_ranges;
+        // Each vector is merged on its own: a pair can match through several
+        // different offsets when one file has an insertion, so source and clip
+        // intervals are kept as separate unions rather than derived from the one
+        // reported offset.
+        let segments = cs_core::types::merge_ranges(src_ranges);
+        let clip_segments = cs_core::types::merge_ranges(clip_ranges);
         let longer_shared = segments.iter().map(TimeRange::len_ms).sum::<u64>();
         let kind = if longer_shared * 100 >= source.duration_ms * 95 {
             RelationKind::SameContent
@@ -292,6 +301,7 @@ fn audio_pairs(
             clip_is,
             offset_ms: offset,
             segments,
+            clip_segments,
             evidence: MatchEvidence {
                 visual_score: 0.0,
                 audio_score: Some(mean_similarity(&m.segments)),
@@ -397,6 +407,19 @@ fn ai_pairs(
                 Side::B
             },
             offset_ms: m.offset_ms,
+            // Dense matching reports source ranges relative to one recovered offset;
+            // rebasing and clamping gives the clip-side view used by the timeline.
+            clip_segments: cs_core::types::merge_ranges(
+                segments
+                    .iter()
+                    .filter_map(|r| {
+                        let start = r.start_ms.max(m.offset_ms);
+                        let end = r.end_ms.min(m.offset_ms.saturating_add(short.duration_ms));
+                        (end > start)
+                            .then(|| TimeRange::new(start - m.offset_ms, end - m.offset_ms))
+                    })
+                    .collect(),
+            ),
             segments,
             evidence: MatchEvidence {
                 visual_score: 0.0,
@@ -523,6 +546,14 @@ fn dedup_pairs(pairs: Vec<PairMatch>) -> Vec<PairMatch> {
                     existing.clip_is = p.clip_is;
                     existing.offset_ms = p.offset_ms;
                     existing.segments.clone_from(&p.segments);
+                    existing.clip_segments.clone_from(&p.clip_segments);
+                }
+                // A later pass with the richer clip-side intervals wins when the
+                // existing pair only has visual intervals.
+                if existing.clip_segments.is_empty() && !p.clip_segments.is_empty() {
+                    existing.clip_segments.clone_from(&p.clip_segments);
+                    existing.segments.clone_from(&p.segments);
+                    existing.offset_ms = p.offset_ms;
                 }
             })
             .or_insert(p);
@@ -593,6 +624,39 @@ mod tests {
     }
 
     #[test]
+    fn audio_pairs_store_clip_side_intervals() {
+        let source_words: Vec<u32> = (0..1000)
+            .map(|i| (i as u32).wrapping_mul(2_654_435_761) | 0x2000_0000)
+            .collect();
+        let clip_words = source_words[200..500].to_vec();
+        let mk = |id: u64, words: Vec<u32>| CompareInput {
+            id: FileId(id),
+            path: PathBuf::from(format!("f{id}.mp4")),
+            duration_ms: u64::try_from(words.len()).unwrap_or(0) * 1000 / 8,
+            size: 1000,
+            fps: Some(25.0),
+            samples: Vec::new(),
+            words,
+            words_per_sec: 8.0,
+            audio_usable: true,
+            dense: std::sync::Arc::new(Vec::new()),
+            dense_interval_ms: 5000,
+        };
+        let files = vec![mk(1, source_words), mk(2, clip_words)];
+        let out = audio_pairs(&files, &Config::default(), &CancelToken::new()).unwrap();
+        assert_eq!(out.len(), 1, "the excerpt should be found: {out:?}");
+        let p = &out[0];
+        assert_eq!(p.kind, RelationKind::SubClip);
+        assert!(
+            !p.clip_segments.is_empty(),
+            "clip-side intervals must be stored"
+        );
+        let clip_shared: u64 = p.clip_segments.iter().map(TimeRange::len_ms).sum();
+        let source_shared: u64 = p.segments.iter().map(TimeRange::len_ms).sum();
+        assert!((clip_shared as i64 - source_shared as i64).abs() <= 1_000);
+    }
+
+    #[test]
     fn dedup_merges_flags_for_the_same_pair() {
         let mk = |kind: RelationKind, flags: AlgorithmFlags| PairMatch {
             a: FileId(1),
@@ -601,6 +665,7 @@ mod tests {
             clip_is: Side::B,
             offset_ms: 0,
             segments: vec![TimeRange::new(0, 1000)],
+            clip_segments: vec![TimeRange::new(0, 1000)],
             evidence: MatchEvidence {
                 visual_score: 0.9,
                 audio_score: None,
