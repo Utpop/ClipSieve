@@ -163,9 +163,13 @@ struct HttpClient {
 
 impl HttpClient {
     fn new() -> Self {
-        // The proxy is read from the environment the same way the rest of the
-        // ecosystem does it (ALL_PROXY / HTTPS_PROXY / HTTP_PROXY), which is what a
-        // user behind a corporate proxy has already set.
+        // The proxy comes from ALL_PROXY / HTTPS_PROXY / HTTP_PROXY when one is set,
+        // and otherwise from the Windows WinINET settings (ureq's win-system-proxy
+        // feature): turning the system proxy on in a client like Clash and leaving
+        // no environment variables behind is the common case on desktop, and it is
+        // what makes GitHub and HuggingFace reachable. A missing proxy shows up as
+        // the download sitting at zero bytes, so the settings page reports which one
+        // was picked (see `proxy_summary`).
         let config = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
@@ -200,6 +204,19 @@ impl HttpClient {
         request
             .call()
             .map_err(|e| PipelineError::Download(format!("{url}: {e}")))
+    }
+}
+
+/// Describes the proxy component downloads are routed through.
+///
+/// Resolved through the same path as [`HttpClient::new`]: environment variables
+/// first, then the Windows system proxy. The settings page shows this so a stalled
+/// download can be told apart from a download that never had a route.
+#[must_use]
+pub fn proxy_summary() -> String {
+    match ureq::Proxy::try_from_env() {
+        Some(proxy) => format!("下载代理：{}:{}", proxy.host(), proxy.port()),
+        None => "下载代理：未设置，直连".to_string(),
     }
 }
 
@@ -435,6 +452,22 @@ fn extract_from_zip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_proxy_summary_reports_a_route() {
+        // Either the system/environment proxy is named (host:port) or the line says
+        // direct; an empty string would leave the settings page with nothing to show.
+        let summary = proxy_summary();
+        assert!(summary.starts_with("下载代理："), "{summary}");
+        assert!(
+            summary == "下载代理：未设置，直连"
+                || summary
+                    .rsplit(':')
+                    .next()
+                    .is_some_and(|p| p.parse::<u16>().is_ok()),
+            "{summary}"
+        );
+    }
 
     #[test]
     fn labels_are_distinct() {

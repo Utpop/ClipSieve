@@ -941,6 +941,7 @@ fn settings(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette:
                     palette,
                     "程序本体不内置这些组件。点击下载后自动解压并写入配置，无需手动改路径。",
                 );
+                caption(ui, palette, &cs_pipeline::components::proxy_summary());
                 ui.add_space(6.0);
                 component_row(
                     ui,

@@ -911,7 +911,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "cs-ai"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "cs-core",
  "ort",
@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "cs-cli"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "cs-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "serde",
  "tempfile",
@@ -952,14 +952,14 @@ dependencies = [
 
 [[package]]
 name = "cs-elevate"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "cs-fingerprint"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "cs-core",
  "rustfft",
@@ -969,7 +969,7 @@ dependencies = [
 
 [[package]]
 name = "cs-gui"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "cs-index"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "cs-core",
  "thiserror 2.0.21",
@@ -1002,7 +1002,7 @@ dependencies = [
 
 [[package]]
 name = "cs-match"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "cs-ai",
  "cs-core",
@@ -1015,7 +1015,7 @@ dependencies = [
 
 [[package]]
 name = "cs-media"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "cs-core",
  "serde_json",
@@ -1026,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "cs-pipeline"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "cs-store"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "blake3",
  "cs-core",
@@ -4382,6 +4382,7 @@ dependencies = [
  "ureq-proto",
  "utf8-zero",
  "webpki-roots",
+ "winreg",
 ]
 
 [[package]]
@@ -5226,6 +5227,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winreg"
+version = "0.56.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
+dependencies = [
+ "cfg-if",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

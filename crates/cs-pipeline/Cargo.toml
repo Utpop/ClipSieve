@@ -22,7 +22,11 @@ serde.workspace = true
 serde_json.workspace = true
 rusqlite.workspace = true
 tracing.workspace = true
-ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
+# win-system-proxy: when no *_PROXY variable is set, read the WinINET proxy from
+#   the registry, which is what the "system proxy" switch in Clash and friends writes.
+# socks-proxy: ALL_PROXY=socks5://... is a common client setup; without the feature it is
+#   silently ignored and the download goes out direct.
+ureq = { version = "3.6.0", default-features = false, features = ["rustls", "win-system-proxy", "socks-proxy"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
