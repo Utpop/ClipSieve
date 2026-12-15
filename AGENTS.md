@@ -141,6 +141,8 @@ clipsieve init-config [PATH]          # 写默认配置
 | 比对阶段进度 | 可用 | v0.3.0：compare_with_progress 在每个阶段报告 (stage, done, total)；画面重复比对/音频段匹配（find_shared_audio_with_progress）/嵌入投票按候选对数，画面确认按配对数，聚类与写入按 1 步；TaskState 的分子分母每阶段重置，加载阶段的 192/192 不再被带到后面，Stage 切换时清空 current |
 | 三类审查分级与降误报 | 可用 | v0.3.2：整段重复要求片段侧与源侧覆盖率都 ≥95% 且时长比 ≥95%（音频与 AI 共用 classify_overlap；修复 AI 把 10 分钟子片段当整段的旧 bug）；不满足整段、短片明显更短且有包含证据 → SubClip（GUI 再按覆盖率分完全/不完全）；其余已确认重叠/弱画面一致 → Similar。画面重复需 usable ≥3 且 share ≥ max(min_matching_samples, duplicate_min_matching_samples=0.8)，默认 5 张至少 4 张；3/5 只报 Similar、2/5 不报。dedup 按关系强度合并，弱 Similar 不得抬高已确认重复的证据分或算法标记。可视判定规范化 a<b。相似组不算可回收空间且无批量删除。settings_key 升至 clipsieve-settings-v4（含视觉匹配阈值、similar_min_share、similar_min_secs） |
 | 暂停语义 | 可用 | worker 循环开头检查 `PauseToken`，暂停立即生效，不再等有界通道填满 |
+| 暂停计时与 ETA | 可用 | v0.3.4：`TaskState::pause()` 记录暂停起点，`elapsed()` 扣除已完成暂停和当前暂停，耗时不再增长；`eta()` 在暂停时返回 None，任务卡标题显示「扫描/比对 已暂停」，状态行显示「已暂停 · 继续后重新估算」而不是跳动倒计时；`resume()` 累计暂停时长，恢复后 ETA 不把暂停时间算进去。AppAction::Pause/Resume 必须调用这两个方法，不能只改 bool |
+| 扫描目录移除按钮 | 可用 | v0.3.4：扫描根目录与排除目录每行在路径后用 `horizontal_wrapped` 紧邻显示实心带文字按钮：根目录红色「移除」（垃圾桶图标），排除项琥珀色「取消排除」（关闭图标），不再使用贴在窗口最右侧的低对比 12px 灰色 ×；长路径自动换行仍能看到按钮；悬停说明移除根目录不会删除磁盘文件 |
 | 工具栏内容 | 可用 | 工具栏只放别处没有的：运行状态/文件计数、数据目录（点击打开）、快捷键表、刷新/导出/设置 |
 | 文字不可选中 | 可用 | `style.interaction.selectable_labels = false`；否则从文件名开始的拖动只会选中标签而不是整行 |
 | 停止按钮 | 可用 | 扫描/比对跑在独立线程（`spawn_job`），命令循环始终在 `recv_timeout`，`Cancel`/`SetPaused` 立即生效；停止走 `ScanCancelled`/`CompareCancelled` 提示而非错误条 |

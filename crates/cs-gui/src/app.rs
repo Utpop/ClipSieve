@@ -651,13 +651,13 @@ impl ClipSieveApp {
             }
             AppAction::Pause => {
                 if let Some(task) = &mut self.state.task {
-                    task.paused = true;
+                    task.pause();
                 }
                 self.engine.send(Command::SetPaused(true));
             }
             AppAction::Resume => {
                 if let Some(task) = &mut self.state.task {
-                    task.paused = false;
+                    task.resume();
                 }
                 self.engine.send(Command::SetPaused(false));
             }

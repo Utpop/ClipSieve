@@ -60,21 +60,22 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
         } else {
             let mut remove: Option<usize> = None;
             for (index, root) in state.roots.iter().enumerate() {
-                ui.horizontal(|ui| {
+                // The action sits beside the path instead of as a faint x at the far
+                // right edge of the window: a filled, labelled button is impossible
+                // to miss, and horizontal_wrapped keeps it visible for long paths.
+                ui.horizontal_wrapped(|ui| {
                     icons::show(ui, 14.0, Icon::Folder, palette.text_weak);
                     ui.label(
                         RichText::new(root.display().to_string())
                             .text_style(egui::TextStyle::Body)
                             .color(palette.text),
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icons::button(ui, Icon::Close, 12.0, palette.text_weak)
-                            .on_hover_text("移除该目录")
-                            .clicked()
-                        {
-                            remove = Some(index);
-                        }
-                    });
+                    if icons::labeled_button(ui, Icon::Trash, "移除", theme::DANGER, true, true)
+                        .on_hover_text("从扫描目录中移除（不会删除磁盘文件）")
+                        .clicked()
+                    {
+                        remove = Some(index);
+                    }
                 });
             }
             if let Some(index) = remove {
@@ -91,21 +92,19 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
         } else {
             let mut remove: Option<usize> = None;
             for (index, dir) in state.excludes.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    icons::show(ui, 14.0, Icon::Close, palette.text_weak);
+                ui.horizontal_wrapped(|ui| {
+                    icons::show(ui, 14.0, Icon::Folder, palette.text_weak);
                     ui.label(
                         RichText::new(dir.display().to_string())
                             .text_style(egui::TextStyle::Body)
                             .color(palette.text),
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icons::button(ui, Icon::Close, 12.0, palette.text_weak)
-                            .on_hover_text("取消排除")
-                            .clicked()
-                        {
-                            remove = Some(index);
-                        }
-                    });
+                    if icons::labeled_button(ui, Icon::Close, "取消排除", theme::WARN, true, true)
+                        .on_hover_text("取消排除，让该目录重新纳入扫描范围")
+                        .clicked()
+                    {
+                        remove = Some(index);
+                    }
                 });
             }
             if let Some(index) = remove {
@@ -191,7 +190,19 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
         Some(task) => {
             card(ui, palette, |ui| {
                 ui.horizontal(|ui| {
-                    section_title(ui, palette, &format!("{} 进行中", task.kind.label()));
+                    section_title(
+                        ui,
+                        palette,
+                        &format!(
+                            "{} {}",
+                            task.kind.label(),
+                            if task.paused {
+                                "已暂停"
+                            } else {
+                                "进行中"
+                            }
+                        ),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if task.paused {
                             if icons::labeled_button(
@@ -249,7 +260,9 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
                             format_percent(task.ratio())
                         ),
                     );
-                    if let Some(eta) = task.eta() {
+                    if task.paused {
+                        caption(ui, palette, "已暂停 · 继续后重新估算");
+                    } else if let Some(eta) = task.eta() {
                         caption(ui, palette, &format!("剩余 {}", short_duration(eta)));
                     }
                 });
@@ -2237,6 +2250,87 @@ mod tests {
         for label in ["不使用代理", "自动使用系统代理", "手动输入代理地址"] {
             assert!(text.contains(label), "proxy mode {label} missing: {text}");
         }
+    }
+
+    #[test]
+    fn a_paused_scan_shows_paused_wording_and_no_countdown() {
+        let mut state = sample_state();
+        let mut task = crate::state::TaskState::new(TaskKind::Scan);
+        task.stage = cs_core::Stage::Hashing;
+        task.done = 37;
+        task.total = 890;
+        task.partial = 0.0;
+        task.started = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(60))
+            .expect("a minute in the past");
+        task.pause();
+        state.task = Some(task);
+        state.page = Page::Tasks;
+        let text = render_page(Page::Tasks, &mut state);
+        assert!(text.contains("扫描 已暂停"), "paused title missing: {text}");
+        assert!(
+            text.contains("已暂停 · 继续后重新估算"),
+            "paused status must replace the countdown: {text}"
+        );
+        assert!(
+            !text.contains("剩余"),
+            "a paused task must not keep ticking its remaining time: {text}"
+        );
+    }
+
+    #[test]
+    fn directory_rows_have_obvious_labelled_actions() {
+        let mut state = sample_state();
+        state.excludes.push(PathBuf::from(r"D:\Videos\BANGUMI"));
+        let text = render_page(Page::Tasks, &mut state);
+        assert!(
+            text.contains("移除"),
+            "root row needs a 移除 button: {text}"
+        );
+        assert!(
+            text.contains("取消排除"),
+            "excluded row needs a 取消排除 button: {text}"
+        );
+        assert!(
+            text.contains("D:\\Videos\\BANGUMI"),
+            "excluded path missing: {text}"
+        );
+    }
+
+    #[test]
+    fn directory_actions_are_filled_high_contrast_buttons() {
+        let mut state = sample_state();
+        state.excludes.push(PathBuf::from(r"D:\Videos\BANGUMI"));
+        state.page = Page::Tasks;
+        let ctx = egui::Context::default();
+        crate::theme::install_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let engine = crate::engine::Engine::start(Config::default());
+        let palette = Palette::light();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(900.0);
+            let mut ctx_action = UiContext {
+                ctx: &ctx,
+                engine: &engine,
+                action: AppAction::None,
+            };
+            show(ui, &mut ctx_action, &mut state, &palette);
+        });
+        output.textures_delta.clear();
+        let mut danger = 0usize;
+        let mut warn = 0usize;
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Rect(rect) = &clipped.shape {
+                if rect.fill == theme::DANGER {
+                    danger += 1;
+                }
+                if rect.fill == theme::WARN {
+                    warn += 1;
+                }
+            }
+        }
+        assert!(danger >= 1, "移除 must be drawn as a filled danger button");
+        assert!(warn >= 1, "取消排除 must be drawn as a filled warn button");
     }
 
     #[test]

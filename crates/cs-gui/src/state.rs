@@ -55,6 +55,10 @@ pub struct TaskState {
     pub stopping: bool,
     /// When the task started, used for the elapsed counter.
     pub started: Instant,
+    /// When the current pause began, so paused time can be excluded from elapsed/ETA.
+    paused_at: Option<Instant>,
+    /// Total time already spent paused before the current pause (if any).
+    paused_total: Duration,
     /// Files found by the walk.
     pub found: usize,
     /// Files that were still current in the database.
@@ -89,6 +93,8 @@ impl TaskState {
             paused: false,
             stopping: false,
             started: Instant::now(),
+            paused_at: None,
+            paused_total: Duration::ZERO,
             found: 0,
             cached: 0,
             unreadable: 0,
@@ -112,15 +118,52 @@ impl TaskState {
         ((self.done as f32 + self.partial.max(0.0)) / self.total as f32).clamp(0.0, 1.0)
     }
 
-    /// Elapsed time since the task started.
+    /// Pauses the task clock: elapsed time stops advancing and the ETA is hidden
+    /// until the task resumes.
+    pub fn pause(&mut self) {
+        if self.paused {
+            return;
+        }
+        self.paused = true;
+        self.paused_at = Some(Instant::now());
+    }
+
+    /// Resumes a paused task and excludes the whole pause interval from the active
+    /// elapsed time, so the ETA after resuming is not inflated by the time spent
+    /// paused.
+    pub fn resume(&mut self) {
+        if !self.paused {
+            return;
+        }
+        if let Some(at) = self.paused_at.take() {
+            self.paused_total = self.paused_total.saturating_add(at.elapsed());
+        }
+        self.paused = false;
+    }
+
+    /// Active elapsed time: wall time since start minus every completed pause and
+    /// the currently ongoing pause, if any.
     #[must_use]
     pub fn elapsed(&self) -> Duration {
-        self.started.elapsed()
+        let now = Instant::now();
+        let mut active = now
+            .saturating_duration_since(self.started)
+            .saturating_sub(self.paused_total);
+        if let Some(at) = self.paused_at {
+            active = active.saturating_sub(now.saturating_duration_since(at));
+        }
+        active
     }
 
     /// Estimated remaining time, when enough progress was observed.
     #[must_use]
     pub fn eta(&self) -> Option<Duration> {
+        // A paused task is not burning time, so there is no meaningful countdown to
+        // redraw every frame. Returning no estimate is what stops the remaining time
+        // from ticking upward while the worker is parked.
+        if self.paused {
+            return None;
+        }
         // A fraction of any file counts as a sample now that workers report partial
         // progress; waiting for three whole files delayed the estimate by minutes.
         let progress = self.done as f64 + f64::from(self.partial.max(0.0));
@@ -508,6 +551,40 @@ mod tests {
         assert!(
             (8..=12).contains(&eta.as_secs()),
             "ten seconds for five of ten leaves about ten: {eta:?}"
+        );
+    }
+
+    #[test]
+    fn pausing_freezes_elapsed_and_hides_the_eta() {
+        let mut task = TaskState::new(TaskKind::Scan);
+        task.done = 5;
+        task.total = 10;
+        task.started = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .expect("ten seconds in the past");
+        let before = task.eta().expect("running task has an estimate");
+        assert!((8..=12).contains(&before.as_secs()));
+        task.pause();
+        assert!(task.paused);
+        let at_pause = task.elapsed();
+        std::thread::sleep(Duration::from_millis(60));
+        let later = task.elapsed();
+        assert!(
+            later <= at_pause + Duration::from_millis(15),
+            "elapsed must not advance while paused: {at_pause:?} -> {later:?}"
+        );
+        assert!(task.eta().is_none(), "a paused task shows no countdown");
+        task.resume();
+        assert!(!task.paused);
+        let resumed = task.elapsed();
+        assert!(
+            resumed < Duration::from_millis(10_100),
+            "the 60 ms pause must not be charged to active time: {resumed:?}"
+        );
+        let after = task.eta().expect("estimate returns after resuming");
+        assert!(
+            after < Duration::from_secs(12),
+            "the pause must not inflate the ETA to about 16 s: {after:?}"
         );
     }
 
