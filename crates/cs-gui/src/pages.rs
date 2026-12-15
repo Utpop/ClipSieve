@@ -379,8 +379,8 @@ fn groups(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &
         } else {
             (
                 Icon::Copy,
-                "没有相似视频",
-                "相似度低于配对阈值的文件不会出现在这里。",
+                "没有需要审查的相似视频",
+                "这里只列出有实际音画内容对得上、但未达到重复或片段标准的视频；题材或时长相近不会列入。",
             )
         };
         empty_state(ui, palette, icon, title, hint);
@@ -422,6 +422,7 @@ fn group_card(
         .get(&group.id)
         .is_none_or(|g| g.expanded);
     let view = state.view;
+    let similar_group = group.is_similar();
 
     egui::Frame::new()
         .fill(palette.canvas)
@@ -460,14 +461,19 @@ fn group_card(
                         &components::score_text(group.display_kind, score),
                     );
                 }
-                ui.label(
-                    RichText::new(format!(
+                let summary = if similar_group {
+                    format!("{} 个成员 · 内容相似，未判定为重复", group.members.len())
+                } else {
+                    format!(
                         "{} 个成员 · 可释放 {}",
                         group.members.len(),
                         format_bytes(group.reclaimable_bytes)
-                    ))
-                    .text_style(icons::TextStyleName::Caption.font())
-                    .color(palette.text_weak),
+                    )
+                };
+                ui.label(
+                    RichText::new(summary)
+                        .text_style(icons::TextStyleName::Caption.font())
+                        .color(palette.text_weak),
                 );
             });
             header.response.on_hover_text("点击箭头展开或折叠该组");
@@ -494,6 +500,11 @@ fn group_card(
                     } else {
                         caption_width(ui, &score) + 4.0
                     };
+                    let shown_role = if similar_group && member.role != MemberRole::Source {
+                        None
+                    } else {
+                        Some(member.role)
+                    };
                     let response = file_tile(
                         ui,
                         palette,
@@ -504,7 +515,7 @@ fn group_card(
                             member.entry.duration_ms / 3,
                         ),
                         state.selection.contains(&member.entry.id),
-                        Some(member.role),
+                        shown_role,
                         trailing_w,
                         &|ui| {
                             if !score.is_empty() {
@@ -538,24 +549,31 @@ fn group_card(
                     let mut trailing = String::new();
                     if role != MemberRole::Source {
                         trailing.push_str(&format_percent(member.score));
-                        if let Some(offset) = member.offset_ms {
-                            trailing.push_str(" · @");
-                            trailing.push_str(&format_clock_precise(offset));
-                        }
-                        // The shared length is what actually tells the user how much of
-                        // the clip matched: a 90 s excerpt with 89 s shared is a copy, a
-                        // 90 s excerpt with 20 s shared is two files that overlap briefly.
-                        if let Some(shared) =
-                            member.shared.iter().map(cs_core::TimeRange::len_ms).max()
-                        {
-                            trailing.push_str(" · 共享 ");
-                            trailing.push_str(&format_clock(shared));
+                        if !similar_group {
+                            if let Some(offset) = member.offset_ms {
+                                trailing.push_str(" · @");
+                                trailing.push_str(&format_clock_precise(offset));
+                            }
+                            // The shared length is what actually tells the user how much of
+                            // the clip matched: a 90 s excerpt with 89 s shared is a copy, a
+                            // 90 s excerpt with 20 s shared is two files that overlap briefly.
+                            if let Some(shared) =
+                                member.shared.iter().map(cs_core::TimeRange::len_ms).max()
+                            {
+                                trailing.push_str(" · 共享 ");
+                                trailing.push_str(&format_clock(shared));
+                            }
                         }
                     }
                     let trailing_w = if trailing.is_empty() {
                         0.0
                     } else {
                         caption_width(ui, &trailing) + 6.0
+                    };
+                    let shown_role = if similar_group && role != MemberRole::Source {
+                        None
+                    } else {
+                        Some(role)
                     };
                     let response = file_row(
                         ui,
@@ -565,7 +583,7 @@ fn group_card(
                             .images
                             .thumbnail(ctx.engine, &entry.path, entry.duration_ms / 3),
                         selected,
-                        Some(role),
+                        shown_role,
                         trailing_w,
                         &|ui| {
                             if !trailing.is_empty() {
@@ -597,27 +615,38 @@ fn group_card(
             }
 
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if icons::labeled_button(
+            if similar_group {
+                // No bulk delete and no reclaimable figure: a similarity is not proof
+                // that any file is redundant. Deletion stays available per file and
+                // still asks for confirmation.
+                caption(
                     ui,
-                    Icon::Trash,
-                    "删除全部副本",
-                    theme::DANGER,
-                    false,
-                    true,
-                )
-                .clicked()
-                {
-                    let ids: Vec<_> = group
-                        .members
-                        .iter()
-                        .filter(|m| m.role != MemberRole::Source)
-                        .map(|m| m.entry.id)
-                        .collect();
-                    ctx.action = AppAction::AskDelete(ids);
-                }
-                caption(ui, palette, "保留源文件，移走其余成员");
-            });
+                    palette,
+                    "内容相似，未达到重复标准。请逐个人工审查，不要批量删除。",
+                );
+            } else {
+                ui.horizontal(|ui| {
+                    if icons::labeled_button(
+                        ui,
+                        Icon::Trash,
+                        "删除全部副本",
+                        theme::DANGER,
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        let ids: Vec<_> = group
+                            .members
+                            .iter()
+                            .filter(|m| m.role != MemberRole::Source)
+                            .map(|m| m.entry.id)
+                            .collect();
+                        ctx.action = AppAction::AskDelete(ids);
+                    }
+                    caption(ui, palette, "保留源文件，移走其余成员");
+                });
+            }
         });
 }
 
@@ -1726,6 +1755,107 @@ mod tests {
         state.absorb_library(&lib);
         state.roots.push(PathBuf::from(r"D:media"));
         state
+    }
+
+    /// A library whose only relation is a Similar pair, used to guard the review wording.
+    fn similar_only_state() -> AppState {
+        use cs_core::{Group, GroupMember, MatchEvidence, PairMatch, RelationKind, Side};
+        let mut state = AppState::new(Config::default());
+        let row = |id: u64, name: &str, secs: u64| cs_store::FileRow {
+            id: cs_core::FileId(id),
+            path: PathBuf::from(name),
+            size: 1_000 * id,
+            mtime_ns: 0,
+            duration_ms: Some(secs * 1000),
+            width: Some(1280),
+            height: Some(720),
+            fps: None,
+            codec: Some("h264".into()),
+            bitrate: None,
+            status: cs_store::FileStatus::Ok,
+            audio_state: None,
+            fingerprint_key: None,
+            indexed_at: None,
+        };
+        let similar = PairMatch {
+            a: cs_core::FileId(6),
+            b: cs_core::FileId(7),
+            kind: RelationKind::Similar,
+            clip_is: Side::B,
+            offset_ms: 0,
+            segments: Vec::new(),
+            clip_segments: Vec::new(),
+            evidence: MatchEvidence {
+                visual_score: 0.62,
+                audio_score: None,
+                ai_score: None,
+                algorithms: cs_core::AlgorithmFlags::PDQ,
+            },
+        };
+        let lib = FullLibrary {
+            library: cs_pipeline::Library {
+                files: vec![row(6, "similar-a.mp4", 600), row(7, "similar-b.mp4", 600)],
+                pairs: vec![similar],
+                groups: vec![Group {
+                    id: 9,
+                    kind: RelationKind::Similar,
+                    source: cs_core::FileId(6),
+                    members: vec![
+                        GroupMember {
+                            file: cs_core::FileId(6),
+                            role: MemberRole::Source,
+                            offset_ms: None,
+                            shared: Vec::new(),
+                        },
+                        GroupMember {
+                            file: cs_core::FileId(7),
+                            role: MemberRole::Copy,
+                            offset_ms: None,
+                            shared: Vec::new(),
+                        },
+                    ],
+                }],
+            },
+            stats: std::collections::HashMap::new(),
+        };
+        state.absorb_library(&lib);
+        state
+    }
+
+    #[test]
+    fn similar_groups_are_review_only_without_bulk_delete_or_reclaimable_space() {
+        let mut state = similar_only_state();
+        assert_eq!(state.library.count_for(Page::Similar), 1);
+        assert_eq!(state.library.count_for(Page::Duplicates), 0);
+        assert_eq!(state.library.reclaimable_bytes, 0);
+        let group = state
+            .library
+            .groups
+            .get(&9)
+            .expect("similar group projected");
+        assert!(group.is_similar());
+        assert_eq!(group.reclaimable_bytes, 0);
+        let text = render_page(Page::Similar, &mut state);
+        assert!(
+            text.contains("内容相似，未判定为重复"),
+            "similar group must state it is not a duplicate: {text}"
+        );
+        assert!(
+            text.contains("请逐个人工审查"),
+            "similar group must ask for manual review: {text}"
+        );
+        assert!(
+            text.contains("相似度"),
+            "similar page uses similarity wording: {text}"
+        );
+        assert!(
+            !text.contains("删除全部副本"),
+            "a similarity must not offer bulk deletion: {text}"
+        );
+        assert!(
+            !text.contains("可释放"),
+            "a similarity must not advertise reclaimable space: {text}"
+        );
     }
 
     #[test]

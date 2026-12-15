@@ -97,7 +97,7 @@ clipsieve init-config [PATH]          # 写默认配置
 | 镜像（R3） | 可用 | `hflip.mp4` 5/5 命中，走 flip 通道 |
 | 黑边裁剪（R2） | 可用 | 双侧对称暗区才算黑边，单侧不算 |
 | 音频段匹配 | 可用 | source 与三个派生物共享 1882 词；共享长度均不超过短边时长 |
-| 音频多偏移与边扩展 | 可用 | v0.2.9：真实样本 `1 (3).mp4`（26:57）对 `5_6327628098602803857.mp4`（27:03）源文件在 10:41 附近有约 6.3 s 插入，旧结果只有 9 段、覆盖 75%；现在边扩展允许短暂低相似块（weak=threshold-0.12，最多跨 2 块且恢复后提交），refine 后再次 merge 重叠同偏移段，vote_window 核对 posting 词与目标词相等（去掉哈希桶碰撞噪声），得到 2 段（偏移 -1 词与 +51 词），clip 侧并集覆盖 99.99%、source 侧并集 99.64%，归为整段重复；同一库配对由 3 对增至 6 对：12/81 改判整段重复，新召回 20/42、52/156、64/71 三对 |
+| 音频多偏移与边扩展 | 可用 | v0.2.9：真实样本 `1 (3).mp4`（26:57）对 `5_6327628098602803857.mp4`（27:03）源文件在 10:41 附近有约 6.3 s 插入，旧结果只有 9 段、覆盖 75%；现在边扩展允许短暂低相似块（weak=threshold-0.12，最多跨 2 块且恢复后提交），refine 后再次 merge 重叠同偏移段，vote_window 核对 posting 词与目标词相等（去掉哈希桶碰撞噪声），v0.3.2 起低于 min_share 但满足 similar_min_share（默认 20% 短边）且不少于 similar_min_secs（默认 15 秒）的已确认对齐音频会保留为 Similar 候选而不是被丢弃，得到 2 段（偏移 -1 词与 +51 词），clip 侧并集覆盖 99.99%、source 侧并集 99.64%，归为整段重复；同一库配对由 3 对增至 6 对：12/81 改判整段重复，新召回 20/42、52/156、64/71 三对 |
 | **片段包含（R5，有音轨）** | **可用** | clip30 偏移 90.009 s（真值 90，误差 9 ms），clip90 偏移 100.038 s（真值 100，误差 38 ms）；三次独立扫描结果完全一致 |
 | 片段包含（R5，无音轨） | **可用** | `noaudio25.mp4` 偏移 137.5 s（真值 140，误差 2.5 s）；走 AI 嵌入通道 |
 | burst 画面确认 | 已接入（仅否决纯 PDQ 配对） | 单进程整段取帧；音频/嵌入判定的配对不受否决 |
@@ -129,7 +129,7 @@ clipsieve init-config [PATH]          # 写默认配置
 | AI 扫描开关 | 可用 | 扫描页「启用 AI 扫描（嵌入通道）」直接切换 `ai.enabled`；组件（模型+运行时）未就绪时复选框禁用并提示先下载；设置页仍有同名开关 |
 | 推理预处理 | 可用 | ONNX 输入归一化改为每通道 256 项查表（`lut`），去掉每像素两次浮点运算和除法 |
 | 整段重复标签 | 可用 | 重复页分组按组内最强关系对显示：完全相同 / 整段重复（重编码）/ 镜像重复 / 裁剪重复；分数标签对非相似关系显示「重复度」，只有 `RelationKind::Similar` 显示「相似度」 |
-| 相似视频页 | 可用 | 只列 `kind == Similar` 且组内没有任何整段重复对（`is_duplicate_pair`）或包含对（`SubClip`）的分组；`similar_groups` 在构建投影时缓存，整段重复组不再漏到相似页 |
+| 相似视频页 | 可用 | v0.3.2：比较阶段会真正产出 `Similar`：画面采样弱一致（≥ `min_matching_samples` 且 < 重复门槛）或音频对齐重叠低于包含门槛但 ≥ `similar_min_share` 且 ≥ `similar_min_secs`，或等长/近等长文件只有部分内容对齐；只列 `kind == Similar` 且组内没有任何整段重复对（`is_duplicate_pair`）或包含对（`SubClip`）的分组；`similar_groups` 在构建投影时缓存；Similar 组 `reclaimable_bytes = 0`、不显示「可释放」与「删除全部副本」，只保留逐文件删除（仍需确认） |
 | 比对完成后刷新 | 可用 | `EngineThread::reap_job` 在 join 完成后先 `reload()` 再发 `Idle`；`ScanDone/CompareDone` 只带计数，结果页不再等 F5 才更新；重复的 `ScanDone/CompareDone` 发射已移除，避免历史记录两遍 |
 | 音频候选裁剪 | 可用 | `audio_candidates`：采样词查倒排、逐词核对同行位置，只把共享词够多的配对送进窗口投票；`audio.max_pairs` 封顶并 warn |
 | 比对设置失效 | 可用 | `run_compare` 读 `meta['settings_key']`，与当前 key 不同则清空 pairs/groups 后重算 |
@@ -138,6 +138,7 @@ clipsieve init-config [PATH]          # 写默认配置
 | 指纹配对 | 可用 | `count_matches` 按时间戳取最近样本配对，网格漂移不再把真副本判成不相关 |
 | 阶段进度 | 可用 | 读取指纹、音频匹配、嵌入投票、画面确认、聚类各自上报 Stage；进度事件携带当前文件 |
 | 比对阶段进度 | 可用 | v0.3.0：compare_with_progress 在每个阶段报告 (stage, done, total)；画面重复比对/音频段匹配（find_shared_audio_with_progress）/嵌入投票按候选对数，画面确认按配对数，聚类与写入按 1 步；TaskState 的分子分母每阶段重置，加载阶段的 192/192 不再被带到后面，Stage 切换时清空 current |
+| 三类审查分级与降误报 | 可用 | v0.3.2：整段重复要求片段侧与源侧覆盖率都 ≥95% 且时长比 ≥95%（音频与 AI 共用 classify_overlap；修复 AI 把 10 分钟子片段当整段的旧 bug）；不满足整段、短片明显更短且有包含证据 → SubClip（GUI 再按覆盖率分完全/不完全）；其余已确认重叠/弱画面一致 → Similar。画面重复需 usable ≥3 且 share ≥ max(min_matching_samples, duplicate_min_matching_samples=0.8)，默认 5 张至少 4 张；3/5 只报 Similar、2/5 不报。dedup 按关系强度合并，弱 Similar 不得抬高已确认重复的证据分或算法标记。可视判定规范化 a<b。相似组不算可回收空间且无批量删除。settings_key 升至 clipsieve-settings-v4（含视觉匹配阈值、similar_min_share、similar_min_secs） |
 | 暂停语义 | 可用 | worker 循环开头检查 `PauseToken`，暂停立即生效，不再等有界通道填满 |
 | 工具栏内容 | 可用 | 工具栏只放别处没有的：运行状态/文件计数、数据目录（点击打开）、快捷键表、刷新/导出/设置 |
 | 文字不可选中 | 可用 | `style.interaction.selectable_labels = false`；否则从文件名开始的拖动只会选中标签而不是整行 |
@@ -147,7 +148,7 @@ clipsieve init-config [PATH]          # 写默认配置
 | 应用图标 | 可用 | v0.3.1：`crates/cs-gui/assets/clipsieve-source.png`（透明 PNG）经 `scripts/make_icon.py` 裁掉透明边并居中，生成 512×512 `clipsieve.png` 与 16/20/24/32/40/48/64/128/256 多尺寸 `clipsieve.ico`；`build.rs`（winresource）嵌入 exe 资源，`main.rs` 用 PNG 设置窗口/任务栏/Alt+Tab 图标 |
 | 发布包 | 可用 | `scripts/package.sh` → `EXE/ClipSieve-<version>.zip`（单个 exe + 使用说明，不内置 ffmpeg/模型） |
 
-## 8. 十五个必踩的坑（都已修，别改回去）
+## 8. 十七个必踩的坑（都已修，别改回去）
 
 1. **PDQ 质量分必须是标准差，不是梯度。**
    32×32 是面积加权降采样，邻域差极小，梯度度量会把所有真实帧判为低质（<50），
@@ -223,7 +224,13 @@ clipsieve init-config [PATH]          # 写默认配置
     源文件或片段一方有插入/删减时，同一对文件会以多个偏移对齐（实测 12/81：前 10:41 偏移 -1 词，之后偏移 +51 词，即 6.3 s 插入）。旧 `PairMatch.segments` 只存源侧毫秒区间 + 最长段算出的单一 offset，GUI 和 v0.2.8 覆盖率都按这个 offset 投影，导致片段轨道错位、显示 75% 覆盖而误判为不完全包含（实际源文件包含整个片段）。schema v5 给 `pairs` 加 `clip_segments BLOB`（JSON `Vec<TimeRange>`），compare 的音频/视觉/AI 三条路径都要写；读取旧 NULL 时回退到 offset 平移。改这里必须 bump schema 版本，旧库自动迁移。
 
 15. **音频边扩展必须在低相似块后“恢复才提交”，并把 refine 后的重叠段再合并。**
-    `refine_edges` 原先遇到第一个低于 `edge_similarity` 的 16 词块就停；重编码音频在相同内容上常掉到 0.7–0.8（无关音频约 0.5），旧阈值把真实重复切碎成多段（样例只召回 9 段）。现在允许 2 个低于 weak=threshold-0.12 的块作为暂挂，后续块达到 weak 才提交（否则回滚）；refine 后再 `merge_segments` 一次，避免同偏移重叠段在 `shared_words` 里重复计数。改这条会改变召回边界，已同步 bump `settings_key` 到 clipsieve-settings-v3。
+    `refine_edges` 原先遇到第一个低于 `edge_similarity` 的 16 词块就停；重编码音频在相同内容上常掉到 0.7–0.8（无关音频约 0.5），旧阈值把真实重复切碎成多段（样例只召回 9 段）。现在允许 2 个低于 weak=threshold-0.12 的块作为暂挂，后续块达到 weak 才提交（否则回滚）；refine 后再 `merge_segments` 一次，避免同偏移重叠段在 `shared_words` 里重复计数。改这条会改变召回边界；v0.3.2 已把 `settings_key` 升到 clipsieve-settings-v4，连同视觉匹配阈值与 Similar 下限一起纳入。
+
+16. **整段重复必须同时看两侧覆盖率，不能只看一边。**
+    AI 通道曾用 shared / shorter.duration ≥ 0.95 判 SameContent：一个 10 分钟片段在 1 小时源里覆盖自身 100%，却只有源时长的 1/6，结果被标成整段重复、从片段页消失。音频通道虽然看了源侧 95%，但同长度两个视频只重叠 60% 时仍会被叫整段重复。现在音频/AI 共用 `classify_overlap`：片侧覆盖 ≥95%、源侧覆盖 ≥95%、时长比 ≥95% 才是 SameContent；短片明显更短且含包含证据才是 SubClip。GUI 片段页的完全/不完全包含仍是 98% + ≤5 秒的第二层更严标准。
+
+17. **弱相似不是重复：相似档必须有下限且不能被当成可删除。**
+    `RelationKind::Similar` 以前没有任何生产者，相似页永远为空；若简单把 3/5 画面一致或任意共享音频都算重复，会制造大量假重复。现在画面 3/5 只进 Similar（≥4/5 才可能是重复），音频低于 min_share 但 ≥similar_min_share 且 ≥similar_min_secs 才进 Similar；2/5 或只是一小段 10 秒窗不报。dedup 不能让 Similar 覆盖 SameContent/SubClip 或把分数/算法标记并入已确认重复。Similar 组不是副本：`reclaimable_bytes=0`，报告/界面不计可释放，界面不提供「删除全部副本」。把 Similar 的最低阈值降到 0.5、去掉 15 秒绝对下限或让弱证据覆盖强关系，都会重新引入误报。
 
 ## 8.5 AI 通道的四个必知约束
 

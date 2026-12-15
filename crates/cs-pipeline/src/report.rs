@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use cs_core::types::{FileId, TimeRange};
-use cs_core::{Group, PairMatch};
+use cs_core::{Group, PairMatch, RelationKind};
 use serde::Serialize;
 
 /// One member of a reported group.
@@ -161,11 +161,17 @@ pub fn build_report(
             // Sorted on the source-first order, not on the rendered role name: comparing
             // strings meant a rename in \`as_str\` would silently reorder every group.
             members.sort_by_key(|m| (m.role != "source", std::cmp::Reverse(m.duration_ms)));
-            let reclaimable: u64 = members
-                .iter()
-                .filter(|m| m.file_id != g.source.0)
-                .map(|m| m.size)
-                .sum();
+            // Similar videos are not duplicates: deleting them is a human decision,
+            // so they must not inflate the "reclaimable" total.
+            let reclaimable: u64 = if g.kind == RelationKind::Similar {
+                0
+            } else {
+                members
+                    .iter()
+                    .filter(|m| m.file_id != g.source.0)
+                    .map(|m| m.size)
+                    .sum()
+            };
             total += reclaimable;
             ReportGroup {
                 group_id: g.id,
@@ -291,6 +297,16 @@ mod tests {
         assert_eq!(g.members[0].role, "source");
         assert_eq!(g.reclaimable_bytes, 100_000_000);
         assert_eq!(r.reclaimable_bytes, 100_000_000);
+    }
+
+    #[test]
+    fn similar_groups_claim_no_reclaimable_space() {
+        let mut similar = group();
+        similar.kind = RelationKind::Similar;
+        let r = build_report(&[], &[similar], &files());
+        assert_eq!(r.groups[0].kind, "similar");
+        assert_eq!(r.groups[0].reclaimable_bytes, 0);
+        assert_eq!(r.reclaimable_bytes, 0);
     }
 
     #[test]

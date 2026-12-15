@@ -24,10 +24,15 @@ pub struct FileFacts {
 /// Tuning for the grouping pass.
 #[derive(Clone, Copy, Debug)]
 pub struct ClusterConfig {
-    /// Minimum score for two files to be considered related.
+    /// Minimum score for two files to be considered related as a duplicate or clip.
     pub similarity: f32,
     /// Share of a group a member must match before it is chained out.
     pub min_support: f32,
+    /// Minimum evidence score for a pair explicitly classified as Similar.
+    ///
+    /// Similar relations live on their own page and are deliberately allowed below
+    /// the duplicate confidence bar; clustering must still be able to render them.
+    pub similar_min_score: f32,
 }
 
 impl Default for ClusterConfig {
@@ -35,6 +40,7 @@ impl Default for ClusterConfig {
         Self {
             similarity: 0.80,
             min_support: 0.5,
+            similar_min_score: 0.60,
         }
     }
 }
@@ -64,10 +70,24 @@ pub fn cluster(pairs: &[PairMatch], files: &[FileFacts], cfg: &ClusterConfig) ->
     let mut adjacency: HashMap<FileId, Vec<(FileId, f32)>> = HashMap::new();
 
     for pair in &ordered {
-        if pair.evidence.best_score() < cfg.similarity {
+        let raw = pair.evidence.best_score();
+        let floor = if pair.kind == RelationKind::Similar {
+            cfg.similar_min_score.min(cfg.similarity)
+        } else {
+            cfg.similarity
+        };
+        if raw < floor {
             continue;
         }
-        let score = pair.evidence.best_score();
+        // Support lookups compare neighbours against cfg.similarity. A Similar edge
+        // with, say, 0.67 visual agreement is already in its own tier, so its support
+        // value is lifted to the base bar rather than silently failing every
+        // representative and de-chaining check.
+        let score = if pair.kind == RelationKind::Similar {
+            raw.max(cfg.similarity)
+        } else {
+            raw
+        };
         adjacency.entry(pair.a).or_default().push((pair.b, score));
         adjacency.entry(pair.b).or_default().push((pair.a, score));
 
@@ -275,11 +295,22 @@ fn dominant_kind(members: &[FileId], pairs: &[PairMatch]) -> RelationKind {
     if counts.get(&RelationKind::SubClip).copied().unwrap_or(0) > 0 {
         return RelationKind::SubClip;
     }
-    counts
-        .into_iter()
-        .max_by_key(|(_, n)| *n)
-        .map(|(k, _)| k)
-        .unwrap_or(RelationKind::Similar)
+    // A fixed order, not HashMap iteration order, breaks ties: two runs over the same
+    // evidence used to be able to label the group differently when kinds drew equal.
+    let mut best: Option<(RelationKind, usize)> = None;
+    for kind in [
+        RelationKind::Identical,
+        RelationKind::SameContent,
+        RelationKind::Flipped,
+        RelationKind::Cropped,
+        RelationKind::Similar,
+    ] {
+        let count = counts.get(&kind).copied().unwrap_or(0);
+        if count > 0 && best.is_none_or(|(_, n)| count > n) {
+            best = Some((kind, count));
+        }
+    }
+    best.map_or(RelationKind::Similar, |(kind, _)| kind)
 }
 
 fn offset_of(id: FileId, source: FileId, pairs: &[PairMatch]) -> Option<u64> {
@@ -438,6 +469,45 @@ mod tests {
         assert_eq!(clip_side(1000, 2000), Side::A);
         assert_eq!(clip_side(3000, 2000), Side::B);
         assert_eq!(clip_side(2000, 2000), Side::A);
+    }
+
+    #[test]
+    fn a_similar_pair_below_duplicate_confidence_still_forms_a_group() {
+        let files = vec![facts(1, 600), facts(2, 600)];
+        let mut p = pair(1, 2, 0.6, RelationKind::Similar);
+        p.evidence.algorithms = AlgorithmFlags::PDQ;
+        let groups = cluster(&[p], &files, &ClusterConfig::default());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].kind, RelationKind::Similar);
+        assert_eq!(groups[0].members.len(), 2);
+    }
+
+    #[test]
+    fn a_weak_similarity_below_its_own_floor_is_ignored() {
+        let files = vec![facts(1, 600), facts(2, 600)];
+        let groups = cluster(
+            &[pair(1, 2, 0.59, RelationKind::Similar)],
+            &files,
+            &ClusterConfig::default(),
+        );
+        assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn dominant_kind_breaks_ties_by_a_fixed_order() {
+        // Flipped and Cropped appear once each. A HashMap iteration used to decide
+        // which came first, so the same evidence could label the group differently
+        // between runs. Flipped is the deterministic winner in the fixed order.
+        let members = [FileId(1), FileId(2), FileId(3)];
+        let pairs = vec![
+            pair(1, 2, 0.95, RelationKind::Cropped),
+            pair(1, 3, 0.95, RelationKind::Flipped),
+        ];
+        let first = dominant_kind(&members, &pairs);
+        for _ in 0..20 {
+            assert_eq!(dominant_kind(&members, &pairs), first);
+        }
+        assert_eq!(first, RelationKind::Flipped);
     }
 
     #[test]

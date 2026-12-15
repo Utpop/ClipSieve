@@ -25,6 +25,70 @@ use tracing::{debug, info};
 /// re-encodes; above it, unrelated frames begin to collide.
 const PDQ_MATCH_DISTANCE: u32 = 24;
 
+/// Below this many usable visual samples a visual agreement is not enough evidence
+/// to call two videos related on its own. Two matching frames can come from a shared
+/// title card or a low-information scene; audio and AI passes still cover such files.
+const MIN_VISUAL_EVIDENCE_SAMPLES: usize = 3;
+
+/// Percentage of a timeline that must match for a full-duplicate verdict.
+const FULL_DUPLICATE_COVERAGE_PCT: u128 = 95;
+/// Shorter/longer duration percentage below which the pair is a clip, not a full copy.
+const FULL_DUPLICATE_DURATION_PCT: u128 = 95;
+
+/// Total length of ranges after clipping them to the given limit and merging overlaps.
+fn covered_within(ranges: &[TimeRange], limit: u64) -> u64 {
+    let clipped: Vec<TimeRange> = ranges
+        .iter()
+        .filter_map(|r| {
+            let end = r.end_ms.min(limit);
+            (end > r.start_ms).then(|| TimeRange::new(r.start_ms, end))
+        })
+        .collect();
+    cs_core::types::merge_ranges(clipped)
+        .iter()
+        .map(TimeRange::len_ms)
+        .sum()
+}
+
+fn covers_almost_all(covered: u64, total: u64) -> bool {
+    total > 0 && u128::from(covered) * 100 >= u128::from(total) * FULL_DUPLICATE_COVERAGE_PCT
+}
+
+fn comparable_durations(shorter: u64, longer: u64) -> bool {
+    shorter > 0 && u128::from(shorter) * 100 >= u128::from(longer) * FULL_DUPLICATE_DURATION_PCT
+}
+
+/// Classifies an aligned overlap from both coverage numbers.
+///
+/// * Full duplicate: both timelines are at least 95% covered and the files are of
+///   comparable length. Checking only the longer timeline said a contained excerpt
+///   was a full copy; checking only the shorter one let a same-length pair with 60%
+///   overlap claim to be a copy.
+/// * Contained clip: the shorter file is materially shorter and its matching share
+///   clears the containment floor. Anything from a perfect excerpt down to a partial
+///   one stays here for the existing manual-review split.
+/// * Similar: everything else that has enough time-aligned agreement to surface. This
+///   includes overlapping excerpts of similar length and weak below-threshold overlaps
+///   that used to be discarded outright.
+fn classify_overlap(
+    clip_covered: u64,
+    clip_ms: u64,
+    source_covered: u64,
+    source_ms: u64,
+    containment_evidence: bool,
+) -> RelationKind {
+    let full_duplicate = covers_almost_all(clip_covered, clip_ms)
+        && covers_almost_all(source_covered, source_ms)
+        && comparable_durations(clip_ms, source_ms);
+    if full_duplicate {
+        return RelationKind::SameContent;
+    }
+    if containment_evidence && !comparable_durations(clip_ms, source_ms) {
+        return RelationKind::SubClip;
+    }
+    RelationKind::Similar
+}
+
 use crate::error::PipelineError;
 
 /// One file as the comparison stage sees it.
@@ -162,22 +226,35 @@ pub fn compare_with_progress(
             let (Some(a), Some(b)) = (by_id.get(&cand.short), by_id.get(&cand.long)) else {
                 continue;
             };
-            let min_share = cfg.visual.min_matching_samples;
             // PDQ distances below a quarter of the bit count are the usual tolerance for a
             // re-encode; above it, unrelated frames start to collide.
-            let max_dist = PDQ_MATCH_DISTANCE;
             let counts = cs_fingerprint::count_matches(
                 &a.samples,
                 &b.samples,
                 cfg.visual.pdq_min_quality,
-                max_dist,
+                PDQ_MATCH_DISTANCE,
                 cfg.visual.compare_flipped,
                 cfg.visual.match_black_bars,
             );
-            if !counts.passes(min_share) {
+            if counts.usable < MIN_VISUAL_EVIDENCE_SAMPLES {
                 continue;
             }
-            let kind = if counts.flipped > counts.normal && counts.flipped >= counts.cropped {
+            let share = counts.share();
+            if share < cfg.visual.min_matching_samples {
+                continue;
+            }
+            // Weak visual agreement (three of five frames at the default floor) is a
+            // review-worthy similarity, not proof of a full duplicate. Only strong
+            // agreement reaches Identical/SameContent/Flipped/Cropped; the rest goes
+            // to the Similar page instead of being silently accepted or dropped.
+            let duplicate_floor = cfg
+                .visual
+                .min_matching_samples
+                .max(cfg.visual.duplicate_min_matching_samples);
+            let is_duplicate = share >= duplicate_floor;
+            let kind = if !is_duplicate {
+                RelationKind::Similar
+            } else if counts.flipped > counts.normal && counts.flipped >= counts.cropped {
                 RelationKind::Flipped
             } else if counts.cropped > counts.normal {
                 RelationKind::Cropped
@@ -190,19 +267,23 @@ pub fn compare_with_progress(
             if kind == RelationKind::Flipped {
                 flags = flags.with(AlgorithmFlags::GRAY);
             }
+            // PairMatch stores the smaller file id first. Visual candidates arrive in
+            // short/long duration order, so the order had to be canonicalised here as
+            // it already was in the audio and AI passes.
+            let clip_is = if a.id < b.id { Side::A } else { Side::B };
             let shared = TimeRange::new(0, b.duration_ms.min(a.duration_ms));
             pairs.push(PairMatch {
-                a: a.id,
-                b: b.id,
+                a: a.id.min(b.id),
+                b: a.id.max(b.id),
                 kind,
-                clip_is: cs_match::clip_side(a.duration_ms, b.duration_ms),
+                clip_is,
                 offset_ms: 0,
                 segments: vec![shared],
                 // Visual pairs always start both files at zero, so the clip timeline is
                 // the same interval as the source timeline.
                 clip_segments: vec![shared],
                 evidence: MatchEvidence {
-                    visual_score: counts.share(),
+                    visual_score: share,
                     audio_score: None,
                     ai_score: None,
                     algorithms: flags,
@@ -240,6 +321,7 @@ pub fn compare_with_progress(
     let cluster_cfg = ClusterConfig {
         similarity: cfg.match_cfg.cluster_similarity,
         min_support: cfg.match_cfg.chain_min_support,
+        similar_min_score: cfg.visual.min_matching_samples,
     };
     if let Some(sink) = on_stage {
         sink(Stage::Grouping);
@@ -340,17 +422,27 @@ fn audio_pairs(
         // reported offset.
         let segments = cs_core::types::merge_ranges(src_ranges);
         let clip_segments = cs_core::types::merge_ranges(clip_ranges);
-        let longer_shared = segments.iter().map(TimeRange::len_ms).sum::<u64>();
-        let kind = if longer_shared * 100 >= source.duration_ms * 95 {
-            RelationKind::SameContent
-        } else {
-            RelationKind::SubClip
-        };
+        // Both timelines decide the verdict. The old test only compared the source
+        // side with 95%, and the AI pass only compared the shorter side; either way a
+        // same-length pair with a large unmatched half could be called a full copy.
+        let longer_shared = covered_within(&segments, source.duration_ms);
+        let clip_covered = covered_within(&clip_segments, clip.duration_ms);
+        let containment_evidence =
+            cs_match::passes_share_filter(m.shared_words, a.words.len(), b.words.len(), &cfg.audio);
+        let kind = classify_overlap(
+            clip_covered,
+            clip.duration_ms,
+            longer_shared,
+            source.duration_ms,
+            containment_evidence,
+        );
         debug!(
             clip = %clip.id,
             source = %source.id,
             offset_ms = offset,
             shared_ms = longer_shared,
+            clip_covered_ms = clip_covered,
+            ?kind,
             "audio match"
         );
         out.push(PairMatch {
@@ -451,18 +543,37 @@ fn ai_pairs(
         ) else {
             continue;
         };
-        let first = short.duration_ms.min(long.duration_ms);
         let segments = m.segments.clone();
-        let shared: u64 = segments.iter().map(TimeRange::len_ms).sum();
-        let ratio = if first == 0 {
+        // Dense matching reports source ranges relative to one recovered offset;
+        // rebasing and clamping gives the clip-side view used by the timeline.
+        let clip_segments = cs_core::types::merge_ranges(
+            segments
+                .iter()
+                .filter_map(|r| {
+                    let start = r.start_ms.max(m.offset_ms);
+                    let end = r.end_ms.min(m.offset_ms.saturating_add(short.duration_ms));
+                    (end > start).then(|| TimeRange::new(start - m.offset_ms, end - m.offset_ms))
+                })
+                .collect(),
+        );
+        // The old ratio divided source-side shared intervals by the shorter duration.
+        // A ten-minute excerpt of an hour-long recording covered its own duration
+        // completely, so it was mislabelled SameContent and never appeared as a clip.
+        // AI matching is a containment vote, so its evidence is always a candidate for
+        // SubClip; only both-side near-complete coverage makes it a full duplicate.
+        let source_covered = covered_within(&segments, long.duration_ms);
+        let clip_covered = covered_within(&clip_segments, short.duration_ms);
+        let kind = classify_overlap(
+            clip_covered,
+            short.duration_ms,
+            source_covered,
+            long.duration_ms,
+            true,
+        );
+        let ratio = if short.duration_ms == 0 {
             0.0
         } else {
-            shared as f64 / first as f64
-        };
-        let kind = if ratio >= 0.95 {
-            RelationKind::SameContent
-        } else {
-            RelationKind::SubClip
+            clip_covered as f64 / short.duration_ms as f64
         };
         // A trace rather than a debug print: the vote detail is useful when a specific pair
         // misbehaves, and it belongs in the log the user can filter, not on a console a
@@ -471,8 +582,10 @@ fn ai_pairs(
             clip = %short.id,
             source = %long.id,
             offset_ms = m.offset_ms,
-            shared,
+            clip_covered_ms = clip_covered,
+            source_covered_ms = source_covered,
             ratio,
+            ?kind,
             "ai pair"
         );
         out.push(PairMatch {
@@ -485,19 +598,7 @@ fn ai_pairs(
                 Side::B
             },
             offset_ms: m.offset_ms,
-            // Dense matching reports source ranges relative to one recovered offset;
-            // rebasing and clamping gives the clip-side view used by the timeline.
-            clip_segments: cs_core::types::merge_ranges(
-                segments
-                    .iter()
-                    .filter_map(|r| {
-                        let start = r.start_ms.max(m.offset_ms);
-                        let end = r.end_ms.min(m.offset_ms.saturating_add(short.duration_ms));
-                        (end > start)
-                            .then(|| TimeRange::new(start - m.offset_ms, end - m.offset_ms))
-                    })
-                    .collect(),
-            ),
+            clip_segments,
             segments,
             evidence: MatchEvidence {
                 visual_score: 0.0,
@@ -617,47 +718,72 @@ fn mean_similarity(segments: &[cs_match::Segment]) -> f32 {
 /// The same pair usually arrives from more than one pass; a sub-clip confirmed by
 /// both audio and embeddings should report both, and the containment relation
 /// should win over a mere re-encode claim.
+/// Ranks relation claims when several passes report the same pair.
+///
+/// Similar is the weakest claim and never overwrites stronger evidence. SubClip
+/// outranks the generic full-copy kinds because it carries the clip side, offset and
+/// multi-offset intervals needed by the clip page; the specialised full-copy labels
+/// outrank SameContent so an exact, mirrored or cropped duplicate keeps its name.
+fn relation_strength(kind: RelationKind) -> u8 {
+    match kind {
+        RelationKind::Similar => 0,
+        RelationKind::SameContent => 1,
+        RelationKind::Identical | RelationKind::Flipped | RelationKind::Cropped => 2,
+        RelationKind::SubClip => 3,
+    }
+}
+
 fn dedup_pairs(pairs: Vec<PairMatch>) -> Vec<PairMatch> {
     let mut merged: HashMap<(FileId, FileId), PairMatch> = HashMap::new();
     for p in pairs {
         let key = (p.a.min(p.b), p.a.max(p.b));
-        merged
-            .entry(key)
-            .and_modify(|existing| {
-                existing.evidence.algorithms = existing.evidence.algorithms | p.evidence.algorithms;
-                if p.evidence.audio_score.is_some() {
-                    existing.evidence.audio_score = p.evidence.audio_score;
-                }
-                if p.evidence.ai_score.is_some() {
-                    existing.evidence.ai_score = p.evidence.ai_score;
-                }
-                // The visual score always keeps the better of the two: the condition used
-                // to depend on the best score of either side, so a pair whose audio score
-                // was higher skipped the visual merge entirely.
-                existing.evidence.visual_score =
-                    existing.evidence.visual_score.max(p.evidence.visual_score);
-                if p.kind.is_containment() && !existing.kind.is_containment() {
-                    existing.kind = p.kind;
-                    existing.clip_is = p.clip_is;
-                    existing.offset_ms = p.offset_ms;
-                    existing.segments.clone_from(&p.segments);
-                    existing.clip_segments.clone_from(&p.clip_segments);
-                }
-                // A later pass with the richer clip-side intervals wins when the
-                // existing pair only has visual intervals.
-                if existing.clip_segments.is_empty() && !p.clip_segments.is_empty() {
-                    existing.clip_segments.clone_from(&p.clip_segments);
-                    existing.segments.clone_from(&p.segments);
-                    existing.offset_ms = p.offset_ms;
-                }
-            })
-            .or_insert(p);
+        let Some(existing) = merged.get_mut(&key) else {
+            merged.insert(key, p);
+            continue;
+        };
+        let old_rank = relation_strength(existing.kind);
+        let new_rank = relation_strength(p.kind);
+        if new_rank < old_rank {
+            // A weak similarity claim must not inflate the scores, flags or geometry
+            // of an already established duplicate or containment.
+            continue;
+        }
+        let aligned = |e: &MatchEvidence| {
+            e.algorithms.contains(AlgorithmFlags::AUDIO)
+                || e.algorithms.contains(AlgorithmFlags::AI)
+        };
+        let replace_payload = new_rank > old_rank
+            || (new_rank == old_rank
+                && new_rank == 0
+                && aligned(&p.evidence)
+                && !aligned(&existing.evidence));
+        let evidence = MatchEvidence {
+            visual_score: existing.evidence.visual_score.max(p.evidence.visual_score),
+            audio_score: p.evidence.audio_score.or(existing.evidence.audio_score),
+            ai_score: p.evidence.ai_score.or(existing.evidence.ai_score),
+            algorithms: existing.evidence.algorithms | p.evidence.algorithms,
+        };
+        if replace_payload {
+            let mut replacement = p;
+            replacement.a = key.0;
+            replacement.b = key.1;
+            replacement.evidence = evidence;
+            *existing = replacement;
+            continue;
+        }
+        existing.evidence = evidence;
+        // A later pass with richer clip-side intervals wins when the existing relation
+        // only had visual intervals.
+        if existing.clip_segments.is_empty() && !p.clip_segments.is_empty() {
+            existing.clip_segments.clone_from(&p.clip_segments);
+            existing.segments.clone_from(&p.segments);
+            existing.offset_ms = p.offset_ms;
+        }
     }
     let mut out: Vec<PairMatch> = merged.into_values().collect();
     out.sort_by_key(|p| (p.a, p.b));
     out
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,6 +902,300 @@ mod tests {
         assert_eq!(out[0].kind, RelationKind::SubClip);
         assert!(out[0].evidence.algorithms.contains(AlgorithmFlags::PDQ));
         assert!(out[0].evidence.algorithms.contains(AlgorithmFlags::AI));
+    }
+
+    fn visual_input(id: u64, duration_ms: u64, hashes: &[u64]) -> CompareInput {
+        CompareInput {
+            id: FileId(id),
+            path: PathBuf::from(format!("f{id}.mp4")),
+            duration_ms,
+            size: duration_ms * 1000,
+            fps: Some(25.0),
+            samples: hashes
+                .iter()
+                .enumerate()
+                .map(|(i, bits)| sample(i as u64 * 1000, *bits, 90))
+                .collect(),
+            words: Vec::new(),
+            words_per_sec: 8.077,
+            audio_usable: false,
+            dense: std::sync::Arc::new(Vec::new()),
+            dense_interval_ms: 5000,
+        }
+    }
+
+    #[test]
+    fn overlap_classification_distinguishes_copy_clip_and_similarity() {
+        // Both timelines almost fully covered and comparable length: full copy.
+        assert_eq!(
+            classify_overlap(99_000, 100_000, 99_000, 100_000, true),
+            RelationKind::SameContent
+        );
+        // The shorter file is almost entirely covered but the source is not: a clip.
+        assert_eq!(
+            classify_overlap(30_000, 30_000, 30_000, 240_000, true),
+            RelationKind::SubClip
+        );
+        // A partial contained clip stays a clip for manual review; weak overlap without
+        // containment evidence is only a similarity.
+        assert_eq!(
+            classify_overlap(18_000, 30_000, 18_000, 240_000, true),
+            RelationKind::SubClip
+        );
+        assert_eq!(
+            classify_overlap(18_000, 30_000, 18_000, 240_000, false),
+            RelationKind::Similar
+        );
+        // Equal length files sharing only half their timeline are similar, not copies
+        // and not one contained in the other.
+        assert_eq!(
+            classify_overlap(60_000, 100_000, 60_000, 100_000, true),
+            RelationKind::Similar
+        );
+        // One side just under 95% must not be promoted to a full copy.
+        assert_eq!(
+            classify_overlap(100_000, 100_000, 94_000, 100_000, true),
+            RelationKind::Similar
+        );
+    }
+
+    #[test]
+    fn three_of_five_matching_frames_is_similarity_not_a_duplicate() {
+        let a = 0xAAAA_AAAA_AAAA_AAAAu64;
+        let b = 0x5555_5555_5555_5555u64;
+        let c = 0x0F0F_0F0F_0F0F_0F0Fu64;
+        let d = 0xF0F0_F0F0_F0F0_F0F0u64;
+        let e = 0x3333_3333_3333_3333u64;
+        let source = visual_input(1, 5_000, &[a, b, c, d, e]);
+        let candidate = visual_input(2, 5_000, &[a, b, c, a, a]);
+        let out = compare(
+            &[source.clone(), candidate],
+            &Config::default(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(out.pairs.len(), 1, "three aligned frames must stay visible");
+        assert_eq!(out.pairs[0].kind, RelationKind::Similar);
+        assert!((out.pairs[0].evidence.visual_score - 0.6).abs() < 1e-6);
+        assert_eq!(
+            out.groups.len(),
+            1,
+            "a Similar group must reach the similar page"
+        );
+        assert_eq!(out.groups[0].kind, RelationKind::Similar);
+    }
+
+    #[test]
+    fn four_of_five_matching_frames_is_a_duplicate() {
+        let a = 0xAAAA_AAAA_AAAA_AAAAu64;
+        let b = 0x5555_5555_5555_5555u64;
+        let c = 0x0F0F_0F0F_0F0F_0F0Fu64;
+        let d = 0xF0F0_F0F0_F0F0_F0F0u64;
+        let e = 0x3333_3333_3333_3333u64;
+        let source = visual_input(1, 5_000, &[a, b, c, d, e]);
+        let candidate = visual_input(2, 5_000, &[a, b, c, d, a]);
+        let out = compare(
+            &[source, candidate],
+            &Config::default(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(out.pairs.len(), 1);
+        assert_eq!(out.pairs[0].kind, RelationKind::Identical);
+        assert!((out.pairs[0].evidence.visual_score - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn two_matching_frames_are_not_enough_for_any_visual_verdict() {
+        let a = 0xAAAA_AAAA_AAAA_AAAAu64;
+        let b = 0x5555_5555_5555_5555u64;
+        let c = 0x0F0F_0F0F_0F0F_0F0Fu64;
+        let d = 0xF0F0_F0F0_F0F0_F0F0u64;
+        let source = visual_input(1, 5_000, &[a, b, c, a, b]);
+        let candidate = visual_input(2, 5_000, &[a, b, a, d, a]);
+        let out = compare(
+            &[source, candidate],
+            &Config::default(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert!(
+            out.pairs.is_empty(),
+            "two matches are below the similarity floor"
+        );
+    }
+
+    #[test]
+    fn visual_pair_stores_the_smaller_file_id_first() {
+        let a = 0xAAAA_AAAA_AAAA_AAAAu64;
+        let b = 0x5555_5555_5555_5555u64;
+        let c = 0x0F0F_0F0F_0F0F_0F0Fu64;
+        let d = 0xF0F0_F0F0_F0F0_F0F0u64;
+        let e = 0x3333_3333_3333_3333u64;
+        // The shorter file has the larger id. The old visual pass stored a=short id,
+        // breaking PairMatch's canonical ordering; clip_id() must still name file 5.
+        let source = visual_input(2, 60_000, &[a, b, c, d, e]);
+        let clip = visual_input(5, 50_000, &[a, b, c, d, e]);
+        let out = compare(&[clip, source], &Config::default(), &CancelToken::new()).unwrap();
+        assert_eq!(out.pairs.len(), 1);
+        let p = &out.pairs[0];
+        assert!(p.a < p.b, "pair must store ids in ascending order");
+        assert_eq!(p.clip_id(), FileId(5));
+    }
+
+    #[test]
+    fn audio_full_copy_is_a_whole_duplicate() {
+        let words: Vec<u32> = (0..1000)
+            .map(|i| (i as u32).wrapping_mul(2_654_435_761) | 0x2000_0000)
+            .collect();
+        let mk = |id: u64, words: Vec<u32>| CompareInput {
+            id: FileId(id),
+            path: PathBuf::from(format!("f{id}.mp4")),
+            duration_ms: 125_000,
+            size: 1000,
+            fps: Some(25.0),
+            samples: Vec::new(),
+            words,
+            words_per_sec: 8.0,
+            audio_usable: true,
+            dense: std::sync::Arc::new(Vec::new()),
+            dense_interval_ms: 5000,
+        };
+        let files = vec![mk(1, words.clone()), mk(2, words)];
+        let out = audio_pairs(&files, &Config::default(), &CancelToken::new(), None).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, RelationKind::SameContent);
+    }
+
+    #[test]
+    fn audio_same_length_partial_overlap_is_similar_not_contained() {
+        let first: Vec<u32> = (0..1000)
+            .map(|i| (i as u32).wrapping_mul(2_654_435_761) | 0x2000_0000)
+            .collect();
+        let second: Vec<u32> = (0..1000)
+            .map(|i| (i as u32).wrapping_mul(1_597_334_677) | 0x2000_0000)
+            .collect();
+        let mut overlap = second.clone();
+        overlap[300..800].copy_from_slice(&first[100..600]);
+        let mk = |id: u64, words: Vec<u32>| CompareInput {
+            id: FileId(id),
+            path: PathBuf::from(format!("f{id}.mp4")),
+            duration_ms: 125_000,
+            size: 1000,
+            fps: Some(25.0),
+            samples: Vec::new(),
+            words,
+            words_per_sec: 8.0,
+            audio_usable: true,
+            dense: std::sync::Arc::new(Vec::new()),
+            dense_interval_ms: 5000,
+        };
+        let files = vec![mk(1, first), mk(2, overlap)];
+        let out = audio_pairs(&files, &Config::default(), &CancelToken::new(), None).unwrap();
+        assert_eq!(
+            out.len(),
+            1,
+            "half of each file agrees; it must be surfaced"
+        );
+        assert_eq!(
+            out[0].kind,
+            RelationKind::Similar,
+            "equal-length files sharing only half their content are similar, not a clip"
+        );
+        let covered: u64 = out[0].clip_segments.iter().map(TimeRange::len_ms).sum();
+        assert!((40_000..=80_000).contains(&covered), "covered {covered} ms");
+    }
+
+    #[test]
+    fn audio_below_containment_floor_is_similarity_not_subclip() {
+        let source: Vec<u32> = (0..1000)
+            .map(|i| (i as u32).wrapping_mul(2_654_435_761) | 0x2000_0000)
+            .collect();
+        let mut clip: Vec<u32> = (0..800)
+            .map(|i| (i as u32).wrapping_mul(1_597_334_677) | 0x2000_0000)
+            .collect();
+        clip[200..380].copy_from_slice(&source[400..580]);
+        let mk = |id: u64, words: Vec<u32>| CompareInput {
+            id: FileId(id),
+            path: PathBuf::from(format!("f{id}.mp4")),
+            duration_ms: u64::try_from(words.len()).unwrap_or(0) * 125,
+            size: 1000,
+            fps: Some(25.0),
+            samples: Vec::new(),
+            words,
+            words_per_sec: 8.0,
+            audio_usable: true,
+            dense: std::sync::Arc::new(Vec::new()),
+            dense_interval_ms: 5000,
+        };
+        let files = vec![mk(1, source), mk(2, clip)];
+        let out = audio_pairs(&files, &Config::default(), &CancelToken::new(), None).unwrap();
+        assert_eq!(out.len(), 1, "the below-40% overlap must not be discarded");
+        assert_eq!(out[0].kind, RelationKind::Similar);
+        assert!((out[0].evidence.audio_score.unwrap_or(0.0) - 1.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn dedup_prefers_audio_overlap_over_visual_similarity() {
+        let make = |kind: RelationKind, flags: AlgorithmFlags, visual: f32, audio: Option<f32>| {
+            PairMatch {
+                a: FileId(1),
+                b: FileId(2),
+                kind,
+                clip_is: Side::B,
+                offset_ms: 0,
+                segments: vec![TimeRange::new(0, 1000)],
+                clip_segments: vec![TimeRange::new(0, 1000)],
+                evidence: MatchEvidence {
+                    visual_score: visual,
+                    audio_score: audio,
+                    ai_score: None,
+                    algorithms: flags,
+                },
+            }
+        };
+        let out = dedup_pairs(vec![
+            make(RelationKind::Similar, AlgorithmFlags::PDQ, 0.6, None),
+            make(
+                RelationKind::SameContent,
+                AlgorithmFlags::AUDIO,
+                0.0,
+                Some(0.94),
+            ),
+        ]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, RelationKind::SameContent);
+        assert!((out[0].evidence.visual_score - 0.6).abs() < 1e-6);
+        assert!((out[0].evidence.audio_score.unwrap_or(0.0) - 0.94).abs() < 1e-6);
+        assert!(out[0].evidence.algorithms.contains(AlgorithmFlags::PDQ));
+        assert!(out[0].evidence.algorithms.contains(AlgorithmFlags::AUDIO));
+    }
+
+    #[test]
+    fn dedup_does_not_let_weak_similarity_inflate_a_duplicate() {
+        let make = |kind: RelationKind, flags: AlgorithmFlags, score: f32| PairMatch {
+            a: FileId(1),
+            b: FileId(2),
+            kind,
+            clip_is: Side::B,
+            offset_ms: 0,
+            segments: vec![TimeRange::new(0, 1000)],
+            clip_segments: vec![TimeRange::new(0, 1000)],
+            evidence: MatchEvidence {
+                visual_score: score,
+                audio_score: None,
+                ai_score: None,
+                algorithms: flags,
+            },
+        };
+        let out = dedup_pairs(vec![
+            make(RelationKind::SameContent, AlgorithmFlags::PDQ, 0.8),
+            make(RelationKind::Similar, AlgorithmFlags::AUDIO, 0.7),
+        ]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, RelationKind::SameContent);
+        assert!(!out[0].evidence.algorithms.contains(AlgorithmFlags::AUDIO));
+        assert!(out[0].evidence.audio_score.is_none());
     }
 
     #[test]

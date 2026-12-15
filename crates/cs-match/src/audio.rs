@@ -161,7 +161,7 @@ pub fn find_shared_audio_with_progress(
                 continue;
             }
             let shared: u32 = segments.iter().map(|s| s.len).sum();
-            if !passes_share_filter(shared, a.words.len(), b.words.len(), cfg) {
+            if !passes_similarity_filter(shared, a.words.len(), b.words.len(), cfg) {
                 continue;
             }
             out.push(TrackMatch {
@@ -304,6 +304,35 @@ pub fn passes_share_filter(
     #[allow(clippy::cast_precision_loss)]
     let shared_secs = shared_words as f32 / cfg.words_per_sec().max(0.01);
     shared_secs >= cfg.long_shared_secs as f32
+}
+
+/// Gate for the wider similarity tier.
+///
+/// Containment keeps the stricter [passes_share_filter] rule; a weaker but still
+/// time-aligned overlap becomes a Similar candidate only when it covers at least
+/// [AudioConfig::similar_min_share] of the shorter track *and* lasts at least
+/// [AudioConfig::similar_min_secs]. Either floor alone is too easy to hit: a ten second
+/// window is a tiny share of a long video, while 20% of a short clip can be under ten
+/// seconds of accidental agreement.
+#[must_use]
+pub fn passes_similarity_filter(
+    shared_words: u32,
+    len_a: usize,
+    len_b: usize,
+    cfg: &AudioConfig,
+) -> bool {
+    if passes_share_filter(shared_words, len_a, len_b, cfg) {
+        return true;
+    }
+    let shorter = len_a.min(len_b);
+    if shorter == 0 {
+        return false;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let share = shared_words as f32 / shorter as f32;
+    #[allow(clippy::cast_precision_loss)]
+    let shared_secs = shared_words as f32 / cfg.words_per_sec().max(0.01);
+    share >= cfg.similar_min_share && shared_secs >= cfg.similar_min_secs as f32
 }
 
 fn compare_pair(
@@ -831,6 +860,51 @@ mod tests {
         let cfg = AudioConfig::default();
         assert!(passes_share_filter(3_000, 100_000, 4_000, &cfg));
         assert!(!passes_share_filter(300, 100_000, 40_000, &cfg));
+    }
+
+    #[test]
+    fn a_below_containment_overlap_survives_as_a_similarity_candidate() {
+        // 180 shared words at 8.077 words/sec is about 22 seconds: the relation is
+        // below the 40% containment floor of an 800 word clip but above both similarity
+        // floors (20% share and 15 seconds). It used to be dropped before compare
+        // could even label it as Similar. The clip is long enough for the candidate
+        // sampler to collect more than four indexed hits in the shared stretch.
+        let cfg = AudioConfig::default();
+        let source = sequence(1, 1000);
+        let mut clip = sequence(2, 800);
+        clip[200..380].copy_from_slice(&source[400..580]);
+        let found = find_shared_audio(&[track(1, &source), track(2, &clip)], &cfg);
+        assert_eq!(found.len(), 1, "the weak overlap must be reported");
+        let m = &found[0];
+        assert!(
+            m.shared_words < 240,
+            "test expects a below-40% overlap, got {}",
+            m.shared_words
+        );
+        assert!(m.share_of_shorter(source.len(), clip.len()) >= cfg.similar_min_share - 1e-4);
+        assert!(!passes_share_filter(
+            m.shared_words,
+            source.len(),
+            clip.len(),
+            &cfg
+        ));
+        assert!(passes_similarity_filter(
+            m.shared_words,
+            source.len(),
+            clip.len(),
+            &cfg
+        ));
+    }
+
+    #[test]
+    fn a_tiny_or_very_short_overlap_is_not_a_similarity_candidate() {
+        let cfg = AudioConfig::default();
+        // One ten-second window in a 600 word clip: above the share floor but below
+        // the 15 second absolute floor.
+        assert!(!passes_similarity_filter(90, 1000, 600, &cfg));
+        // Three minutes shared in a ten hour track: long enough, but far too small a
+        // share to describe the files as related.
+        assert!(!passes_similarity_filter(1500, 290_000, 290_000, &cfg));
     }
 
     #[test]

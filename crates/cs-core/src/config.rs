@@ -164,8 +164,16 @@ pub struct VisualConfig {
     pub pdq_min_quality: u8,
     /// Duration bucket tolerance in percent.
     pub duration_tolerance_pct: u32,
-    /// Fraction of usable samples that must match for R1..R4.
+    /// Fraction of usable samples that must match before any visual relation is
+    /// reported. It is the floor for weak similarity; full duplicates must also
+    /// satisfy [VisualConfig::duplicate_min_matching_samples].
     pub min_matching_samples: f32,
+    /// Fraction of usable samples that must match for a full duplicate verdict.
+    ///
+    /// Five samples at the old floor of 0.6 let three matching frames call two videos
+    /// identical. Three out of five now only reports a review-worthy similarity;
+    /// four out of five or an additional audio/AI pass is required for duplication.
+    pub duplicate_min_matching_samples: f32,
     /// Compare the horizontally mirrored hash as well.
     pub compare_flipped: bool,
     /// Detect and compensate for symmetric black bars.
@@ -190,6 +198,7 @@ impl Default for VisualConfig {
             pdq_min_quality: 50,
             duration_tolerance_pct: 20,
             min_matching_samples: 0.6,
+            duplicate_min_matching_samples: 0.8,
             compare_flipped: true,
             match_black_bars: true,
             border_line_max_luma: 24,
@@ -244,6 +253,13 @@ impl VisualConfig {
                 expected: "0.0..=1.0",
             });
         }
+        if !(0.0..=1.0).contains(&self.duplicate_min_matching_samples) {
+            return Err(CoreError::InvalidConfig {
+                field: "visual.duplicate_min_matching_samples",
+                value: self.duplicate_min_matching_samples.to_string(),
+                expected: "0.0..=1.0",
+            });
+        }
         if !(0.0..=1.0).contains(&self.border_min_picture_share) {
             return Err(CoreError::InvalidConfig {
                 field: "visual.border_min_picture_share",
@@ -291,8 +307,16 @@ pub struct AudioConfig {
     pub edge_block_words: u32,
     /// Bit agreement required when refining edges.
     pub edge_similarity: f32,
-    /// Minimum shared share of the shorter file.
+    /// Minimum shared share of the shorter file for a containment relation.
     pub min_share: f32,
+    /// Lower share of the shorter file that still counts as related audio.
+    ///
+    /// Confirmations below [AudioConfig::min_share] are no longer discarded: with at
+    /// least [AudioConfig::similar_min_secs] of aligned audio they become a Similar
+    /// review candidate instead of a duplicate or a contained clip.
+    pub similar_min_share: f32,
+    /// Minimum absolute shared audio length for a below-min_share relation, in seconds.
+    pub similar_min_secs: u32,
     /// Words present in more than this many files are not searched.
     ///
     /// This is the absolute gate and it dominates the share gate in small libraries:
@@ -335,6 +359,8 @@ impl Default for AudioConfig {
             edge_block_words: 16,
             edge_similarity: 0.8,
             min_share: 0.40,
+            similar_min_share: 0.20,
+            similar_min_secs: 15,
             common_limit: 25,
             long_shared_secs: 300,
             candidate_step: 8,
@@ -384,6 +410,20 @@ impl AudioConfig {
                 field: "audio.min_share",
                 value: self.min_share.to_string(),
                 expected: "0.0..=1.0",
+            });
+        }
+        if !(0.0..=1.0).contains(&self.similar_min_share) {
+            return Err(CoreError::InvalidConfig {
+                field: "audio.similar_min_share",
+                value: self.similar_min_share.to_string(),
+                expected: "0.0..=1.0",
+            });
+        }
+        if self.similar_min_secs == 0 {
+            return Err(CoreError::InvalidConfig {
+                field: "audio.similar_min_secs",
+                value: "0".into(),
+                expected: ">= 1",
             });
         }
         if self.window_words < 8 {
@@ -703,6 +743,7 @@ mod tests {
         assert_eq!(v.pdq_min_quality, 50);
         assert_eq!(v.duration_tolerance_pct, 20);
         assert!((v.min_matching_samples - 0.6).abs() < 1e-6);
+        assert!((v.duplicate_min_matching_samples - 0.8).abs() < 1e-6);
         assert!(v.compare_flipped);
         assert!(v.match_black_bars);
         assert_eq!(v.border_line_max_luma, 24);
@@ -732,6 +773,8 @@ mod tests {
         assert_eq!(a.edge_block_words, 16);
         assert!((a.edge_similarity - 0.8).abs() < 1e-6);
         assert!((a.min_share - 0.40).abs() < 1e-6);
+        assert!((a.similar_min_share - 0.20).abs() < 1e-6);
+        assert_eq!(a.similar_min_secs, 15);
         assert_eq!(a.common_limit, 25);
         assert_eq!(a.long_shared_secs, 300);
         assert_eq!(a.candidate_step, 8);

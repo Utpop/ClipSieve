@@ -36,8 +36,12 @@ pub fn settings_key(cfg: &Config) -> String {
     // v3: audio edge walks bridge brief low-agreement blocks, refined overlaps are
     // merged again, and pairs now carry separate clip-side intervals for every
     // matched stretch instead of a single global offset.
-    hasher.update(b"clipsieve-settings-v3");
+    // v4: full duplicates require both-side coverage and stricter visual evidence;
+    // partial overlaps below min_share are kept as Similar review candidates, so the
+    // visual comparison thresholds and the new similarity floor belong to the key.
+    hasher.update(b"clipsieve-settings-v4");
     hash_match(&mut hasher, &cfg.match_cfg);
+    hash_visual_match(&mut hasher, &cfg.visual);
     hash_audio_match(&mut hasher, &cfg.audio);
     hash_ai_match(&mut hasher, &cfg.ai);
     hasher.finalize().to_hex().to_string()
@@ -55,6 +59,17 @@ fn hash_match(hasher: &mut blake3::Hasher, cfg: &cs_core::MatchConfig) {
     hasher.update(&cfg.chain_min_support.to_bits().to_le_bytes());
 }
 
+fn hash_visual_match(hasher: &mut blake3::Hasher, cfg: &VisualConfig) {
+    hasher.update(&cfg.duration_tolerance_pct.to_le_bytes());
+    hasher.update(&[cfg.pdq_min_quality]);
+    hasher.update(&cfg.min_matching_samples.to_bits().to_le_bytes());
+    hasher.update(&cfg.duplicate_min_matching_samples.to_bits().to_le_bytes());
+    hasher.update(&[
+        u8::from(cfg.compare_flipped),
+        u8::from(cfg.match_black_bars),
+    ]);
+}
+
 fn hash_audio_match(hasher: &mut blake3::Hasher, cfg: &AudioConfig) {
     // The fingerprint parameters are already in the fingerprint key; what belongs here
     // is everything the matcher itself interprets.
@@ -70,6 +85,8 @@ fn hash_audio_match(hasher: &mut blake3::Hasher, cfg: &AudioConfig) {
     hasher.update(&cfg.edge_block_words.to_le_bytes());
     hasher.update(&cfg.edge_similarity.to_bits().to_le_bytes());
     hasher.update(&cfg.min_share.to_bits().to_le_bytes());
+    hasher.update(&cfg.similar_min_share.to_bits().to_le_bytes());
+    hasher.update(&cfg.similar_min_secs.to_le_bytes());
     hasher.update(&cfg.common_limit.to_le_bytes());
     hasher.update(&cfg.long_shared_secs.to_le_bytes());
     hasher.update(&cfg.candidate_step.to_le_bytes());
@@ -229,6 +246,25 @@ mod tests {
             .audio
             .edge_block_words =
             8);
+        key_after!("audio.similar_min_share", |c: &mut Config| c
+            .audio
+            .similar_min_share =
+            0.15);
+        key_after!("audio.similar_min_secs", |c: &mut Config| c
+            .audio
+            .similar_min_secs =
+            20);
+        key_after!("visual.duration_tolerance_pct", |c: &mut Config| c
+            .visual
+            .duration_tolerance_pct =
+            10);
+        key_after!("visual.duplicate_min_matching_samples", |c: &mut Config| {
+            c.visual.duplicate_min_matching_samples = 0.9;
+        });
+        key_after!("visual.min_matching_samples", |c: &mut Config| c
+            .visual
+            .min_matching_samples =
+            0.5);
         key_after!("match.still_max_distance", |c: &mut Config| c
             .match_cfg
             .still_max_distance =

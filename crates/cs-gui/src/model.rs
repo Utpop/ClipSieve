@@ -301,13 +301,19 @@ pub struct GroupView {
     pub source: FileId,
     /// Members, source first.
     pub members: Vec<MemberView>,
-    /// Bytes that deleting every non-source member would free.
+    /// Bytes that deleting every non-source member would free; zero for Similar groups.
     pub reclaimable_bytes: u64,
     /// True when the group header is expanded.
     pub expanded: bool,
 }
 
 impl GroupView {
+    /// True when the group is only a similarity review, not a duplicate set.
+    #[must_use]
+    pub fn is_similar(&self) -> bool {
+        self.display_kind == RelationKind::Similar
+    }
+
     /// Highest evidence score inside the group.
     #[must_use]
     pub fn best_score(&self) -> f32 {
@@ -590,14 +596,20 @@ impl LibraryView {
                         })
                     })
                     .collect();
-            let reclaimable: u64 = members
-                .iter()
-                .filter(|m| m.entry.id != g.source)
-                .map(|m| m.entry.size)
-                .sum();
-            reclaimable_total += reclaimable;
             let member_ids: HashSet<FileId> = members.iter().map(|m| m.entry.id).collect();
             let display_kind = display_kind(g.kind, &member_ids, &pairs);
+            // Similar videos are review leads, not safe deletions. They must not be
+            // presented as reclaimable space anywhere in the window.
+            let reclaimable: u64 = if display_kind == RelationKind::Similar {
+                0
+            } else {
+                members
+                    .iter()
+                    .filter(|m| m.entry.id != g.source)
+                    .map(|m| m.entry.size)
+                    .sum()
+            };
+            reclaimable_total += reclaimable;
             groups.insert(
                 g.id,
                 GroupView {
