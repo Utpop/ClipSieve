@@ -555,34 +555,56 @@ pub fn dual_timeline(
     bottom_color: Color32,
     palette: &Palette,
 ) -> Response {
-    let height = 96.0;
+    // Both tracks use one highlight colour. Blue for the source and brown for the clip
+    // made the widget look like the colours carried some meaning of their own, when the
+    // two tracks are just two views of the same matched range; the row labels already
+    // say which file is which. `bottom_color` is kept in the signature for callers.
+    let highlight = top_color;
+    let _ = bottom_color;
+    let legend_h = 20.0;
+    let height = 96.0 + legend_h;
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(3), palette.surface_raised);
 
+    // A swatch plus one sentence under the tracks is what makes the bar self-explanatory:
+    // a coloured bar alone told the user nothing about whether it marked a difference or
+    // a match.
+    let legend_y = rect.top() + 9.0;
+    painter.rect_filled(
+        Rect::from_min_size(pos2(rect.left() + 6.0, legend_y), vec2(10.0, 10.0)),
+        CornerRadius::same(2),
+        highlight,
+    );
+    painter.text(
+        pos2(rect.left() + 22.0, legend_y + 5.0),
+        Align2::LEFT_CENTER,
+        "高亮 = 两个文件里相同的那一段（上排按源文件时长，下排按片段时长）",
+        FontId::new(10.5, egui::FontFamily::Proportional),
+        palette.text_weak,
+    );
+
     let halves = [
         (
-            rect.top() + 6.0,
+            rect.top() + legend_h + 4.0,
             top_ms.max(1),
             top_segments,
-            top_color,
-            "源",
+            "源文件",
         ),
         (
-            rect.center().y + 6.0,
+            rect.top() + legend_h + 4.0 + 50.0,
             bottom_ms.max(1),
             bottom_segments,
-            bottom_color,
-            "片段",
+            "片段文件",
         ),
     ];
-    for (top, total, segments, color, label) in halves {
+    for (top, total, segments, label) in halves {
         // The right margin is where the last tick label lives: drawn flush at the track
         // end, "4:00" was centred on the edge and half of it fell outside the widget.
         let track = Rect::from_min_max(
-            pos2(rect.left() + 40.0, top),
-            pos2(rect.right() - 18.0, top + 24.0),
+            pos2(rect.left() + 56.0, top),
+            pos2(rect.right() - 18.0, top + 22.0),
         );
         painter.rect_filled(track, CornerRadius::same(2), palette.canvas);
         painter.text(
@@ -590,6 +612,13 @@ pub fn dual_timeline(
             Align2::LEFT_CENTER,
             label,
             FontId::new(11.0, egui::FontFamily::Proportional),
+            palette.text_weak,
+        );
+        painter.text(
+            pos2(rect.right() - 6.0, track.center().y),
+            Align2::RIGHT_CENTER,
+            format_clock(total),
+            FontId::new(10.0, egui::FontFamily::Proportional),
             palette.text_weak,
         );
         for range in segments {
@@ -601,7 +630,7 @@ pub fn dual_timeline(
             painter.rect_filled(
                 Rect::from_min_max(pos2(x0, track.top()), pos2(x1, track.bottom())),
                 CornerRadius::same(2),
-                color,
+                highlight,
             );
         }
         let step_ms: u64 = if total <= 60_000 {

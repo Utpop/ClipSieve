@@ -160,14 +160,6 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
                     .runtime_path
                     .as_ref()
                     .is_some_and(|p| p.is_file());
-            ui.add_enabled_ui(ai_ready, |ui| {
-                ui.checkbox(&mut state.cfg.ai.enabled, "启用 AI 扫描（嵌入通道）")
-                    .on_hover_text(if ai_ready {
-                        "扫描时计算关键帧嵌入；关闭后只做音频与画面指纹，重新开启需要重扫"
-                    } else {
-                        "需要先在设置页下载 ONNX Runtime 和 DINOv2 模型"
-                    });
-            });
             if icons::labeled_button(
                 ui,
                 Icon::Copy,
@@ -180,6 +172,16 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
             {
                 ctx.action = AppAction::StartCompare;
             }
+            // The AI switch sits after the compare button, matching the order of the
+            // workflow buttons rather than splitting 开始扫描 from 开始比对.
+            ui.add_enabled_ui(ai_ready, |ui| {
+                ui.checkbox(&mut state.cfg.ai.enabled, "启用 AI 扫描（嵌入通道）")
+                    .on_hover_text(if ai_ready {
+                        "扫描时计算关键帧嵌入；关闭后只做音频与画面指纹，重新开启需要重扫"
+                    } else {
+                        "需要先在设置页下载 ONNX Runtime 和 DINOv2 模型"
+                    });
+            });
         });
     });
 
@@ -741,7 +743,9 @@ fn pair_card(
                 role_color(MemberRole::Clip),
                 palette,
             );
-            response.on_hover_text("上排为源文件时间轴，下排为片段自身时间轴");
+            response.on_hover_text(
+                "高亮区是匹配到的内容：上排告诉你它在源文件里的位置，下排告诉你它在片段里的位置；两排刻度各按自己的时长，所以位置和长度看起来不同。",
+            );
 
             ui.add_space(6.0);
             // Both halves are given an explicit width. ui.available_width() inside the
@@ -1581,6 +1585,18 @@ mod tests {
                 page.label()
             );
         }
+    }
+
+    #[test]
+    fn the_clip_timeline_explains_its_highlight() {
+        let mut state = sample_state();
+        let text = render_page(Page::Clips, &mut state);
+        assert!(
+            text.contains("高亮 = 两个文件里相同的那一段"),
+            "the timeline legend must explain what the filled bar means: {text}"
+        );
+        assert!(text.contains("源文件"), "top track label: {text}");
+        assert!(text.contains("片段文件"), "bottom track label: {text}");
     }
 
     #[test]
