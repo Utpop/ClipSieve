@@ -580,7 +580,7 @@ pub fn dual_timeline(
     painter.text(
         pos2(rect.left() + 22.0, legend_y + 5.0),
         Align2::LEFT_CENTER,
-        "高亮 = 两个文件里相同的那一段（上排按源文件时长，下排按片段时长）",
+        "蓝色 = 声音对得上的区间（两排按各自文件时长画；断开的白色部分是对不上的）",
         FontId::new(10.5, egui::FontFamily::Proportional),
         palette.text_weak,
     );

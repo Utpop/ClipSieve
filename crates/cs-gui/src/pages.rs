@@ -722,10 +722,13 @@ fn pair_card(
                 return;
             };
 
+            // Adjacent intervals are merged before drawing: two blocks that touch or
+            // overlap leave a hairline gap or a darker seam in the track, which read as
+            // a missing piece of audio when the audio actually matched through.
+            let merged = cs_core::types::merge_ranges(pair.segments.clone());
             // The clip's shared intervals are expressed on the source timeline; on
             // its own timeline the same content starts at offset zero.
-            let clip_segments: Vec<cs_core::TimeRange> = pair
-                .segments
+            let clip_segments: Vec<cs_core::TimeRange> = merged
                 .iter()
                 .map(|s| {
                     let start = s.start_ms.saturating_sub(pair.offset_ms);
@@ -737,14 +740,27 @@ fn pair_card(
                 ui,
                 source.duration_ms,
                 clip.duration_ms,
-                &pair.segments,
+                &merged,
                 &clip_segments,
                 role_color(MemberRole::Source),
                 role_color(MemberRole::Clip),
                 palette,
             );
             response.on_hover_text(
-                "高亮区是匹配到的内容：上排告诉你它在源文件里的位置，下排告诉你它在片段里的位置；两排刻度各按自己的时长，所以位置和长度看起来不同。",
+                "蓝色区间是声音指纹对得上的内容，中间断开的白色区间是对不上的部分。上排按源文件时长画，下排按片段时长画，所以同一段内容在两排的位置和宽度不同。",
+            );
+            // The count and total spell out what the picture shows: several blocks are
+            // genuinely separate matched ranges, not one broken range.
+            let total_ms: u64 = merged.iter().map(cs_core::TimeRange::len_ms).sum();
+            caption(
+                ui,
+                palette,
+                &format!(
+                    "对上的区间共 {} 段，合计 {}；断开的 {} 段是声音对不上的部分。",
+                    merged.len(),
+                    format_clock(total_ms),
+                    merged.len().saturating_sub(1)
+                ),
             );
 
             ui.add_space(6.0);
@@ -1592,8 +1608,12 @@ mod tests {
         let mut state = sample_state();
         let text = render_page(Page::Clips, &mut state);
         assert!(
-            text.contains("高亮 = 两个文件里相同的那一段"),
+            text.contains("蓝色 = 声音对得上的区间"),
             "the timeline legend must explain what the filled bar means: {text}"
+        );
+        assert!(
+            text.contains("断开的"),
+            "the caption must explain the gaps: {text}"
         );
         assert!(text.contains("源文件"), "top track label: {text}");
         assert!(text.contains("片段文件"), "bottom track label: {text}");
