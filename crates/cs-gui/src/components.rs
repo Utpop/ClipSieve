@@ -688,6 +688,32 @@ pub fn progress_bar(ui: &mut Ui, ratio: f32, palette: &Palette, tint: Color32) {
     }
 }
 
+/// Rounded, thicker bar that visualises a group's duplicate or similarity degree.
+///
+/// The task and status bars keep their thin [progress_bar]; a review card needs a
+/// figure that reads at a glance, so the track is taller and outlined.
+pub fn degree_bar(ui: &mut Ui, ratio: f32, palette: &Palette, tint: Color32) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 10.0), Sense::hover());
+    let radius = CornerRadius::same(5);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, palette.surface_raised);
+    let fraction = ratio.clamp(0.0, 1.0);
+    let filled = Rect::from_min_max(
+        rect.min,
+        pos2(rect.left() + rect.width() * fraction, rect.bottom()),
+    );
+    if filled.width() > 0.5 {
+        painter.rect_filled(filled, radius, tint);
+    }
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, palette.border),
+        egui::StrokeKind::Inside,
+    );
+}
+
 /// Placeholder shown when a page has nothing to list.
 pub fn empty_state(ui: &mut Ui, palette: &Palette, icon: Icon, title: &str, hint: &str) {
     ui.add_space(48.0);
@@ -1293,6 +1319,34 @@ mod tests {
         assert_eq!(
             score_text(RelationKind::SameContent, 0.9432),
             "重复度 94.3%"
+        );
+    }
+
+    #[test]
+    fn degree_bar_fills_proportionally_to_the_ratio() {
+        let ctx = egui::Context::default();
+        crate::theme::install_style(&ctx);
+        let palette = Palette::light();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(200.0);
+            degree_bar(ui, 0.25, &palette, theme::SUCCESS);
+        });
+        output.textures_delta.clear();
+        let mut track_width = 0.0f32;
+        let mut filled_width = 0.0f32;
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Rect(shape) = &clipped.shape {
+                if shape.fill == theme::SUCCESS {
+                    filled_width = shape.rect.width();
+                } else if shape.fill == palette.surface_raised {
+                    track_width = shape.rect.width();
+                }
+            }
+        }
+        assert!(track_width > 100.0, "track was not drawn: {track_width}");
+        assert!(
+            (filled_width - track_width * 0.25).abs() < 1.0,
+            "a 25% degree should fill a quarter of {track_width}, got {filled_width}"
         );
     }
 

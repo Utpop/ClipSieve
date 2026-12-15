@@ -320,6 +320,30 @@ impl GroupView {
         self.members.iter().map(|m| m.score).fold(0.0_f32, f32::max)
     }
 
+    /// Overall match degree shown on the duplicate and similar pages.
+    ///
+    /// It is the mean evidence score of the non-source members against the source,
+    /// not the single strongest pair: a three-file group where one member only
+    /// reaches 80% must not advertise the other member's 99% as the group degree.
+    /// Source members carry no self-pair score and are skipped. If no member score
+    /// is available the best score is the fallback.
+    #[must_use]
+    pub fn degree(&self) -> f32 {
+        let mut sum = 0.0f32;
+        let mut count = 0usize;
+        for member in &self.members {
+            if member.role != MemberRole::Source && member.score > 0.0 {
+                sum += member.score.clamp(0.0, 1.0);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            self.best_score().clamp(0.0, 1.0)
+        } else {
+            (sum / count as f32).clamp(0.0, 1.0)
+        }
+    }
+
     /// Total shared length with the source, over all members.
     #[must_use]
     pub fn shared_ms(&self) -> u64 {
@@ -840,8 +864,8 @@ impl LibraryView {
                 bd.cmp(&ad).then(a.id.cmp(&b.id))
             }),
             SortKey::Similarity => out.sort_by(|a, b| {
-                b.best_score()
-                    .partial_cmp(&a.best_score())
+                b.degree()
+                    .partial_cmp(&a.degree())
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then(a.id.cmp(&b.id))
             }),
@@ -1173,6 +1197,31 @@ mod tests {
             ai_score: None,
             algorithms: cs_core::AlgorithmFlags::PDQ,
         }
+    }
+
+    #[test]
+    fn group_degree_is_the_average_of_non_source_members() {
+        let mut source = member(1, 600, MemberRole::Source);
+        source.score = 0.0;
+        let mut strong = member(2, 600, MemberRole::Copy);
+        strong.score = 0.96;
+        let mut weaker = member(3, 590, MemberRole::Copy);
+        weaker.score = 0.84;
+        let group = GroupView {
+            id: 1,
+            kind: RelationKind::SameContent,
+            display_kind: RelationKind::SameContent,
+            source: FileId(1),
+            members: vec![source, strong, weaker],
+            reclaimable_bytes: 0,
+            expanded: true,
+        };
+        assert!((group.best_score() - 0.96).abs() < 1e-6);
+        assert!(
+            (group.degree() - 0.90).abs() < 1e-5,
+            "degree should show the average 90%, got {}",
+            group.degree()
+        );
     }
 
     #[test]

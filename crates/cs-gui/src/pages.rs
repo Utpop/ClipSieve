@@ -6,20 +6,20 @@
 
 use std::path::PathBuf;
 
-use cs_core::MemberRole;
+use cs_core::{MemberRole, RelationKind};
 use cs_pipeline::ComponentKind;
 use egui::{vec2, Align, Layout, RichText, Stroke, Ui};
 
 use crate::app::{AppAction, UiContext};
 use crate::components::{
-    self, badge, caption, caption_width, card, dual_timeline, empty_state, file_row, file_tile,
-    kind_color, kind_label, page_header, page_header_with, progress_bar, role_color, section_title,
-    tile_grid,
+    self, badge, caption, caption_width, card, degree_bar, dual_timeline, empty_state, file_row,
+    file_tile, kind_color, kind_label, page_header, page_header_with, progress_bar, role_color,
+    section_title, tile_grid,
 };
 use crate::icons::{self, Icon};
 use crate::model::{
-    format_bytes, format_clock, format_clock_precise, format_percent, shorten_path, ClipTab,
-    GroupView, Page, PairView, SortKey, ViewMode,
+    format_bytes, format_clock, format_percent, shorten_path, ClipTab, GroupView, Page, PairView,
+    SortKey, ViewMode,
 };
 use crate::state::{AppState, TaskKind};
 use crate::theme::{self, Palette, RADIUS};
@@ -344,8 +344,14 @@ fn short_duration(d: std::time::Duration) -> String {
 /// Duplicate and similar pages: groups with expandable members.
 fn groups(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &Palette) {
     let subtitle = match state.page {
-        Page::Duplicates => format!("{} 组整段重复", state.library.count_for(state.page)),
-        _ => format!("{} 组相似视频", state.library.count_for(state.page)),
+        Page::Duplicates => format!(
+            "{} 组整段重复 · 重复程度越高，内容越接近",
+            state.library.count_for(state.page)
+        ),
+        _ => format!(
+            "{} 组相似视频 · 仅供人工审查，不能当作副本删除",
+            state.library.count_for(state.page)
+        ),
     };
     page_header(ui, palette, state.page.label(), &subtitle);
     // The search field, the view switch and the sort menu belong on every page that
@@ -408,7 +414,21 @@ fn groups(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &
     }
 }
 
-/// One group card with a header and its members.
+/// Plain-language verdict for a duplicate group.
+fn duplicate_review_message(kind: RelationKind, count: usize) -> String {
+    match kind {
+        RelationKind::Identical => format!("这 {count} 个视频内容完全相同，保留 1 个即可。"),
+        RelationKind::Flipped => {
+            format!("这 {count} 个视频内容一致，其中包含镜像副本，可只保留源文件。")
+        }
+        RelationKind::Cropped => {
+            format!("这 {count} 个视频内容一致，其中包含裁剪副本，可只保留源文件。")
+        }
+        _ => format!("这 {count} 个视频内容基本一致（可能重新编码过），可只保留源文件。"),
+    }
+}
+
+/// One group card: verdict and degree first, member files second.
 fn group_card(
     ui: &mut Ui,
     ctx: &mut UiContext<'_>,
@@ -423,6 +443,26 @@ fn group_card(
         .is_none_or(|g| g.expanded);
     let view = state.view;
     let similar_group = group.is_similar();
+    let degree = group.degree();
+    let (degree_label, degree_color) = if similar_group {
+        ("相似程度", theme::WARN)
+    } else {
+        ("重复程度", theme::SUCCESS)
+    };
+    let verdict = if similar_group {
+        "只有部分内容对得上，请逐个人工审查，不要批量删除。".to_owned()
+    } else {
+        duplicate_review_message(group.display_kind, group.members.len())
+    };
+    let summary = if similar_group {
+        format!("{} 个视频 · 内容相似，未判定为重复", group.members.len())
+    } else {
+        format!(
+            "{} 个视频 · 可释放 {}",
+            group.members.len(),
+            format_bytes(group.reclaimable_bytes)
+        )
+    };
 
     egui::Frame::new()
         .fill(palette.canvas)
@@ -441,59 +481,56 @@ fn group_card(
                         g.expanded = !g.expanded;
                     }
                 }
-                ui.label(
-                    RichText::new(format!("组 {}", group.id))
-                        .text_style(egui::TextStyle::Body)
-                        .color(palette.text)
-                        .strong(),
-                );
                 badge(
                     ui,
                     kind_label(group.display_kind),
                     kind_color(group.display_kind, palette),
                     true,
                 );
-                let score = group.best_score();
-                if score > 0.0 {
-                    caption(
-                        ui,
-                        palette,
-                        &components::score_text(group.display_kind, score),
-                    );
-                }
-                let summary = if similar_group {
-                    format!("{} 个成员 · 内容相似，未判定为重复", group.members.len())
-                } else {
-                    format!(
-                        "{} 个成员 · 可释放 {}",
-                        group.members.len(),
-                        format_bytes(group.reclaimable_bytes)
-                    )
-                };
-                ui.label(
-                    RichText::new(summary)
-                        .text_style(icons::TextStyleName::Caption.font())
-                        .color(palette.text_weak),
-                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    caption(ui, palette, &summary);
+                });
             });
-            header.response.on_hover_text("点击箭头展开或折叠该组");
+            header.response.on_hover_text("点击箭头展开或折叠视频列表");
+
+            // The degree is always visible, collapsed or not: it is the first thing
+            // a reviewer needs, before any file name or technical score.
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(degree_label)
+                        .text_style(egui::TextStyle::Body)
+                        .color(palette.text)
+                        .strong(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format_percent(degree))
+                            .font(egui::FontId::new(20.0, egui::FontFamily::Proportional))
+                            .color(degree_color)
+                            .strong(),
+                    );
+                });
+            });
+            ui.add_space(2.0);
+            degree_bar(ui, degree, palette, degree_color);
+            ui.add_space(5.0);
+            caption(ui, palette, &verdict);
 
             if !expanded {
                 return;
             }
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             if view == ViewMode::Thumbnails {
-                // The members are cloned out of the projection before drawing: the
-                // grid closure needs the state borrowed immutably while the image
-                // cache is borrowed mutably, and splitting the borrow by cloning one
-                // already-owned list is the cheapest way to keep both.
                 let members = group.members.clone();
                 let mut action: Option<AppAction> = None;
                 tile_grid(ui, members, |ui, member| {
-                    let score = if member.role == MemberRole::Source {
+                    let score = if member.role == MemberRole::Source || member.score <= 0.0 {
                         String::new()
+                    } else if similar_group {
+                        format!("相似 {}", format_percent(member.score))
                     } else {
-                        format_percent(member.score)
+                        format!("重复 {}", format_percent(member.score))
                     };
                     let trailing_w = if score.is_empty() {
                         0.0
@@ -541,30 +578,23 @@ fn group_card(
                     let selected = state.selection.contains(&member.entry.id);
                     let entry = member.entry.clone();
                     let role = member.role;
-                    // The trailing column is assembled as one string and measured before
-                    // the row is drawn, because the row truncates the name into whatever
-                    // width is left. Drawn as three separate right-to-left labels it read
-                    // backwards and could not be measured, which is what let a long name
-                    // run underneath it.
-                    let mut trailing = String::new();
-                    if role != MemberRole::Source {
-                        trailing.push_str(&format_percent(member.score));
-                        if !similar_group {
-                            if let Some(offset) = member.offset_ms {
-                                trailing.push_str(" · @");
-                                trailing.push_str(&format_clock_precise(offset));
-                            }
-                            // The shared length is what actually tells the user how much of
-                            // the clip matched: a 90 s excerpt with 89 s shared is a copy, a
-                            // 90 s excerpt with 20 s shared is two files that overlap briefly.
-                            if let Some(shared) =
-                                member.shared.iter().map(cs_core::TimeRange::len_ms).max()
-                            {
-                                trailing.push_str(" · 共享 ");
-                                trailing.push_str(&format_clock(shared));
-                            }
-                        }
-                    }
+                    // One compact trailing label: the per-member degree against the
+                    // source. Offsets, shared-length clocks and the group numeral were
+                    // removed from this page because they repeated the headline or
+                    // described a clip timeline that duplicate review does not use.
+                    let trailing = if role != MemberRole::Source && member.score > 0.0 {
+                        format!(
+                            "{} {}",
+                            if similar_group {
+                                "相似程度"
+                            } else {
+                                "重复程度"
+                            },
+                            format_percent(member.score)
+                        )
+                    } else {
+                        String::new()
+                    };
                     let trailing_w = if trailing.is_empty() {
                         0.0
                     } else {
@@ -614,17 +644,8 @@ fn group_card(
                 }
             }
 
-            ui.add_space(4.0);
-            if similar_group {
-                // No bulk delete and no reclaimable figure: a similarity is not proof
-                // that any file is redundant. Deletion stays available per file and
-                // still asks for confirmation.
-                caption(
-                    ui,
-                    palette,
-                    "内容相似，未达到重复标准。请逐个人工审查，不要批量删除。",
-                );
-            } else {
+            if !similar_group {
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if icons::labeled_button(
                         ui,
@@ -1845,7 +1866,7 @@ mod tests {
             "similar group must ask for manual review: {text}"
         );
         assert!(
-            text.contains("相似度"),
+            text.contains("相似程度"),
             "similar page uses similarity wording: {text}"
         );
         assert!(
@@ -2113,6 +2134,85 @@ mod tests {
         assert!(
             !text.contains("unique-needle"),
             "the toolbar must not draw a search field: {text}"
+        );
+    }
+
+    #[test]
+    fn duplicate_cards_lead_with_plain_verdict_and_degree() {
+        let mut state = sample_state();
+        let text = render_page(Page::Duplicates, &mut state);
+        assert!(text.contains("重复程度"), "degree label missing: {text}");
+        assert!(text.contains("95.0%"), "group degree missing: {text}");
+        assert!(
+            text.contains("这 3 个视频内容基本一致"),
+            "plain-language verdict missing: {text}"
+        );
+        assert!(
+            text.contains("可只保留源文件"),
+            "verdict must say what to keep: {text}"
+        );
+        assert!(
+            text.contains("3 个视频 · 可释放"),
+            "member count and reclaimable size belong in the summary: {text}"
+        );
+        // The duplicate page no longer repeats technical clip metadata or a group
+        // numeral; the degree and verdict carry the decision.
+        assert!(
+            !text.contains("偏移"),
+            "offset clutter should be gone: {text}"
+        );
+        assert!(
+            !text.contains("共享 "),
+            "shared-clock clutter should be gone: {text}"
+        );
+        assert!(
+            !text.contains("组 1"),
+            "group numeral should be gone: {text}"
+        );
+    }
+
+    #[test]
+    fn duplicate_degree_bar_fills_to_the_displayed_percentage() {
+        let mut state = sample_state();
+        state.page = Page::Duplicates;
+        let ctx = egui::Context::default();
+        crate::theme::install_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let engine = crate::engine::Engine::start(Config::default());
+        let palette = Palette::light();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(900.0);
+            let mut ctx_action = UiContext {
+                ctx: &ctx,
+                engine: &engine,
+                action: AppAction::None,
+            };
+            show(ui, &mut ctx_action, &mut state, &palette);
+        });
+        output.textures_delta.clear();
+        let mut fill: Option<egui::Rect> = None;
+        let mut track: Option<egui::Rect> = None;
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Rect(rect) = &clipped.shape {
+                if rect.fill == theme::SUCCESS && rect.rect.width() > 50.0 {
+                    fill = Some(rect.rect);
+                }
+                if rect.fill == palette.surface_raised
+                    && rect.rect.height() > 8.0
+                    && track.is_none_or(|t| rect.rect.width() > t.width())
+                {
+                    track = Some(rect.rect);
+                }
+            }
+        }
+        let fill = fill.expect("the green degree fill is drawn");
+        let track = track
+            .filter(|t| (t.height() - fill.height()).abs() < 0.1 && t.width() >= fill.width())
+            .expect("a track of the same height must back the fill");
+        let ratio = fill.width() / track.width();
+        assert!(
+            (ratio - 0.95).abs() < 0.02,
+            "degree bar should fill about 95% of the track, got {ratio}"
         );
     }
 
