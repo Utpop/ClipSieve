@@ -12,8 +12,8 @@ pub mod error;
 pub mod verify;
 
 pub use audio::{
-    bit_similarity, find_shared_audio, passes_share_filter, segments_to_ranges, Segment, Track,
-    TrackMatch,
+    bit_similarity, find_shared_audio, find_shared_audio_with_progress, passes_share_filter,
+    segments_to_ranges, Segment, Track, TrackMatch,
 };
 pub use cluster::{clip_side, cluster, ClusterConfig, FileFacts};
 pub use error::MatchError;

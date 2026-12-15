@@ -110,6 +110,23 @@ pub fn compare_with_confirm(
     cancel: &CancelToken,
     on_stage: Option<&dyn Fn(Stage)>,
 ) -> Result<CompareOutput, PipelineError> {
+    compare_with_progress(files, cfg, tools, cancel, on_stage, None)
+}
+
+/// Like [compare_with_confirm], also reporting work progress inside each stage.
+///
+/// The callback receives (stage, done, total) where done and total count the units
+/// of that stage: candidate pairs for visual/audio/embedding matching, pairs for
+/// burst confirmation and one step for grouping. Every stage starts its own count
+/// from zero instead of inheriting the file count from the loading stage.
+pub fn compare_with_progress(
+    files: &[CompareInput],
+    cfg: &Config,
+    tools: Option<&cs_media::MediaTools>,
+    cancel: &CancelToken,
+    on_stage: Option<&dyn Fn(Stage)>,
+    on_progress: Option<&dyn Fn(Stage, u64, u64)>,
+) -> Result<CompareOutput, PipelineError> {
     if files.len() < 2 {
         return Ok(CompareOutput::default());
     }
@@ -125,78 +142,97 @@ pub fn compare_with_confirm(
         .collect();
     let by_id: HashMap<FileId, &CompareInput> = files.iter().map(|f| (f.id, f)).collect();
 
-    for cand in duration_pairs(&timed, cfg.visual.duration_tolerance_pct) {
-        cancel.check().map_err(|_| PipelineError::Cancelled)?;
-        let (Some(a), Some(b)) = (by_id.get(&cand.short), by_id.get(&cand.long)) else {
-            continue;
-        };
-        let min_share = cfg.visual.min_matching_samples;
-        // PDQ distances below a quarter of the bit count are the usual tolerance for a
-        // re-encode; above it, unrelated frames start to collide.
-        let max_dist = PDQ_MATCH_DISTANCE;
-        let counts = cs_fingerprint::count_matches(
-            &a.samples,
-            &b.samples,
-            cfg.visual.pdq_min_quality,
-            max_dist,
-            cfg.visual.compare_flipped,
-            cfg.visual.match_black_bars,
-        );
-        if !counts.passes(min_share) {
-            continue;
+    let visual_candidates = duration_pairs(&timed, cfg.visual.duration_tolerance_pct);
+    if !visual_candidates.is_empty() {
+        if let Some(sink) = on_stage {
+            sink(Stage::VisualMatch);
         }
-        let kind = if counts.flipped > counts.normal && counts.flipped >= counts.cropped {
-            RelationKind::Flipped
-        } else if counts.cropped > counts.normal {
-            RelationKind::Cropped
-        } else if a.duration_ms == b.duration_ms {
-            RelationKind::Identical
-        } else {
-            RelationKind::SameContent
-        };
-        let mut flags = AlgorithmFlags::PDQ;
-        if kind == RelationKind::Flipped {
-            flags = flags.with(AlgorithmFlags::GRAY);
+        let visual_total = u64::try_from(visual_candidates.len()).unwrap_or(0).max(1);
+        let mut last_bucket = u64::MAX;
+        for (step, cand) in visual_candidates.into_iter().enumerate() {
+            if let Some(sink) = on_progress {
+                let done = u64::try_from(step).unwrap_or(0);
+                let bucket = done * 100 / visual_total;
+                if bucket != last_bucket {
+                    last_bucket = bucket;
+                    sink(Stage::VisualMatch, done, visual_total);
+                }
+            }
+            cancel.check().map_err(|_| PipelineError::Cancelled)?;
+            let (Some(a), Some(b)) = (by_id.get(&cand.short), by_id.get(&cand.long)) else {
+                continue;
+            };
+            let min_share = cfg.visual.min_matching_samples;
+            // PDQ distances below a quarter of the bit count are the usual tolerance for a
+            // re-encode; above it, unrelated frames start to collide.
+            let max_dist = PDQ_MATCH_DISTANCE;
+            let counts = cs_fingerprint::count_matches(
+                &a.samples,
+                &b.samples,
+                cfg.visual.pdq_min_quality,
+                max_dist,
+                cfg.visual.compare_flipped,
+                cfg.visual.match_black_bars,
+            );
+            if !counts.passes(min_share) {
+                continue;
+            }
+            let kind = if counts.flipped > counts.normal && counts.flipped >= counts.cropped {
+                RelationKind::Flipped
+            } else if counts.cropped > counts.normal {
+                RelationKind::Cropped
+            } else if a.duration_ms == b.duration_ms {
+                RelationKind::Identical
+            } else {
+                RelationKind::SameContent
+            };
+            let mut flags = AlgorithmFlags::PDQ;
+            if kind == RelationKind::Flipped {
+                flags = flags.with(AlgorithmFlags::GRAY);
+            }
+            let shared = TimeRange::new(0, b.duration_ms.min(a.duration_ms));
+            pairs.push(PairMatch {
+                a: a.id,
+                b: b.id,
+                kind,
+                clip_is: cs_match::clip_side(a.duration_ms, b.duration_ms),
+                offset_ms: 0,
+                segments: vec![shared],
+                // Visual pairs always start both files at zero, so the clip timeline is
+                // the same interval as the source timeline.
+                clip_segments: vec![shared],
+                evidence: MatchEvidence {
+                    visual_score: counts.share(),
+                    audio_score: None,
+                    ai_score: None,
+                    algorithms: flags,
+                },
+            });
         }
-        let shared = TimeRange::new(0, b.duration_ms.min(a.duration_ms));
-        pairs.push(PairMatch {
-            a: a.id,
-            b: b.id,
-            kind,
-            clip_is: cs_match::clip_side(a.duration_ms, b.duration_ms),
-            offset_ms: 0,
-            segments: vec![shared],
-            // Visual pairs always start both files at zero, so the clip timeline is
-            // the same interval as the source timeline.
-            clip_segments: vec![shared],
-            evidence: MatchEvidence {
-                visual_score: counts.share(),
-                audio_score: None,
-                ai_score: None,
-                algorithms: flags,
-            },
-        });
+        if let Some(sink) = on_progress {
+            sink(Stage::VisualMatch, visual_total, visual_total);
+        }
     }
 
     // Stage two: shared audio, which also catches re-edits the visual pass misses.
     if let Some(sink) = on_stage {
         sink(Stage::AudioMatch);
     }
-    pairs.extend(audio_pairs(files, cfg, cancel)?);
+    pairs.extend(audio_pairs(files, cfg, cancel, on_progress)?);
 
     // Stage three: dense embeddings, the only pass that finds a short excerpt of a
     // long recording that has been re-encoded or stripped of its audio.
     if let Some(sink) = on_stage {
         sink(Stage::AiMatch);
     }
-    pairs.extend(ai_pairs(files, cfg, cancel)?);
+    pairs.extend(ai_pairs(files, cfg, cancel, on_progress)?);
 
     pairs = dedup_pairs(pairs);
     if let Some(tools) = tools {
         if let Some(sink) = on_stage {
             sink(Stage::VisualVerify);
         }
-        confirm_pairs(tools, files, &mut pairs, cfg, cancel)?;
+        confirm_pairs(tools, files, &mut pairs, cfg, cancel, on_progress)?;
     }
     info!(pairs = pairs.len(), "comparison finished");
 
@@ -208,7 +244,13 @@ pub fn compare_with_confirm(
     if let Some(sink) = on_stage {
         sink(Stage::Grouping);
     }
+    if let Some(sink) = on_progress {
+        sink(Stage::Grouping, 0, 1);
+    }
     let groups = cs_match::cluster(&pairs, &facts, &cluster_cfg);
+    if let Some(sink) = on_progress {
+        sink(Stage::Grouping, 1, 1);
+    }
     Ok(CompareOutput { pairs, groups })
 }
 
@@ -216,9 +258,14 @@ fn audio_pairs(
     files: &[CompareInput],
     cfg: &Config,
     cancel: &CancelToken,
+    on_progress: Option<&dyn Fn(Stage, u64, u64)>,
 ) -> Result<Vec<PairMatch>, PipelineError> {
     let usable: Vec<&CompareInput> = files.iter().filter(|f| f.audio_usable).collect();
     if usable.len() < 2 {
+        if let Some(sink) = on_progress {
+            sink(Stage::AudioMatch, 0, 1);
+            sink(Stage::AudioMatch, 1, 1);
+        }
         return Ok(Vec::new());
     }
     let tracks: Vec<Track<'_>> = usable
@@ -229,7 +276,19 @@ fn audio_pairs(
         })
         .collect();
     let audio_cfg: AudioConfig = cfg.audio.clone();
-    let matches = cs_match::find_shared_audio(&tracks, &audio_cfg);
+    let mut last_bucket = u64::MAX;
+    let mut report = |done: usize, total: usize| {
+        if let Some(sink) = on_progress {
+            let total64 = u64::try_from(total.max(1)).unwrap_or(1);
+            let done64 = u64::try_from(done).unwrap_or(0).min(total64);
+            let bucket = done64 * 100 / total64;
+            if bucket != last_bucket || done64 == total64 {
+                last_bucket = bucket;
+                sink(Stage::AudioMatch, done64, total64);
+            }
+        }
+    };
+    let matches = cs_match::find_shared_audio_with_progress(&tracks, &audio_cfg, &mut report);
     let by_id: HashMap<FileId, &CompareInput> = files.iter().map(|f| (f.id, f)).collect();
     let mut out = Vec::with_capacity(matches.len());
     for m in matches {
@@ -317,12 +376,21 @@ fn ai_pairs(
     files: &[CompareInput],
     cfg: &Config,
     cancel: &CancelToken,
+    on_progress: Option<&dyn Fn(Stage, u64, u64)>,
 ) -> Result<Vec<PairMatch>, PipelineError> {
     if !cfg.ai.enabled {
+        if let Some(sink) = on_progress {
+            sink(Stage::AiMatch, 0, 1);
+            sink(Stage::AiMatch, 1, 1);
+        }
         return Ok(Vec::new());
     }
     let with_dense: Vec<&CompareInput> = files.iter().filter(|f| !f.dense.is_empty()).collect();
     if with_dense.len() < 2 {
+        if let Some(sink) = on_progress {
+            sink(Stage::AiMatch, 0, 1);
+            sink(Stage::AiMatch, 1, 1);
+        }
         return Ok(Vec::new());
     }
     let timed: Vec<TimedFile> = with_dense
@@ -356,8 +424,18 @@ fn ai_pairs(
         tolerance_grid_steps: cfg.ai.tolerance_grid_steps,
     };
     let by_id: HashMap<FileId, &CompareInput> = with_dense.iter().map(|f| (f.id, *f)).collect();
+    let total = u64::try_from(candidates.len()).unwrap_or(0).max(1);
+    let mut last_bucket = u64::MAX;
     let mut out = Vec::new();
-    for cand in candidates {
+    for (step, cand) in candidates.into_iter().enumerate() {
+        if let Some(sink) = on_progress {
+            let done = u64::try_from(step).unwrap_or(0).min(total);
+            let bucket = done * 100 / total;
+            if bucket != last_bucket {
+                last_bucket = bucket;
+                sink(Stage::AiMatch, done, total);
+            }
+        }
         cancel.check().map_err(|_| PipelineError::Cancelled)?;
         let (Some(short), Some(long)) = (by_id.get(&cand.short), by_id.get(&cand.long)) else {
             continue;
@@ -429,6 +507,9 @@ fn ai_pairs(
             },
         });
     }
+    if let Some(sink) = on_progress {
+        sink(Stage::AiMatch, total, total);
+    }
     Ok(out)
 }
 
@@ -448,10 +529,21 @@ fn confirm_pairs(
     pairs: &mut Vec<PairMatch>,
     cfg: &Config,
     cancel: &CancelToken,
+    on_progress: Option<&dyn Fn(Stage, u64, u64)>,
 ) -> Result<(), PipelineError> {
     let by_id: HashMap<FileId, &CompareInput> = files.iter().map(|f| (f.id, f)).collect();
+    let total = u64::try_from(pairs.len()).unwrap_or(0).max(1);
+    let mut last_bucket = u64::MAX;
     let mut kept: Vec<PairMatch> = Vec::with_capacity(pairs.len());
-    for p in pairs.drain(..) {
+    for (step, p) in pairs.drain(..).enumerate() {
+        if let Some(sink) = on_progress {
+            let done = u64::try_from(step).unwrap_or(0).min(total);
+            let bucket = done * 100 / total;
+            if bucket != last_bucket {
+                last_bucket = bucket;
+                sink(Stage::VisualVerify, done, total);
+            }
+        }
         let audio_backed = p.evidence.algorithms.contains(AlgorithmFlags::AUDIO)
             || p.evidence.algorithms.contains(AlgorithmFlags::AI);
         if audio_backed || p.evidence.algorithms.contains(AlgorithmFlags::GRAY) {
@@ -506,6 +598,9 @@ fn confirm_pairs(
         }
     }
     *pairs = kept;
+    if let Some(sink) = on_progress {
+        sink(Stage::VisualVerify, total, total);
+    }
     Ok(())
 }
 
@@ -643,7 +738,7 @@ mod tests {
             dense_interval_ms: 5000,
         };
         let files = vec![mk(1, source_words), mk(2, clip_words)];
-        let out = audio_pairs(&files, &Config::default(), &CancelToken::new()).unwrap();
+        let out = audio_pairs(&files, &Config::default(), &CancelToken::new(), None).unwrap();
         assert_eq!(out.len(), 1, "the excerpt should be found: {out:?}");
         let p = &out[0];
         assert_eq!(p.kind, RelationKind::SubClip);
@@ -713,9 +808,59 @@ mod tests {
     }
 
     #[test]
+    fn compare_reports_in_stage_progress() {
+        let source_words: Vec<u32> = (0..1000)
+            .map(|i| (i as u32).wrapping_mul(2_654_435_761) | 0x2000_0000)
+            .collect();
+        let clip_words = source_words[200..500].to_vec();
+        let mk = |id: u64, words: Vec<u32>| CompareInput {
+            id: FileId(id),
+            path: PathBuf::from(format!("f{id}.mp4")),
+            duration_ms: u64::try_from(words.len()).unwrap_or(0) * 1000 / 8,
+            size: 1000,
+            fps: Some(25.0),
+            samples: Vec::new(),
+            words,
+            words_per_sec: 8.0,
+            audio_usable: true,
+            dense: std::sync::Arc::new(Vec::new()),
+            dense_interval_ms: 5000,
+        };
+        let files = vec![mk(1, source_words), mk(2, clip_words)];
+        let seen = std::cell::RefCell::new(Vec::new());
+        let report = |stage: Stage, done: u64, total: u64| {
+            seen.borrow_mut().push((stage, done, total));
+        };
+        let out = compare_with_progress(
+            &files,
+            &Config::default(),
+            None,
+            &CancelToken::new(),
+            None,
+            Some(&report),
+        )
+        .unwrap();
+        assert!(!out.pairs.is_empty());
+        let events = seen.into_inner();
+        for stage in [Stage::AudioMatch, Stage::AiMatch, Stage::Grouping] {
+            let mut points: Vec<(u64, u64)> = events
+                .iter()
+                .filter(|(s, _, _)| *s == stage)
+                .map(|(_, d, t)| (*d, *t))
+                .collect();
+            assert!(!points.is_empty(), "no progress reported for {stage:?}");
+            let total = points[0].1;
+            assert!(points.iter().all(|(_, t)| *t == total));
+            assert_eq!(points.remove(0).0, 0, "{stage:?} should start at zero");
+            let last = events.iter().rev().find(|(s, _, _)| *s == stage).unwrap();
+            assert_eq!(last.1, last.2, "{stage:?} should end at 100%");
+        }
+    }
+
+    #[test]
     fn ai_pass_is_skipped_when_disabled() {
         let files = vec![input(1, 60_000, 1), input(2, 30_000, 2)];
-        let out = ai_pairs(&files, &Config::default(), &CancelToken::new()).unwrap();
+        let out = ai_pairs(&files, &Config::default(), &CancelToken::new(), None).unwrap();
         assert!(out.is_empty());
     }
 }

@@ -80,7 +80,22 @@ impl TrackMatch {
 /// measured directly so that a lucky offset cannot pass on votes alone.
 #[must_use]
 pub fn find_shared_audio(tracks: &[Track<'_>], cfg: &AudioConfig) -> Vec<TrackMatch> {
+    find_shared_audio_with_progress(tracks, cfg, &mut |_, _| {})
+}
+
+/// Like [find_shared_audio], reporting progress after each compared candidate pair.
+///
+/// The callback receives the number of completed candidate pairs and the total
+/// number of candidate pairs, and is called on the caller's thread.
+#[must_use]
+pub fn find_shared_audio_with_progress(
+    tracks: &[Track<'_>],
+    cfg: &AudioConfig,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Vec<TrackMatch> {
     if tracks.len() < 2 || cfg.window_words == 0 || cfg.window_step == 0 {
+        progress(0, 1);
+        progress(1, 1);
         return Vec::new();
     }
     let words: Vec<(FileId, &[AudioWord])> = tracks.iter().map(|t| (t.id, t.words)).collect();
@@ -90,7 +105,12 @@ pub fn find_shared_audio(tracks: &[Track<'_>], cfg: &AudioConfig) -> Vec<TrackMa
         cfg.common_word_share,
         cfg.common_limit,
     );
+    // Building the inverted index and candidate list over a large library takes a
+    // noticeable moment; report the stage at zero before that work so the bar does
+    // not keep the previous stage's 100% on screen while this one gets ready.
+    progress(0, 1);
     if index.is_empty() {
+        progress(1, 1);
         return Vec::new();
     }
 
@@ -101,9 +121,11 @@ pub fn find_shared_audio(tracks: &[Track<'_>], cfg: &AudioConfig) -> Vec<TrackMa
     // common, so one pass over a sample of each stream yields the candidate set for
     // nearly nothing and the expensive walk only runs where it can pay off.
     let candidates = audio_candidates(tracks, &index, cfg);
+    let total = candidates.len().max(1);
 
     let mut out = Vec::new();
-    for (i, j) in candidates {
+    for (step, (i, j)) in candidates.into_iter().enumerate() {
+        progress(step, total);
         let a = &tracks[i];
         let b = &tracks[j];
         {
@@ -150,6 +172,7 @@ pub fn find_shared_audio(tracks: &[Track<'_>], cfg: &AudioConfig) -> Vec<TrackMa
             });
         }
     }
+    progress(total, total);
     out
 }
 
@@ -299,7 +322,7 @@ fn compare_pair(
     let mut start = 0usize;
     while start + window <= a.words.len() {
         let slice = &a.words[start..start + window];
-        if let Some(offset) = vote_window(slice, index, b.id, cfg) {
+        if let Some(offset) = vote_window(slice, index, b.id, b.words, cfg) {
             #[allow(clippy::cast_possible_truncation)]
             let start_a = start as u32;
             if let Some(seg) = refine(slice, start_a, b.words, offset, cfg) {
@@ -334,6 +357,7 @@ fn vote_window(
     slice: &[AudioWord],
     index: &AudioIndex,
     b_id: FileId,
+    b_words: &[AudioWord],
     cfg: &AudioConfig,
 ) -> Option<i64> {
     let spread = i64::from(cfg.vote_spread.max(1));
@@ -343,6 +367,13 @@ fn vote_window(
         let pos_i64 = pos as i64;
         index.lookup(w, |track, other_pos| {
             if track != b_id {
+                return;
+            }
+            // The index stores postings by hash bucket, so a lookup also returns
+            // words that merely collide with this bucket. Verifying the word at the
+            // posting keeps collision noise out of the vote; a random collision used
+            // to help a wrong offset cross min_votes when real exact hits were sparse.
+            if b_words.get(other_pos as usize) != Some(&w) {
                 return;
             }
             // The offset is signed: the clip may start anywhere inside the source,

@@ -127,6 +127,8 @@ pub enum Stage {
     DenseSampling,
     /// Loading stored fingerprints for a comparison.
     Loading,
+    /// PDQ visual pairing over sampled frames.
+    VisualMatch,
     /// Audio segment matching.
     AudioMatch,
     /// Dense embedding offset voting.
@@ -150,6 +152,7 @@ impl Stage {
             Self::Embedding => "embedding",
             Self::DenseSampling => "dense-sampling",
             Self::Loading => "loading",
+            Self::VisualMatch => "visual-match",
             Self::AudioMatch => "audio-match",
             Self::AiMatch => "ai-match",
             Self::VisualVerify => "visual-verify",

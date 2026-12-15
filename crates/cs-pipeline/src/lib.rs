@@ -17,7 +17,9 @@ pub mod run;
 pub mod scan;
 pub mod walker;
 
-pub use compare::{compare, compare_with_confirm, CompareInput, CompareOutput};
+pub use compare::{
+    compare, compare_with_confirm, compare_with_progress, CompareInput, CompareOutput,
+};
 pub use components::{download, installed, ComponentKind, ComponentPaths, DownloadProgress};
 pub use concurrency::{
     count_planned, is_cached, plan_groups, scan_all, DriveGroup, ScanMessage, ScanResult,

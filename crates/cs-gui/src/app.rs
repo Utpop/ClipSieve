@@ -449,7 +449,11 @@ impl ClipSieveApp {
             match event {
                 Event::Stage(stage) => {
                     if let Some(task) = &mut self.state.task {
-                        task.stage = stage;
+                        if task.stage != stage {
+                            task.stage = stage;
+                            task.current = None;
+                            task.partial = 0.0;
+                        }
                     }
                 }
                 Event::Progress {

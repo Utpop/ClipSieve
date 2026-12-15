@@ -17,7 +17,7 @@ use cs_media::MediaTools;
 use cs_store::{FileRow, FileStatus};
 use tracing::{info, warn};
 
-use crate::compare::{compare_with_confirm, CompareInput};
+use crate::compare::CompareInput;
 use crate::concurrency::{count_planned, is_cached, plan_groups, scan_all, ScanMessage};
 use crate::error::PipelineError;
 use crate::report::{build_report, Report};
@@ -535,13 +535,50 @@ pub fn run_compare(
     let on_stage = move |stage: Stage| {
         let _ = stage_tx.send(RunEvent::Stage(stage));
     };
-    let out = compare_with_confirm(&inputs, cfg, Some(&tools), cancel, Some(&on_stage))?;
+    let progress_tx = tx.clone();
+    let on_progress = move |stage: Stage, done: u64, total: u64| {
+        let _ = progress_tx.send(RunEvent::Progress {
+            stage,
+            done,
+            total,
+            current: None,
+            partial: 0.0,
+        });
+    };
+    let out = crate::compare::compare_with_progress(
+        &inputs,
+        cfg,
+        Some(&tools),
+        cancel,
+        Some(&on_stage),
+        Some(&on_progress),
+    )?;
     cancel.check().map_err(|_| PipelineError::Cancelled)?;
 
     send(tx, RunEvent::Stage(Stage::Saving));
+    send(
+        tx,
+        RunEvent::Progress {
+            stage: Stage::Saving,
+            done: 0,
+            total: 1,
+            current: None,
+            partial: 0.0,
+        },
+    );
     cs_store::replace_pairs(&mut conn, &out.pairs, &key)?;
     cs_store::replace_groups(&mut conn, &out.groups)?;
     cs_store::remember_settings_key(&conn, &key)?;
+    send(
+        tx,
+        RunEvent::Progress {
+            stage: Stage::Saving,
+            done: 1,
+            total: 1,
+            current: None,
+            partial: 0.0,
+        },
+    );
 
     let sizes = file_facts(&files);
     let report = build_report(&out.pairs, &out.groups, &sizes);
