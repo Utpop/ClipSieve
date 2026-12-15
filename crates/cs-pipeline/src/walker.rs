@@ -34,6 +34,8 @@ pub struct WalkOptions {
     pub follow_links: bool,
     /// Files smaller than this are skipped, in bytes.
     pub min_size: u64,
+    /// Folders whose subtrees are skipped entirely.
+    pub excludes: Vec<PathBuf>,
 }
 
 impl Default for WalkOptions {
@@ -43,6 +45,7 @@ impl Default for WalkOptions {
             extensions: VIDEO_EXTENSIONS.iter().map(|s| (*s).to_string()).collect(),
             follow_links: false,
             min_size: 4096,
+            excludes: Vec::new(),
         }
     }
 }
@@ -93,6 +96,11 @@ pub fn walk(
         }
     }
     for root in &opts.roots {
+        // The root itself can be excluded as well: the per-entry test only sees
+        // children, so an excluded root would still be walked in full.
+        if opts.excludes.iter().any(|ex| is_same_or_inside(root, ex)) {
+            continue;
+        }
         let mut stack = vec![root.clone()];
         while let Some(dir) = stack.pop() {
             if cancel.is_cancelled() {
@@ -142,6 +150,11 @@ pub fn walk(
                     if name.starts_with('.') || IGNORED_DIRS.contains(&name) {
                         continue;
                     }
+                    // An excluded folder and everything below it is skipped before it is
+                    // even read, so a large excluded subtree costs a single path check.
+                    if opts.excludes.iter().any(|ex| is_same_or_inside(&path, ex)) {
+                        continue;
+                    }
                     // A followed link can point back up the tree; canonicalising the
                     // directory once is what stops the walk from looping forever.
                     if opts.follow_links {
@@ -182,6 +195,32 @@ pub fn walk(
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
+}
+
+/// True when `path` is `exclude` itself or sits below it.
+///
+/// Windows paths are case-insensitive, so the comparison folds case there; separator
+/// style is normalised so an exclude picked with forward slashes still matches.
+#[must_use]
+pub fn is_same_or_inside(path: &Path, exclude: &Path) -> bool {
+    let fold = |p: &Path| {
+        let text = p.to_string_lossy().replace('/', "\\");
+        let text = text.trim_end_matches('\\').to_string();
+        if cfg!(windows) {
+            text.to_lowercase()
+        } else {
+            text
+        }
+    };
+    let path = fold(path);
+    let exclude = fold(exclude);
+    if exclude.is_empty() {
+        return false;
+    }
+    path == exclude
+        || path
+            .strip_prefix(&exclude)
+            .is_some_and(|rest| rest.starts_with('\\'))
 }
 
 /// Returns the modification time in nanoseconds since the Unix epoch.
@@ -311,6 +350,44 @@ mod tests {
         let found = walk(&opts, &CancelToken::new(), |_, _| errors += 1);
         assert!(found.is_empty());
         assert_eq!(errors, 1);
+    }
+
+    #[test]
+    fn an_excluded_subtree_is_not_walked() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("keep");
+        let skip = dir.path().join("skip");
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::create_dir_all(&skip).unwrap();
+        std::fs::write(keep.join("a.mp4"), vec![0u8; 8192]).unwrap();
+        std::fs::write(skip.join("b.mp4"), vec![0u8; 8192]).unwrap();
+        let opts = WalkOptions {
+            excludes: vec![skip.clone()],
+            ..WalkOptions::new(vec![dir.path().to_path_buf()])
+        };
+        let found = walk(&opts, &CancelToken::new(), |_, _| {});
+        let names: Vec<String> = found
+            .iter()
+            .map(|f| f.path.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["a.mp4"], "the excluded subtree must be skipped");
+    }
+
+    #[test]
+    fn exclude_matching_folds_case_and_separators() {
+        assert!(is_same_or_inside(
+            Path::new(r"C:\Library\Skip\a.mp4"),
+            Path::new("c:/library/skip")
+        ));
+        assert!(is_same_or_inside(
+            Path::new(r"C:\Library\Skip"),
+            Path::new(r"C:\Library\Skip")
+        ));
+        assert!(!is_same_or_inside(
+            Path::new(r"C:\Library\Skipped\a.mp4"),
+            Path::new(r"C:\Library\Skip")
+        ));
+        assert!(!is_same_or_inside(Path::new("a"), Path::new("")));
     }
 
     #[test]

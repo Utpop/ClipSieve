@@ -68,11 +68,24 @@ pub fn role_label(role: MemberRole) -> &'static str {
 pub fn kind_label(kind: RelationKind) -> &'static str {
     match kind {
         RelationKind::Identical => "完全相同",
-        RelationKind::SameContent => "相同内容",
-        RelationKind::Flipped => "镜像",
-        RelationKind::Cropped => "裁剪",
+        RelationKind::SameContent => "整段重复",
+        RelationKind::Flipped => "镜像重复",
+        RelationKind::Cropped => "裁剪重复",
         RelationKind::SubClip => "片段包含",
         RelationKind::Similar => "相似",
+    }
+}
+
+/// Wording for the evidence score of a relation.
+///
+/// A group of whole copies was labelled "相似度" only because its badge said so; the
+/// number is a duplicate confidence there, not a similarity. Using the relation kind
+/// keeps the wording honest on the pages that list exact duplicates.
+#[must_use]
+pub fn score_label(kind: RelationKind) -> &'static str {
+    match kind {
+        RelationKind::Similar => "相似度",
+        _ => "重复度",
     }
 }
 
@@ -1066,10 +1079,10 @@ pub fn tile_grid<R>(
     });
 }
 
-/// Formats a score with its label, used in the group header.
+/// Formats a score with the label its relation kind calls for.
 #[must_use]
-pub fn score_text(score: f32) -> String {
-    format!("相似度 {}", format_percent(score))
+pub fn score_text(kind: RelationKind, score: f32) -> String {
+    format!("{} {}", score_label(kind), format_percent(score))
 }
 
 /// Draws only the rows that are actually on screen, for lists of variable height.
@@ -1247,7 +1260,11 @@ mod tests {
 
     #[test]
     fn score_text_is_a_percentage() {
-        assert_eq!(score_text(0.9432), "相似度 94.3%");
+        assert_eq!(score_text(RelationKind::Similar, 0.9432), "相似度 94.3%");
+        assert_eq!(
+            score_text(RelationKind::SameContent, 0.9432),
+            "重复度 94.3%"
+        );
     }
 
     #[test]

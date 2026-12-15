@@ -68,6 +68,11 @@ impl Page {
     }
 
     /// Which relation kinds the page lists.
+    ///
+    /// The list is a fallback group kind for the two group pages and the complete
+    /// pair set for the clip page; what a group page shows is decided from groups
+    /// by [LibraryView::groups_for], because one group can hold copies and clips at
+    /// once while the clusterer records only a single dominant kind.
     #[must_use]
     pub fn kinds(self) -> &'static [RelationKind] {
         match self {
@@ -284,8 +289,14 @@ pub struct MemberView {
 pub struct GroupView {
     /// Group number from the database.
     pub id: u32,
-    /// Dominant relation.
+    /// Dominant relation recorded by the clusterer.
     pub kind: RelationKind,
+    /// Relation kind the card is labelled with.
+    ///
+    /// On a group that contains full-length copies the recorded type can be a
+    /// containment or a legacy "similar"; the card shows the duplicate relation that
+    /// actually justifies listing the group on 重复视频.
+    pub display_kind: RelationKind,
     /// The source file.
     pub source: FileId,
     /// Members, source first.
@@ -382,6 +393,9 @@ pub struct LibraryView {
     /// `HashSet` of every pair and walked every group on each repaint, which put tens of
     /// thousands of hashes on the frame path of a large library.
     duplicate_groups: Vec<u32>,
+    /// Groups that belong on the similar page: purely similar, without any
+    /// full-length duplicate pair. See [LibraryView::compute_similar_groups].
+    similar_groups: Vec<u32>,
 }
 
 impl LibraryView {
@@ -484,11 +498,14 @@ impl LibraryView {
                 .map(|m| m.entry.size)
                 .sum();
             reclaimable_total += reclaimable;
+            let member_ids: HashSet<FileId> = members.iter().map(|m| m.entry.id).collect();
+            let display_kind = display_kind(g.kind, &member_ids, &pairs);
             groups.insert(
                 g.id,
                 GroupView {
                     id: g.id,
                     kind: g.kind,
+                    display_kind,
                     source: g.source,
                     members,
                     reclaimable_bytes: reclaimable,
@@ -505,8 +522,10 @@ impl LibraryView {
             pairs,
             reclaimable_bytes: reclaimable_total,
             duplicate_groups: Vec::new(),
+            similar_groups: Vec::new(),
         };
         view.duplicate_groups = view.compute_duplicate_groups();
+        view.similar_groups = view.compute_similar_groups();
         view
     }
 
@@ -528,9 +547,13 @@ impl LibraryView {
             // Duplicate groups are counted the way they are listed, which is decided
             // by their pairs rather than by the single kind the clusterer stored.
             Page::Duplicates => self.duplicate_group_count(),
-            // Similar and clip entries are pairs: one source can contain several
-            // unrelated excerpts and each deserves its own comparison card.
-            Page::Similar | Page::Clips => self
+            // Similar is a group page as well: exact duplicates used to appear here
+            // when no "similar" group existed, because the clusterer never emits the
+            // Similar kind for a panel it cannot tell apart from an exact copy.
+            Page::Similar => self.similar_group_count(),
+            // Clip entries are pairs: one source can contain several unrelated
+            // excerpts and each deserves its own comparison card.
+            Page::Clips => self
                 .pairs
                 .iter()
                 .filter(|p| kinds.contains(&p.kind))
@@ -583,14 +606,49 @@ impl LibraryView {
             .collect()
     }
 
+    /// Groups that belong on the similar page.
+    ///
+    /// A group that holds a full-length duplicate pair is an exact duplicate set even
+    /// when its dominant kind says otherwise, and must not appear here as well: that
+    /// overlap is what put identical copies in 相似视频. Only a group whose recorded
+    /// kind is plain similarity and which has no duplicate pair qualifies.
+    fn compute_similar_groups(&self) -> Vec<u32> {
+        let dup: HashSet<u32> = self.duplicate_groups.iter().copied().collect();
+        self.groups
+            .values()
+            .filter(|g| g.kind == RelationKind::Similar && !dup.contains(&g.id))
+            .filter(|g| {
+                // A group with a containment pair is a clip set, not a similarity set:
+                // the same overlap that put copies here also let excerpts in through
+                // the old dominant-kind filter.
+                let ids: HashSet<FileId> = g.members.iter().map(|m| m.entry.id).collect();
+                !self
+                    .pairs
+                    .iter()
+                    .any(|p| p.kind.is_containment() && ids.contains(&p.a) && ids.contains(&p.b))
+            })
+            .map(|g| g.id)
+            .collect()
+    }
+
     /// Groups that belong on the duplicate page, in group order.
     #[must_use]
     pub fn duplicate_group_ids(&self) -> &[u32] {
         &self.duplicate_groups
     }
 
+    /// Groups that belong on the similar page, in group order.
+    #[must_use]
+    pub fn similar_group_ids(&self) -> &[u32] {
+        &self.similar_groups
+    }
+
     fn duplicate_group_count(&self) -> usize {
         self.duplicate_groups.len()
+    }
+
+    fn similar_group_count(&self) -> usize {
+        self.similar_groups.len()
     }
 
     /// Files on a page, filtered, as a flat list.
@@ -610,18 +668,24 @@ impl LibraryView {
     #[must_use]
     pub fn groups_for(&self, page: Page, filter: &Filter, sort: SortKey) -> Vec<GroupView> {
         let kinds = page.kinds();
-        let selected: Vec<&GroupView> = if page == Page::Duplicates {
-            // The list is computed once at build time; deriving it here rebuilt a
+        let selected: Vec<&GroupView> = match page {
+            // Both lists are computed once at build time; deriving them here rebuilt a
             // HashSet of every pair on each repaint.
-            self.duplicate_groups
+            Page::Duplicates => self
+                .duplicate_groups
                 .iter()
                 .filter_map(|id| self.groups.get(id))
-                .collect()
-        } else {
-            self.groups
+                .collect(),
+            Page::Similar => self
+                .similar_groups
+                .iter()
+                .filter_map(|id| self.groups.get(id))
+                .collect(),
+            _ => self
+                .groups
                 .values()
                 .filter(|g| kinds.contains(&g.kind))
-                .collect()
+                .collect(),
         };
         let mut out: Vec<GroupView> = selected
             .into_iter()
@@ -772,6 +836,46 @@ fn sort_entries(entries: &mut [FileEntry], sort: SortKey) {
     }
 }
 
+/// Chooses the relation a group card is labelled with.
+///
+/// Priority: a full-length duplicate pair is what a duplicate page is about, so it
+/// wins over the stored dominant kind; containment comes next; the stored kind is
+/// the fallback. The pairs inside the group are counted rather than read from the
+/// group row because one group can hold copies and excerpts at once.
+fn display_kind(
+    recorded: RelationKind,
+    members: &HashSet<FileId>,
+    pairs: &[PairView],
+) -> RelationKind {
+    let mut dup: HashMap<RelationKind, usize> = HashMap::new();
+    let mut containment = 0usize;
+    for p in pairs {
+        if members.contains(&p.a) && members.contains(&p.b) && p.a != p.b {
+            if LibraryView::is_duplicate_pair(p.kind) {
+                *dup.entry(p.kind).or_insert(0) += 1;
+            } else if p.kind.is_containment() {
+                containment += 1;
+            }
+        }
+    }
+    let best_dup = [
+        RelationKind::Identical,
+        RelationKind::SameContent,
+        RelationKind::Flipped,
+        RelationKind::Cropped,
+    ]
+    .into_iter()
+    .max_by_key(|k| dup.get(k).copied().unwrap_or(0))
+    .filter(|k| dup.get(k).copied().unwrap_or(0) > 0);
+    if let Some(kind) = best_dup {
+        return kind;
+    }
+    if containment > 0 {
+        return RelationKind::SubClip;
+    }
+    recorded
+}
+
 fn sort_members(members: &mut [MemberView], sort: SortKey) {
     // The source always sorts first: it is the file the others were derived from and
     // the one the user keeps, so burying it under a duration sort would invert the
@@ -846,6 +950,30 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{value:.2} {}", UNITS[unit])
+    }
+}
+
+/// Formats a duration with the largest useful unit.
+///
+/// A remaining-time estimate used to be printed with raw seconds ("剩余 6369s"),
+/// which is unreadable once a scan runs for hours. Minutes and hours are folded
+/// here so every caller renders the same text: 42s, 1m30s, 1h06m.
+#[must_use]
+pub fn format_duration(d: std::time::Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        let hours = secs / 3600;
+        let minutes = (secs % 3600) / 60;
+        let rest = secs % 60;
+        if rest == 0 {
+            format!("{hours}h{minutes:02}m")
+        } else {
+            format!("{hours}h{minutes:02}m{rest:02}s")
+        }
     }
 }
 
@@ -991,6 +1119,7 @@ mod tests {
         let clip = GroupView {
             id: 1,
             kind: RelationKind::SubClip,
+            display_kind: RelationKind::SubClip,
             source: FileId(1),
             members: vec![
                 member(1, 600, MemberRole::Source),
@@ -1002,6 +1131,7 @@ mod tests {
         let copy = GroupView {
             id: 2,
             kind: RelationKind::SameContent,
+            display_kind: RelationKind::SameContent,
             source: FileId(3),
             members: vec![
                 member(3, 600, MemberRole::Source),
@@ -1023,6 +1153,82 @@ mod tests {
         let listed = view.groups_for(Page::Duplicates, &Filter::default(), SortKey::Duration);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, 2);
+    }
+
+    #[test]
+    fn exact_duplicates_do_not_appear_on_the_similar_page() {
+        let mut view = LibraryView {
+            groups: {
+                let mut m: BTreeMap<u32, GroupView> = BTreeMap::new();
+                m.insert(
+                    1,
+                    GroupView {
+                        id: 1,
+                        kind: RelationKind::Similar,
+                        display_kind: RelationKind::Similar,
+                        source: FileId(1),
+                        members: vec![
+                            member(1, 600, MemberRole::Source),
+                            member(2, 600, MemberRole::Copy),
+                        ],
+                        reclaimable_bytes: 0,
+                        expanded: false,
+                    },
+                );
+                m.insert(
+                    2,
+                    GroupView {
+                        id: 2,
+                        kind: RelationKind::Similar,
+                        display_kind: RelationKind::Similar,
+                        source: FileId(3),
+                        members: vec![
+                            member(3, 600, MemberRole::Source),
+                            member(4, 590, MemberRole::Copy),
+                        ],
+                        reclaimable_bytes: 0,
+                        expanded: false,
+                    },
+                );
+                m
+            },
+            pairs: vec![
+                pair(1, 2, RelationKind::SameContent),
+                pair(3, 4, RelationKind::Similar),
+            ],
+            ..LibraryView::default()
+        };
+        view.duplicate_groups = view.compute_duplicate_groups();
+        view.similar_groups = view.compute_similar_groups();
+        assert_eq!(view.count_for(Page::Similar), 1);
+        let listed = view.groups_for(Page::Similar, &Filter::default(), SortKey::Duration);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, 2);
+        assert_eq!(view.count_for(Page::Duplicates), 1);
+    }
+
+    #[test]
+    fn a_duplicate_set_is_labelled_with_its_exact_relation() {
+        let mut view = LibraryView {
+            groups: BTreeMap::new(),
+            pairs: vec![
+                pair(1, 2, RelationKind::SameContent),
+                pair(1, 3, RelationKind::SubClip),
+            ],
+            ..LibraryView::default()
+        };
+        let ids: HashSet<FileId> = [FileId(1), FileId(2), FileId(3)].into_iter().collect();
+        assert_eq!(
+            display_kind(RelationKind::SubClip, &ids, &view.pairs),
+            RelationKind::SameContent
+        );
+        // A pure clip set keeps its containment label.
+        let ids: HashSet<FileId> = [FileId(1), FileId(3)].into_iter().collect();
+        assert_eq!(
+            display_kind(RelationKind::SubClip, &ids, &view.pairs),
+            RelationKind::SubClip
+        );
+        view.pairs.clear();
     }
 
     #[test]

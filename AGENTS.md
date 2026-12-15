@@ -118,7 +118,17 @@ clipsieve init-config [PATH]          # 写默认配置
 | 筛选面板位置 | 可用 | `filter_popup` 由库页面在 `library_toolbar` 下方绘制，工具栏与 `app.rs` 不再有 top 筛选面板；筛选按钮只在页面搜索框旁 |
 | 设置重置 | 可用 | 设置页表头「恢复默认值」：`Config::default()` 覆盖全部参数，保留仍存在的组件路径；失效路径丢弃后走 `adopt_downloaded` |
 | 无控制台闪烁 | 可用 | `cs-media::proc::hide_console` 统一设 `CREATE_NO_WINDOW`，probe / 缩略图 / 预览不再弹黑框 |
-| 组件按需下载 | 可用 | 设置页「外部组件」：FFmpeg / ONNX Runtime / DINOv2 模型一键下载、解压、写配置；Range 续传 + 重试；代理依次取 `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY`（含 socks）、未设置时读 Windows 系统代理（ureq `win-system-proxy`），设置页显示实际选中的代理 |
+| 组件按需下载 | 可用 | 设置页「外部组件」：FFmpeg / ONNX Runtime / DINOv2 模型一键下载、解压、写配置；Range 续传 + 重试；代理由设置页「网络代理」三选一：不使用代理 / 自动使用系统代理（环境变量优先，其次 Windows 系统代理，ureq `win-system-proxy`+socks）/ 手动地址（http/https/socks5），设置页显示实际选中的代理 |
+| 下载代理配置 | 可用 | `[network]`：`proxy_mode = "off" \| "system" \| "manual"`、`proxy_url`；手动地址为空或无效时下载会明确报错，不会静默直连 |
+| 排除目录 | 可用 | 「扫描任务」页「添加排除目录」：选中目录及其子目录在遍历前跳过（`WalkOptions.excludes`，`is_same_or_inside` 归一化分隔符并在 Windows 下折叠大小写），随 session.json 持久化；排除根目录本身同样生效 |
+| 扫描进度连续性 | 可用 | `Progress.partial`（0..1）由每个 worker 按 probing/画面/音频/嵌入分段上报，经 `ScanMessage::Progress` 聚合所有在跑文件的小数进度；`TaskState.ratio` = (done + partial)/total，不再从 0 直接跳到 1 |
+| ETA 显示 | 可用 | `model::format_duration`：<60s 显示秒，<1h 显示 `XmYYs`，≥1h 显示 `XhYYm`（有秒再带 `ZZs`）；任务卡与状态栏共用；所有文件完成后不显示剩余时间 |
+| 合并抽帧 | 可用 | 5 个采样时刻的 32×32 与 64×64 灰度帧由一次 ffmpeg 进程（多 `-ss` 输入 + `hstack`/`vstack` filter_complex）产出，每行 128 字节（左 32 宽 + 右 64 宽），像素与逐帧两进程方案逐字节一致；失败回退旧路径 |
+| AI 扫描开关 | 可用 | 扫描页「启用 AI 扫描（嵌入通道）」直接切换 `ai.enabled`；组件（模型+运行时）未就绪时复选框禁用并提示先下载；设置页仍有同名开关 |
+| 推理预处理 | 可用 | ONNX 输入归一化改为每通道 256 项查表（`lut`），去掉每像素两次浮点运算和除法 |
+| 整段重复标签 | 可用 | 重复页分组按组内最强关系对显示：完全相同 / 整段重复（重编码）/ 镜像重复 / 裁剪重复；分数标签对非相似关系显示「重复度」，只有 `RelationKind::Similar` 显示「相似度」 |
+| 相似视频页 | 可用 | 只列 `kind == Similar` 且组内没有任何整段重复对（`is_duplicate_pair`）或包含对（`SubClip`）的分组；`similar_groups` 在构建投影时缓存，整段重复组不再漏到相似页 |
+| 比对完成后刷新 | 可用 | `EngineThread::reap_job` 在 join 完成后先 `reload()` 再发 `Idle`；`ScanDone/CompareDone` 只带计数，结果页不再等 F5 才更新；重复的 `ScanDone/CompareDone` 发射已移除，避免历史记录两遍 |
 | 音频候选裁剪 | 可用 | `audio_candidates`：采样词查倒排、逐词核对同行位置，只把共享词够多的配对送进窗口投票；`audio.max_pairs` 封顶并 warn |
 | 比对设置失效 | 可用 | `run_compare` 读 `meta['settings_key']`，与当前 key 不同则清空 pairs/groups 后重算 |
 | 报告区间回填 | 可用 | `build_report` 从 pairs 反推 `shared`，因此“刚比完”和“重启后导出”的 JSON 一致 |
@@ -176,6 +186,34 @@ clipsieve init-config [PATH]          # 写默认配置
    `refine_edges` 前向游标曾用 a 轴坐标当作 b 轴位置，90 s 片段（724 词）在第一个块
    就越界退出，只报出窗口投票找到的 561 词。另外块大小必须允许最后一步缩短，否则两端
    各丢最多 15 词。
+
+10. **扫描进度必须带文件内小数进度，不能只报完成文件数。**
+    只按文件计数时，一个大文件要解码几分钟，期间进度停在 `0/N` 然后直接到 `N/N`。
+    现在 `Progress.partial` 由 worker 按阶段（0.05 探测、0.15 画面、0.55 音频、AI 到 1.0）
+    上报，`ScanMessage::Progress` 在主线程汇总所有在跑文件的小数；`TaskState.ratio`
+    必须加上 `partial`，`eta` 的样本门槛也是 `done + partial >= 1`。把 `partial` 改回
+    0 或只在完成后更新，会恢复「0/100 卡住然后跳 100」。
+
+11. **合并抽帧的像素布局不能改。**
+    一次 ffmpeg 进程为每个采样时刻生成两帧：`hstack` 的 32×32 在左（行宽 128 的前
+    32 字节）、64×64 在右（第 64..128 字节），`vstack` 后每块 8192 字节。改 filter 或
+    stride 会让 32 与 64 的取块错位，PDQ 与黑边检测同时静默失效。失败时必须回退到
+    `extract_samples_separately`。
+
+12. **相似页与重复页必须由关系的实际构成决定，不能只看组的单一 kind。**
+    聚类器只把一种主导 kind 写进 `groups`，一个组可以同时有整段副本和片段；以前
+    相似页过 `kind` 过滤时整段重复组漏进来。现在 `compute_duplicate_groups` 与
+    `compute_similar_groups` 在投影构建时各算一份缓存：重复页 = 组内有任何
+    `is_duplicate_pair` 对，相似页 = 组内没有任何整段重复对、没有任何 `SubClip` 对且
+    kind 为 `Similar`。分组标签 `display_kind` 按组内最强的整段重复对显示，分数标签
+    只有 `Similar` 用「相似度」，其余用「重复度」。只按单一 kind 过滤会再次出现
+    「重复组标相似」「相似页混入完全相同文件」。
+
+13. **比对/扫描完成后必须重新载入库。**
+    `ScanDone/CompareDone` 只带计数，结果在数据库里；`EngineThread::reap_job` join 完
+    必须 `reload()` 再发 `Idle`，否则结果页要等用户按 F5 才更新。另外 `start_scan`/
+    `start_compare` 里不能再单独发 `ScanDone/CompareDone`，`run_with_events` 已经转发
+    过一次，重复发送会让历史记录每条跑两遍。
 
 ## 8.5 AI 通道的四个必知约束
 

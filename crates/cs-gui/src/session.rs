@@ -33,6 +33,8 @@ pub struct Session {
     pub version: u32,
     /// Folders queued for scanning.
     pub roots: Vec<PathBuf>,
+    /// Folders whose subtrees are skipped during scanning.
+    pub excludes: Vec<PathBuf>,
     /// Page that was open.
     pub page: Page,
     /// List or grid.
@@ -59,6 +61,7 @@ impl Default for Session {
         Self {
             version: FORMAT_VERSION,
             roots: Vec::new(),
+            excludes: Vec::new(),
             page: Page::Tasks,
             view: ViewMode::List,
             sort: SortKey::Duration,

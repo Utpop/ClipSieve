@@ -175,6 +175,12 @@ pub struct Progress {
     pub current: Option<PathBuf>,
     /// Estimated time remaining, when the stage can estimate it.
     pub eta: Option<Duration>,
+    /// Fraction of the next work unit that is already done, in 0..1.
+    ///
+    /// A scan unit is one file, and a large file takes minutes. Reporting only whole
+    /// files left the bar at zero for that whole time and then jumped; this fraction is
+    /// what lets the bar advance while the current file is still being decoded.
+    pub partial: f32,
 }
 
 impl Progress {
@@ -187,6 +193,7 @@ impl Progress {
             total,
             current: None,
             eta: None,
+            partial: 0.0,
         }
     }
 

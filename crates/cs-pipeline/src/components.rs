@@ -18,7 +18,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use cs_core::CancelToken;
+use cs_core::{CancelToken, NetworkConfig, ProxyMode};
 
 use crate::error::PipelineError;
 
@@ -104,11 +104,12 @@ pub fn ai_dir() -> PathBuf {
 /// turns it into a channel event.
 pub fn download(
     kind: ComponentKind,
+    network: &NetworkConfig,
     cancel: &CancelToken,
     mut progress: impl FnMut(DownloadProgress),
 ) -> Result<ComponentPaths, PipelineError> {
     cancel.check().map_err(|_| PipelineError::Cancelled)?;
-    let client = HttpClient::new();
+    let client = HttpClient::new(resolve_proxy(network)?);
     let mut paths = ComponentPaths::default();
     match kind {
         ComponentKind::Ffmpeg => {
@@ -161,15 +162,36 @@ struct HttpClient {
     agent: ureq::Agent,
 }
 
+/// Resolves the proxy a download should use under the given settings.
+///
+/// The mode is explicit so that "off" really means a direct connection even on a
+/// machine whose environment or Windows registry names a proxy, and "manual" really
+/// means the address typed in the settings page rather than whatever the environment
+/// happens to contain.
+fn resolve_proxy(network: &NetworkConfig) -> Result<Option<ureq::Proxy>, PipelineError> {
+    match network.proxy_mode {
+        ProxyMode::Off => Ok(None),
+        ProxyMode::System => Ok(ureq::Proxy::try_from_env()),
+        ProxyMode::Manual => {
+            let address = network.proxy_url.trim();
+            if address.is_empty() {
+                return Err(PipelineError::Download(
+                    "手动代理模式需要在设置页填写代理地址".into(),
+                ));
+            }
+            ureq::Proxy::new(address)
+                .map(Some)
+                .map_err(|e| PipelineError::Download(format!("代理地址无效（{address}）：{e}")))
+        }
+    }
+}
+
 impl HttpClient {
-    fn new() -> Self {
-        // The proxy comes from ALL_PROXY / HTTPS_PROXY / HTTP_PROXY when one is set,
-        // and otherwise from the Windows WinINET settings (ureq's win-system-proxy
-        // feature): turning the system proxy on in a client like Clash and leaving
-        // no environment variables behind is the common case on desktop, and it is
-        // what makes GitHub and HuggingFace reachable. A missing proxy shows up as
-        // the download sitting at zero bytes, so the settings page reports which one
-        // was picked (see `proxy_summary`).
+    fn new(proxy: Option<ureq::Proxy>) -> Self {
+        // In system mode the proxy comes from ALL_PROXY / HTTPS_PROXY / HTTP_PROXY when one
+        // is set, and otherwise from the Windows WinINET settings (ureq's win-system-proxy
+        // feature). Settings choose between that, an explicit address and a direct
+        // connection; the resolved route is reported by `proxy_summary`.
         let config = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
@@ -177,7 +199,7 @@ impl HttpClient {
             // many minutes. What must be bounded is silence on the socket, so a stalled
             // connection is noticed and the retry loop can resume it.
             .timeout_per_read(Some(Duration::from_secs(45)))
-            .proxy(ureq::Proxy::try_from_env())
+            .proxy(proxy)
             .build();
         Self {
             agent: ureq::Agent::new_with_config(config),
@@ -207,16 +229,29 @@ impl HttpClient {
     }
 }
 
-/// Describes the proxy component downloads are routed through.
+/// Describes the proxy component downloads are routed through under these settings.
 ///
-/// Resolved through the same path as [`HttpClient::new`]: environment variables
-/// first, then the Windows system proxy. The settings page shows this so a stalled
-/// download can be told apart from a download that never had a route.
+/// The settings page shows this so a stalled download can be told apart from a
+/// download that never had a route.
 #[must_use]
-pub fn proxy_summary() -> String {
-    match ureq::Proxy::try_from_env() {
-        Some(proxy) => format!("下载代理：{}:{}", proxy.host(), proxy.port()),
-        None => "下载代理：未设置，直连".to_string(),
+pub fn proxy_summary(network: &NetworkConfig) -> String {
+    match network.proxy_mode {
+        ProxyMode::Off => "下载代理：不使用代理，直连".to_string(),
+        ProxyMode::Manual => {
+            let address = network.proxy_url.trim();
+            if address.is_empty() {
+                "下载代理：手动模式，尚未填写地址".to_string()
+            } else {
+                match ureq::Proxy::new(address) {
+                    Ok(proxy) => format!("下载代理：{}:{}（手动）", proxy.host(), proxy.port()),
+                    Err(_) => format!("下载代理：地址无效（{address}）"),
+                }
+            }
+        }
+        ProxyMode::System => match ureq::Proxy::try_from_env() {
+            Some(proxy) => format!("下载代理：{}:{}（系统/环境）", proxy.host(), proxy.port()),
+            None => "下载代理：未设置，直连".to_string(),
+        },
     }
 }
 
@@ -457,16 +492,48 @@ mod tests {
     fn the_proxy_summary_reports_a_route() {
         // Either the system/environment proxy is named (host:port) or the line says
         // direct; an empty string would leave the settings page with nothing to show.
-        let summary = proxy_summary();
+        let summary = proxy_summary(&NetworkConfig::default());
         assert!(summary.starts_with("下载代理："), "{summary}");
         assert!(
             summary == "下载代理：未设置，直连"
                 || summary
-                    .rsplit(':')
-                    .next()
+                    .split('：')
+                    .nth(1)
+                    .and_then(|rest| rest.split("（").next())
+                    .and_then(|hp| hp.rsplit(':').next())
                     .is_some_and(|p| p.parse::<u16>().is_ok()),
             "{summary}"
         );
+    }
+
+    #[test]
+    fn explicit_proxy_modes_override_the_environment() {
+        let off = proxy_summary(&NetworkConfig {
+            proxy_mode: ProxyMode::Off,
+            proxy_url: "http://127.0.0.1:7897".into(),
+        });
+        assert!(off.contains("不使用代理"), "{off}");
+        let manual = proxy_summary(&NetworkConfig {
+            proxy_mode: ProxyMode::Manual,
+            proxy_url: "http://127.0.0.1:7897".into(),
+        });
+        assert!(manual.contains("127.0.0.1:7897"), "{manual}");
+        let bad = proxy_summary(&NetworkConfig {
+            proxy_mode: ProxyMode::Manual,
+            proxy_url: "not a proxy".into(),
+        });
+        assert!(bad.contains("地址无效"), "{bad}");
+        assert!(resolve_proxy(&NetworkConfig {
+            proxy_mode: ProxyMode::Off,
+            proxy_url: String::new(),
+        })
+        .unwrap()
+        .is_none());
+        assert!(resolve_proxy(&NetworkConfig {
+            proxy_mode: ProxyMode::Manual,
+            proxy_url: String::new(),
+        })
+        .is_err());
     }
 
     #[test]

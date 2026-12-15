@@ -114,15 +114,30 @@ impl Embedder {
     fn embed_chunk(&mut self, frames: &[&Rgb224]) -> Result<Vec<QuantEmbedding>, AiError> {
         let n = frames.len();
         let mut tensor = vec![0.0f32; n * 3 * SIDE * SIDE];
+        // Normalisation is a pure function of the byte value and the channel: 256
+        // possible inputs per channel. A lookup table removes two float operations
+        // and a division from each of the 150 528 pixels of every frame, which on a
+        // 400 frame timeline is over sixty million divisions removed.
+        let mut lut = [[0.0f32; 256]; 3];
+        for c in 0..3 {
+            for (value, slot) in lut[c].iter_mut().enumerate() {
+                #[allow(clippy::cast_precision_loss)]
+                let scaled = value as f32 / 255.0;
+                *slot = (scaled - MEAN[c]) / STD[c];
+            }
+        }
         for (b, frame) in frames.iter().enumerate() {
-            for c in 0..3 {
-                for y in 0..SIDE {
-                    for x in 0..SIDE {
-                        let src = (y * SIDE + x) * 3 + c;
-                        let value = f32::from(frame.as_slice()[src]) / 255.0;
-                        let normalized = (value - MEAN[c]) / STD[c];
-                        tensor[((b * 3 + c) * SIDE + y) * SIDE + x] = normalized;
+            let pixels = frame.as_slice();
+            for y in 0..SIDE {
+                let row = y * SIDE;
+                let mut src = row * 3;
+                for x in 0..SIDE {
+                    let dst = row + x;
+                    for c in 0..3 {
+                        tensor[(b * 3 + c) * SIDE * SIDE + dst] =
+                            lut[c][usize::from(pixels[src + c])];
                     }
+                    src += 3;
                 }
             }
         }

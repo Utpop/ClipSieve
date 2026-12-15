@@ -41,6 +41,7 @@ pub fn scan(roots: &[PathBuf], cfg: &Config) -> Result<()> {
     let (tx, rx) = crossbeam_channel::bounded(4096);
     let request = ScanRequest {
         roots: roots.to_vec(),
+        excludes: Vec::new(),
         cfg: cfg.clone(),
     };
     let cancel = CancelToken::new();
@@ -51,6 +52,10 @@ pub fn scan(roots: &[PathBuf], cfg: &Config) -> Result<()> {
         drop(tx);
         result
     });
+    // Progress now arrives many times per file (fractions), so the terminal line is
+    // only redrawn when the displayed text changes; a run of identical "0/9" lines
+    // buried the summary.
+    let mut last_line = String::new();
     for event in rx {
         match event {
             RunEvent::WalkDone {
@@ -62,9 +67,22 @@ pub fn scan(roots: &[PathBuf], cfg: &Config) -> Result<()> {
             } => println!(
                 "found {found} candidate files ({cached} cached, {unreadable} unreadable entries), {groups} drive groups, {workers} workers"
             ),
-            RunEvent::Progress { done, total, .. } if total > 0 => {
-                print!("\r[{done}/{total} files]");
-                let _ = std::io::Write::flush(&mut std::io::stdout());
+            RunEvent::Progress {
+                done,
+                total,
+                partial,
+                ..
+            } if total > 0 => {
+                let ratio = (done as f32 + partial.max(0.0)) / total as f32;
+                let line = format!(
+                    "[{done}/{total} files · {:.0}%]",
+                    (ratio.clamp(0.0, 1.0) * 100.0).floor()
+                );
+                if line != last_line {
+                    print!("\r{line}");
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    last_line = line;
+                }
             }
             RunEvent::FileFailed { path, error } => {
                 warn!(path = %path.display(), error = %error, "scan failed");

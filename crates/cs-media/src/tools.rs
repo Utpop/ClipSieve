@@ -12,6 +12,9 @@ use crate::error::MediaError;
 use crate::proc::{run_capture, run_streaming, watchdog_window, SpawnSpec};
 use crate::version::{banner, locate, FfmpegVersion};
 
+/// Both analysis frames for one timestamp, as produced by fused extraction.
+pub type FramePair = (Option<Gray32>, Option<Gray64>);
+
 /// Located ffmpeg and ffprobe binaries plus their version.
 #[derive(Clone, Debug)]
 pub struct MediaTools {
@@ -129,6 +132,87 @@ impl MediaTools {
                     out.push(None);
                 }
             }
+        }
+        Ok(out)
+    }
+
+    /// Extracts both analysis grids for every timestamp in one process.
+    ///
+    /// Returns one pair per timestamp in input order. Falls back to the per-sample path
+    /// if the fused process fails, so a build quirk that rejects the graph degrades to
+    /// the old behaviour instead of losing every sample of the file.
+    pub fn extract_fused_samples(
+        &self,
+        path: &Path,
+        times: &[Duration],
+        cancel: &CancelToken,
+    ) -> Result<Vec<FramePair>, MediaError> {
+        let times_ms: Vec<u64> = times.iter().map(|t| cs_core::time::to_ms(*t)).collect();
+        if times_ms.is_empty() {
+            return Ok(Vec::new());
+        }
+        cancel.check().map_err(|_| MediaError::Cancelled)?;
+        let spec = SpawnSpec::new(
+            self.ffmpeg.clone(),
+            args::extract_fused_args(path, &times_ms, self.cfg.ffmpeg_threads),
+            "ffmpeg",
+        )
+        .with_window(self.window(Duration::from_secs(1)))
+        .with_max_out_bytes(8 * 1024 * 1024);
+        let out = match run_capture(&spec, cancel) {
+            Ok(out) => out,
+            Err(MediaError::Cancelled) => return Err(MediaError::Cancelled),
+            Err(e) => {
+                debug!(error = %e, "fused sample extraction failed; falling back");
+                return self.extract_samples_separately(path, times, cancel);
+            }
+        };
+        const BLOCK: usize = 128 * 64;
+        if out.stdout.len() != BLOCK * times_ms.len() {
+            debug!(
+                got = out.stdout.len(),
+                want = BLOCK * times_ms.len(),
+                "fused sample stream has an unexpected length; falling back"
+            );
+            return self.extract_samples_separately(path, times, cancel);
+        }
+        let mut result = Vec::with_capacity(times_ms.len());
+        for block in out.stdout.as_chunks::<BLOCK>().0 {
+            let mut g32 = Box::new([0u8; 1024]);
+            for y in 0..32 {
+                for x in 0..32 {
+                    g32[y * 32 + x] = block[y * 128 + x];
+                }
+            }
+            let mut g64 = Box::new([0u8; 4096]);
+            for y in 0..64 {
+                g64[y * 64..(y + 1) * 64].copy_from_slice(&block[y * 128 + 64..(y + 1) * 128]);
+            }
+            result.push((Some(Gray32(g32)), Some(Gray64(g64))));
+        }
+        Ok(result)
+    }
+
+    /// Extracts the two grids one process per sample; the fallback for fused extraction.
+    fn extract_samples_separately(
+        &self,
+        path: &Path,
+        times: &[Duration],
+        cancel: &CancelToken,
+    ) -> Result<Vec<FramePair>, MediaError> {
+        let grays = self.extract_samples(path, times, SampleKind::Gray32, cancel)?;
+        let fine = self.extract_samples(path, times, SampleKind::Gray64, cancel)?;
+        let mut out = Vec::with_capacity(times.len());
+        for (a, b) in grays.into_iter().zip(fine) {
+            let a = match a {
+                Some(Frame::Gray32(g)) => Some(g),
+                _ => None,
+            };
+            let b = match b {
+                Some(Frame::Gray64(g)) => Some(g),
+                _ => None,
+            };
+            out.push((a, b));
         }
         Ok(out)
     }

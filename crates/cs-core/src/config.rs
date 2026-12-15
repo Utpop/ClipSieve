@@ -29,6 +29,8 @@ pub struct Config {
     pub match_cfg: MatchConfig,
     /// Database and cache placement.
     pub store: StoreConfig,
+    /// Proxy used for component downloads.
+    pub network: NetworkConfig,
 }
 
 impl Config {
@@ -74,6 +76,38 @@ impl Config {
             });
         }
         Ok(())
+    }
+}
+
+/// How component downloads choose a proxy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyMode {
+    /// Never use a proxy, even when the environment or Windows asks for one.
+    Off,
+    /// Use the proxy the environment or the Windows system settings provide.
+    #[default]
+    System,
+    /// Use the address typed into [NetworkConfig::proxy_url].
+    Manual,
+}
+
+/// Proxy settings for component downloads.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkConfig {
+    /// Which proxy route downloads take.
+    pub proxy_mode: ProxyMode,
+    /// Proxy address used in manual mode, e.g. "http://127.0.0.1:7897".
+    pub proxy_url: String,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            proxy_mode: ProxyMode::System,
+            proxy_url: String::new(),
+        }
     }
 }
 
@@ -772,6 +806,18 @@ mod tests {
         assert_eq!(s.batch_rows, 500);
         assert!(s.wal);
         assert!(!s.per_drive);
+        let n = NetworkConfig::default();
+        assert_eq!(n.proxy_mode, ProxyMode::System);
+        assert!(n.proxy_url.is_empty());
+    }
+
+    #[test]
+    fn proxy_settings_round_trip_through_toml() {
+        let mut cfg = Config::default();
+        cfg.network.proxy_mode = ProxyMode::Manual;
+        cfg.network.proxy_url = "socks5://127.0.0.1:1080".into();
+        let back = Config::from_toml(&cfg.to_toml().unwrap()).unwrap();
+        assert_eq!(back.network, cfg.network);
     }
 
     #[test]

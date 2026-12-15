@@ -84,6 +84,35 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
                 ctx.action = AppAction::SaveSession;
             }
         }
+        ui.add_space(6.0);
+        caption(ui, palette, "排除目录（不扫描其中的文件和子目录）");
+        if state.excludes.is_empty() {
+            caption(ui, palette, "尚未排除任何目录。");
+        } else {
+            let mut remove: Option<usize> = None;
+            for (index, dir) in state.excludes.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    icons::show(ui, 14.0, Icon::Close, palette.text_weak);
+                    ui.label(
+                        RichText::new(dir.display().to_string())
+                            .text_style(egui::TextStyle::Body)
+                            .color(palette.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icons::button(ui, Icon::Close, 12.0, palette.text_weak)
+                            .on_hover_text("取消排除")
+                            .clicked()
+                        {
+                            remove = Some(index);
+                        }
+                    });
+                });
+            }
+            if let Some(index) = remove {
+                state.excludes.remove(index);
+                ctx.action = AppAction::SaveSession;
+            }
+        }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if icons::labeled_button(
@@ -98,12 +127,47 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
             {
                 ctx.action = AppAction::PickFolders;
             }
+            if icons::labeled_button(
+                ui,
+                Icon::FolderPlus,
+                "添加排除目录",
+                palette.text_weak,
+                false,
+                !state.roots.is_empty(),
+            )
+            .on_hover_text("选中的目录及其子目录不会进入扫描")
+            .clicked()
+            {
+                ctx.action = AppAction::PickExcludes;
+            }
             let can_scan = !state.roots.is_empty() && !state.is_busy();
             if icons::labeled_button(ui, Icon::Play, "开始扫描", palette.accent, true, can_scan)
                 .clicked()
             {
                 ctx.action = AppAction::StartScan;
             }
+            // The AI switch is drawn next to the action it modifies, so a scan can be
+            // started with or without embeddings without visiting the settings page.
+            let ai_ready = state
+                .cfg
+                .ai
+                .model_path
+                .as_ref()
+                .is_some_and(|p| p.is_file())
+                && state
+                    .cfg
+                    .ai
+                    .runtime_path
+                    .as_ref()
+                    .is_some_and(|p| p.is_file());
+            ui.add_enabled_ui(ai_ready, |ui| {
+                ui.checkbox(&mut state.cfg.ai.enabled, "启用 AI 扫描（嵌入通道）")
+                    .on_hover_text(if ai_ready {
+                        "扫描时计算关键帧嵌入；关闭后只做音频与画面指纹，重新开启需要重扫"
+                    } else {
+                        "需要先在设置页下载 ONNX Runtime 和 DINOv2 模型"
+                    });
+            });
             if icons::labeled_button(
                 ui,
                 Icon::Copy,
@@ -176,7 +240,12 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
                     caption(
                         ui,
                         palette,
-                        &format!("{} / {}", task.done, task.total.max(task.done)),
+                        &format!(
+                            "{} / {} · {}",
+                            task.done,
+                            task.total.max(task.done),
+                            format_percent(task.ratio())
+                        ),
                     );
                     if let Some(eta) = task.eta() {
                         caption(ui, palette, &format!("剩余 {}", short_duration(eta)));
@@ -267,14 +336,7 @@ fn metric(ui: &mut Ui, palette: &Palette, label: &str, value: &str) {
 }
 
 fn short_duration(d: std::time::Duration) -> String {
-    let secs = d.as_secs();
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        format!("{}m{:02}s", secs / 60, secs % 60)
-    } else {
-        format!("{}h{:02}m", secs / 3600, (secs / 60) % 60)
-    }
+    crate::model::format_duration(d)
 }
 
 /// Duplicate and similar pages: groups with expandable members.
@@ -384,10 +446,18 @@ fn group_card(
                 );
                 badge(
                     ui,
-                    kind_label(group.kind),
-                    kind_color(group.kind, palette),
+                    kind_label(group.display_kind),
+                    kind_color(group.display_kind, palette),
                     true,
                 );
+                let score = group.best_score();
+                if score > 0.0 {
+                    caption(
+                        ui,
+                        palette,
+                        &components::score_text(group.display_kind, score),
+                    );
+                }
                 ui.label(
                     RichText::new(format!(
                         "{} 个成员 · 可释放 {}",
@@ -934,6 +1004,45 @@ fn settings(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette:
 
             ui.add_space(10.0);
             card(ui, palette, |ui| {
+                section_title(ui, palette, "网络代理");
+                ui.add_space(4.0);
+                caption(ui, palette, "只影响外部组件的下载，扫描不联网。");
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    for (mode, label) in [
+                        (cs_core::ProxyMode::Off, "不使用代理"),
+                        (cs_core::ProxyMode::System, "自动使用系统代理"),
+                        (cs_core::ProxyMode::Manual, "手动输入代理地址"),
+                    ] {
+                        if ui
+                            .selectable_label(state.cfg.network.proxy_mode == mode, label)
+                            .clicked()
+                        {
+                            state.cfg.network.proxy_mode = mode;
+                        }
+                    }
+                });
+                if state.cfg.network.proxy_mode == cs_core::ProxyMode::Manual {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        caption(ui, palette, "代理地址");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.cfg.network.proxy_url)
+                                .hint_text("http://127.0.0.1:7897 或 socks5://127.0.0.1:1080")
+                                .desired_width(320.0),
+                        );
+                    });
+                }
+                ui.add_space(4.0);
+                caption(
+                    ui,
+                    palette,
+                    &cs_pipeline::components::proxy_summary(&state.cfg.network),
+                );
+            });
+
+            ui.add_space(10.0);
+            card(ui, palette, |ui| {
                 section_title(ui, palette, "外部组件");
                 ui.add_space(2.0);
                 caption(
@@ -941,7 +1050,11 @@ fn settings(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette:
                     palette,
                     "程序本体不内置这些组件。点击下载后自动解压并写入配置，无需手动改路径。",
                 );
-                caption(ui, palette, &cs_pipeline::components::proxy_summary());
+                caption(
+                    ui,
+                    palette,
+                    &cs_pipeline::components::proxy_summary(&state.cfg.network),
+                );
                 ui.add_space(6.0);
                 component_row(
                     ui,
@@ -1623,6 +1736,40 @@ mod tests {
         assert!(
             !text.contains("unique-needle"),
             "the toolbar must not draw a search field: {text}"
+        );
+    }
+
+    #[test]
+    fn the_duplicates_page_uses_duplicate_wording_not_similarity() {
+        let mut state = sample_state();
+        let text = render_page(Page::Duplicates, &mut state);
+        assert!(
+            text.contains("整段重复"),
+            "duplicate page names its relation: {text}"
+        );
+        assert!(
+            !text.contains("相似度低于配对阈值"),
+            "similar-only hint must not be drawn on the duplicate page: {text}"
+        );
+    }
+
+    #[test]
+    fn the_settings_page_offers_three_proxy_modes() {
+        let mut state = sample_state();
+        let text = render_page(Page::Settings, &mut state);
+        for label in ["不使用代理", "自动使用系统代理", "手动输入代理地址"] {
+            assert!(text.contains(label), "proxy mode {label} missing: {text}");
+        }
+    }
+
+    #[test]
+    fn the_scan_page_offers_ai_and_excludes() {
+        let mut state = sample_state();
+        let text = render_page(Page::Tasks, &mut state);
+        assert!(text.contains("启用 AI 扫描"), "AI toggle missing: {text}");
+        assert!(
+            text.contains("添加排除目录"),
+            "exclude control missing: {text}"
         );
     }
 

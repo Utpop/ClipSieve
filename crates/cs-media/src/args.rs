@@ -92,6 +92,65 @@ pub fn extract_one_args(
     args
 }
 
+/// Builds the argv that extracts both analysis frames for every timestamp in one
+/// process.
+///
+/// Scanning a file used to spawn two ffmpeg processes per sample (32x32 and 64x64),
+/// ten for the default five samples, each paying process start, probe and keyframe
+/// seek. One process with one input per timestamp decodes the same frames into a
+/// stacked rawvideo stream: each output row is a 32x32 frame padded on the right and
+/// a 64x64 frame beside it, so the caller receives both grids together. The pixels
+/// are identical to the separate extractions because the filter graph is the same
+/// scale chain, only composed.
+#[must_use]
+pub fn extract_fused_args(
+    path: &Path,
+    times_ms: &[u64],
+    threads: usize,
+) -> Vec<std::ffi::OsString> {
+    let base = base(threads);
+    let mut args: Vec<std::ffi::OsString> = base;
+    if times_ms.is_empty() {
+        return args;
+    }
+    for ms in times_ms {
+        args.push("-ss".into());
+        args.push(secs_arg(*ms).into());
+        args.push("-i".into());
+        args.push(path.as_os_str().to_os_string());
+    }
+    // Every input contributes one row: gray32 padded to 64 wide (so the row is 128
+    // bytes) next to a 64x64 gray frame. Rows are stacked vertically, so the output
+    // has one 8192-byte block per timestamp at a fixed stride.
+    let mut graph = String::new();
+    for (i, _) in times_ms.iter().enumerate() {
+        let row = format!(
+            "[{i}:v]trim=end_frame=1,split=2[a{i}][b{i}];             [a{i}]scale=32:32:flags=area,format=gray,pad=64:64:0:0[p32_{i}];             [b{i}]scale=64:64:flags=area,format=gray[p64_{i}];             [p32_{i}][p64_{i}]hstack[row{i}];"
+        );
+        graph.push_str(&row);
+    }
+    for i in 0..times_ms.len() {
+        graph.push_str(&format!("[row{i}]"));
+    }
+    if times_ms.len() > 1 {
+        graph.push_str(&format!("vstack=inputs={}[out]", times_ms.len()));
+    } else {
+        graph.push_str("[out]");
+    }
+    args.push("-filter_complex".into());
+    args.push(graph.into());
+    args.push("-map".into());
+    args.push("[out]".into());
+    args.push("-frames:v".into());
+    args.push("1".into());
+    args.push("-f".into());
+    args.push("rawvideo".into());
+    args.push("-pix_fmt".into());
+    args.push("gray".into());
+    args.push("pipe:1".into());
+    args
+}
+
 /// Builds the argv for the dense keyframe scan used by the AI pass.
 ///
 /// The three details that must survive: -skip_frame nokey keeps decoding cheap,

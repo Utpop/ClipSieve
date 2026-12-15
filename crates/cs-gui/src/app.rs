@@ -30,8 +30,10 @@ pub enum AppAction {
     /// Nothing requested.
     #[default]
     None,
-    /// Open the folder picker.
+    /// Open the folder picker to add a scan root.
     PickFolders,
+    /// Open the folder picker to add an excluded folder.
+    PickExcludes,
     /// Start scanning the queued roots.
     StartScan,
     /// Start comparing the stored library.
@@ -96,6 +98,16 @@ impl UiContext<'_> {
     }
 }
 
+/// Which list the folder picker's answer feeds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PickerTarget {
+    /// Add the picked folders as scan roots.
+    #[default]
+    Roots,
+    /// Add the picked folders to the exclusion list.
+    Excludes,
+}
+
 /// The application.
 pub struct ClipSieveApp {
     state: AppState,
@@ -109,8 +121,9 @@ pub struct ClipSieveApp {
     /// freeze the whole window for that time, which is exactly the kind of stall the
     /// engine thread exists to avoid.
     picker: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
-    /// True while the folder picker is open, so it is not opened twice.
-    picker_open: bool,
+    /// What the folder picker's answer is added to: scan roots or excluded folders.
+    picker_target: PickerTarget,
+
     /// Throttled writer for the remembered session.
     session_writer: SessionWriter,
     /// Page and filter the session file currently agrees with.
@@ -143,6 +156,7 @@ impl ClipSieveApp {
         // tool and a demo: without it every restart starts from an empty window and
         // the user has to find their library again.
         state.roots.clone_from(&session.roots);
+        state.excludes.clone_from(&session.excludes);
         state.page = session.page;
         state.view = session.view;
         state.sort = session.sort;
@@ -169,7 +183,8 @@ impl ClipSieveApp {
             engine,
             detail_width: session.detail_width,
             picker: None,
-            picker_open: false,
+            picker_target: PickerTarget::default(),
+
             session_writer,
             saved_page: session.page,
             saved_cfg,
@@ -297,6 +312,7 @@ impl ClipSieveApp {
         Session {
             version: crate::session::FORMAT_VERSION,
             roots: self.state.roots.clone(),
+            excludes: self.state.excludes.clone(),
             page: self.state.page,
             view: self.state.view,
             sort: self.state.sort,
@@ -358,8 +374,32 @@ impl ClipSieveApp {
             return;
         };
         self.picker = None;
-        self.picker_open = false;
+        let target = self.picker_target;
         let mut added = 0usize;
+        if target == PickerTarget::Excludes {
+            for path in paths {
+                // Excluding a folder that is not inside any scan root would do nothing;
+                // the walker only sees entries below the roots it starts from.
+                let inside_root = self.state.roots.iter().any(|root| path.starts_with(root));
+                if !inside_root {
+                    continue;
+                }
+                if !self.state.excludes.contains(&path) {
+                    self.state.excludes.push(path);
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                // An excluded folder inside a scan root was possibly scanned before;
+                // nothing is removed here, it just stops being visited from now on.
+                self.session_writer.mark_dirty();
+                self.state.notify(format!("已排除 {added} 个目录"), false);
+            } else {
+                self.state
+                    .notify("没有添加新的排除目录（需位于扫描目录内）", false);
+            }
+            return;
+        }
         for root in paths {
             if !self.state.roots.contains(&root) {
                 self.state.roots.push(root);
@@ -415,10 +455,12 @@ impl ClipSieveApp {
                     done,
                     total,
                     current,
+                    partial,
                 } => {
                     if let Some(task) = &mut self.state.task {
                         task.stage = stage;
                         task.done = done;
+                        task.partial = partial;
                         if total > 0 {
                             task.total = total;
                         }
@@ -531,11 +573,9 @@ impl ClipSieveApp {
                 // and the library is reloaded so the partial result is visible.
                 Event::ScanCancelled => {
                     self.state.notify("扫描已停止，已入库的部分保留", false);
-                    self.engine.send(Command::Reload);
                 }
                 Event::CompareCancelled => {
                     self.state.notify("比对已停止，已有结果保留", false);
-                    self.engine.send(Command::Reload);
                 }
                 Event::Failed(message) => {
                     self.state.error = Some(message);
@@ -561,9 +601,13 @@ impl ClipSieveApp {
     fn apply(&mut self, action: AppAction, ctx: &Context) {
         match action {
             AppAction::None => {}
-            AppAction::PickFolders => {
-                if !self.picker_open {
-                    self.picker_open = true;
+            AppAction::PickFolders | AppAction::PickExcludes => {
+                if self.picker.is_none() {
+                    self.picker_target = if matches!(action, AppAction::PickExcludes) {
+                        PickerTarget::Excludes
+                    } else {
+                        PickerTarget::Roots
+                    };
                     // The picker blocks on its own thread; the answer is collected by
                     // poll_picker on a later frame so the window keeps drawing.
                     let (tx, rx) = std::sync::mpsc::channel();
@@ -579,10 +623,13 @@ impl ClipSieveApp {
                 } else if self.state.is_busy() {
                     self.state.error = Some("已有任务在运行".into());
                 } else {
-                    self.state.task = Some(TaskState::new(TaskKind::Scan));
+                    let mut task = TaskState::new(TaskKind::Scan);
+                    task.ai_enabled = self.state.cfg.ai.enabled;
+                    self.state.task = Some(task);
                     self.state.error = None;
                     self.engine.send(Command::Scan {
                         roots: self.state.roots.clone(),
+                        excludes: self.state.excludes.clone(),
                     });
                     self.state.page = Page::Tasks;
                 }

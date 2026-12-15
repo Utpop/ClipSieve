@@ -23,6 +23,8 @@ pub enum Command {
     Scan {
         /// Folders to scan.
         roots: Vec<PathBuf>,
+        /// Folders whose subtrees are skipped.
+        excludes: Vec<PathBuf>,
     },
     /// Compare everything already in the database.
     Compare,
@@ -95,6 +97,8 @@ pub enum Event {
         total: u64,
         /// File the progress belongs to, when the stage reports one.
         current: Option<PathBuf>,
+        /// Fraction of the current unit already done, in 0..1.
+        partial: f32,
     },
     /// The walk finished and scanning is about to start.
     Planned {
@@ -506,7 +510,7 @@ impl EngineThread {
                 continue;
             };
             match command {
-                Command::Scan { roots } => self.start_scan(roots),
+                Command::Scan { roots, excludes } => self.start_scan(roots, excludes),
                 Command::Compare => self.start_compare(),
                 Command::Reload => self.reload(),
                 Command::Export { path } => self.export(path),
@@ -587,6 +591,7 @@ impl EngineThread {
         }
         let tx = self.tx.clone();
         let repaint = std::sync::Arc::clone(&self.repaint);
+        let network = self.cfg.network.clone();
         let cancel = CancelToken::new();
         self.download_cancel = Some(cancel.clone());
         self.send(Event::DownloadProgress {
@@ -605,13 +610,14 @@ impl EngineThread {
                         }
                     }
                 };
-                let result = components::download(kind, &cancel, |p: DownloadProgress| {
-                    send(Event::DownloadProgress {
-                        kind,
-                        done: p.done,
-                        total: p.total,
+                let result =
+                    components::download(kind, &network, &cancel, |p: DownloadProgress| {
+                        send(Event::DownloadProgress {
+                            kind,
+                            done: p.done,
+                            total: p.total,
+                        });
                     });
-                });
                 match result {
                     Ok(paths) => send(Event::Downloaded { kind, paths }),
                     Err(PipelineError::Cancelled) => send(Event::DownloadFailed {
@@ -666,7 +672,7 @@ impl EngineThread {
         self.send(Event::Idle);
     }
 
-    fn start_scan(&mut self, roots: Vec<PathBuf>) {
+    fn start_scan(&mut self, roots: Vec<PathBuf>, excludes: Vec<PathBuf>) {
         if roots.is_empty() {
             self.send(Event::Failed("请先添加扫描目录".into()));
             return;
@@ -676,6 +682,7 @@ impl EngineThread {
         }
         let request = ScanRequest {
             roots,
+            excludes,
             cfg: self.cfg.clone(),
         };
         let cancel = self.cancel.clone();
@@ -687,7 +694,9 @@ impl EngineThread {
                 run::run_scan(&request, tx, &cancel, &pause)
             });
             match result {
-                Ok(report) => emit(&events, &repaint, Event::ScanDone(report)),
+                // ScanFinished was already translated into ScanDone by run_with_events;
+                // emitting it here as well recorded every run twice in the history.
+                Ok(_) => {}
                 Err(PipelineError::Cancelled) => {
                     // A cancelled scan keeps whatever it managed to store, so the library is
                     // reloaded and the user sees the partial result. The note is a notice,
@@ -711,7 +720,8 @@ impl EngineThread {
             let result =
                 run_with_events(&events, &repaint, |tx| run::run_compare(&cfg, tx, &cancel));
             match result {
-                Ok(report) => emit(&events, &repaint, Event::CompareDone(report)),
+                // CompareFinished already reached the window through run_with_events.
+                Ok(_) => {}
                 Err(PipelineError::Cancelled) => emit(&events, &repaint, Event::CompareCancelled),
                 Err(e) => emit(&events, &repaint, Event::Failed(e.to_string())),
             }
@@ -750,6 +760,11 @@ impl EngineThread {
         if let Some(handle) = self.job.take() {
             let _ = handle.join();
         }
+        // The run is done: reload the library before telling the window the engine is
+        // idle. ScanDone and CompareDone only carried counters, so without this the
+        // pages kept showing the previous library until the user pressed F5, which is
+        // exactly what "比对结束后结果没有更新" was.
+        self.reload();
         self.end();
     }
 
@@ -850,11 +865,13 @@ fn translate(event: RunEvent) -> Option<Event> {
             done,
             total,
             current,
+            partial,
         } => Some(Event::Progress {
             stage,
             done,
             total,
             current,
+            partial,
         }),
         RunEvent::WalkDone {
             found,
@@ -890,6 +907,7 @@ mod tests {
             done: 3,
             total: 10,
             current: Some(PathBuf::from("a.mp4")),
+            partial: 0.25,
         });
         match e {
             Some(Event::Progress {
@@ -897,7 +915,9 @@ mod tests {
                 done,
                 total,
                 current,
+                partial,
             }) => {
+                assert!((partial - 0.25).abs() < 1e-6);
                 assert_eq!(stage, Stage::Hashing);
                 assert_eq!(done, 3);
                 assert_eq!(total, 10);

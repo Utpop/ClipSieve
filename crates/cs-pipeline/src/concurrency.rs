@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
 
-use cs_core::{CancelToken, Config, PauseToken, ProgressSink, Stage};
+use cs_core::{CancelToken, Config, PauseToken, Progress, ProgressSink, Stage};
 use cs_media::MediaTools;
 use cs_store::FileStatus;
 use tracing::{debug, warn};
@@ -67,6 +67,23 @@ pub fn plan_groups(files: &[WalkedFile], cfg: &Config, roots: &[PathBuf]) -> Vec
     groups
 }
 
+/// Forwards per-file progress from a worker onto the scan message channel.
+struct WorkerSink {
+    tx: std::sync::mpsc::SyncSender<ScanMessage>,
+    index: usize,
+}
+
+impl ProgressSink for WorkerSink {
+    fn report(&self, progress: Progress) {
+        let partial = progress.partial.max(progress.ratio());
+        let _ = self.tx.send(ScanMessage::Progress {
+            index: self.index,
+            stage: progress.stage,
+            partial,
+        });
+    }
+}
+
 /// One finished file, tagged with the position it occupied in the plan.
 #[derive(Debug)]
 pub struct ScanResult {
@@ -93,6 +110,19 @@ pub enum ScanMessage {
         /// File being read.
         path: PathBuf,
     },
+    /// A worker reported partial progress inside one file.
+    ///
+    /// A file can take minutes to decode, so reporting only whole files left the bar
+    /// sitting at zero and then jumping; this carries the fraction of the current
+    /// file that is done to the writer.
+    Progress {
+        /// Position in the flattened plan.
+        index: usize,
+        /// Stage the worker is in.
+        stage: Stage,
+        /// Fraction of this file already processed, in 0..1.
+        partial: f32,
+    },
     /// A worker finished one file.
     ///
     /// Boxed because a finished file carries its decoded samples and word stream:
@@ -116,7 +146,7 @@ pub fn scan_all(
     let total: usize = groups.iter().map(|g| g.files.len()).sum();
     let (tx, rx) = sync_channel::<ScanMessage>(64);
     sink.report(cs_core::Progress::new(
-        Stage::Probing,
+        Stage::Hashing,
         0,
         u64::try_from(total).unwrap_or(0),
     ));
@@ -204,13 +234,20 @@ fn run_group(
             {
                 return;
             }
+            // Per-file progress goes onto the same channel as the results: the writer
+            // thread owns the run's progress counters, and this keeps the order of
+            // "progress" and "finished" messages for one file.
+            let sink = WorkerSink {
+                tx: tx.clone(),
+                index: base_index + i,
+            };
             let outcome = scan_file(
                 &tools,
                 &file.path,
                 file.size,
                 file.mtime_ns,
                 &cfg,
-                &cs_core::NoopSink,
+                &sink,
                 &cancel,
             );
             debug!(path = %file.path.display(), "worker finished");

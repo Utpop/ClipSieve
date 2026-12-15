@@ -38,6 +38,8 @@ pub enum RunEvent {
         total: u64,
         /// File the progress belongs to, when the stage knows one.
         current: Option<PathBuf>,
+        /// Fraction of the current unit already done, in 0..1.
+        partial: f32,
     },
     /// The walk finished; scanning is about to start.
     WalkDone {
@@ -145,6 +147,8 @@ pub struct Library {
 pub struct ScanRequest {
     /// Folders to walk.
     pub roots: Vec<PathBuf>,
+    /// Folders whose subtrees are skipped.
+    pub excludes: Vec<PathBuf>,
     /// Configuration to scan with.
     pub cfg: Config,
 }
@@ -202,7 +206,8 @@ pub fn run_scan(
     let key = cs_store::fingerprint_key(cfg, &tools.version().key());
 
     send(tx, RunEvent::Stage(Stage::Probing));
-    let opts = WalkOptions::new(req.roots.clone());
+    let mut opts = WalkOptions::new(req.roots.clone());
+    opts.excludes.clone_from(&req.excludes);
     let mut unreadable = 0usize;
     let found = walk(&opts, cancel, |path, err| {
         unreadable += 1;
@@ -249,6 +254,9 @@ pub fn run_scan(
         // The plan order, not the arrival order, drives the reported progress: a
         // worker finishing early must not move the bar backwards.
         let mut done = 0usize;
+        // Fraction of each file currently being decoded, by plan position. Summed into
+        // the reported partial so several workers' progress all shows up.
+        let mut inflight: HashMap<usize, f32> = HashMap::new();
         // A checkpoint flushes the write-ahead log into the database file. Without
         // one the log only flushes when SQLite decides it is large enough, so a scan
         // that is killed after twenty minutes can lose all of it. Doing it on a
@@ -285,8 +293,30 @@ pub fn run_scan(
                     send(tx, RunEvent::FileStarted { index, total, path });
                     continue;
                 }
+                // Partial progress inside one file: shown as a fractional unit so the
+                // bar moves while a long file decodes, but never counted as a file.
+                ScanMessage::Progress {
+                    index,
+                    stage,
+                    partial,
+                } => {
+                    inflight.insert(index, partial.clamp(0.0, 1.0));
+                    let pending: f32 = inflight.values().sum();
+                    send(
+                        tx,
+                        RunEvent::Progress {
+                            stage,
+                            done: u64::try_from(done).unwrap_or(0),
+                            total: u64::try_from(total).unwrap_or(0),
+                            current: None,
+                            partial: pending,
+                        },
+                    );
+                    continue;
+                }
                 ScanMessage::Finished(result) => *result,
             };
+            inflight.remove(&result.index);
             done += 1;
             if last_checkpoint.elapsed() >= checkpoint_every {
                 let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
@@ -343,6 +373,7 @@ pub fn run_scan(
                     // The finished file moved its path into the stored event, so the
                     // status line keeps the name it already received from Started.
                     current: None,
+                    partial: inflight.values().sum::<f32>(),
                 },
             );
         }
@@ -388,6 +419,7 @@ impl ProgressSink for ForwardSink<'_> {
                 done: progress.done,
                 total: progress.total,
                 current: progress.current,
+                partial: progress.partial,
             },
         );
     }
@@ -442,6 +474,7 @@ pub fn run_compare(
                     done: u64::try_from(index).unwrap_or(0),
                     total: load_total,
                     current: Some(row.path.clone()),
+                    partial: 0.0,
                 },
             );
         }
@@ -489,6 +522,7 @@ pub fn run_compare(
             done: load_total,
             total: load_total,
             current: None,
+            partial: 0.0,
         },
     );
     cancel.check().map_err(|_| PipelineError::Cancelled)?;

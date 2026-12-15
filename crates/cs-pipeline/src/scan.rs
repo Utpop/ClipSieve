@@ -11,7 +11,7 @@ use cs_core::fingerprint::{AudioFingerprint, AudioState};
 use cs_core::types::{Gray32, Gray64, MediaInfo, QuantEmbedding, Rgb224};
 use cs_core::{CancelToken, Config, ProgressSink, Stage};
 use cs_fingerprint::{build_samples, classify, plan_sample_times, ChromaWordStream};
-use cs_media::{Frame, MediaTools, SampleKind};
+use cs_media::MediaTools;
 use cs_store::{FileRow, FileStatus};
 use tracing::{debug, info, warn};
 
@@ -56,23 +56,39 @@ pub fn scan_file(
         }
     };
 
-    sink.report(cs_core::Progress::new(Stage::Hashing, 0, 1));
+    // Fraction of one file: probing 0.05, visual frames 0.15, audio 0.55, dense 0.25.
+    let report = |stage: Stage, partial: f32| {
+        let mut p = cs_core::Progress::new(stage, 0, 1);
+        p.partial = partial;
+        sink.report(p);
+    };
+    report(Stage::Hashing, 0.05);
     let duration_ms = cs_core::time::to_ms(info.duration);
     let times_ms = plan_sample_times(duration_ms, &cfg.visual);
-    let frames = extract_gray32(tools, path, &times_ms, cancel)?;
-    let analysis = extract_gray64(tools, path, &times_ms, cancel)?;
+    let durations: Vec<Duration> = times_ms
+        .iter()
+        .map(|ms| Duration::from_millis(*ms))
+        .collect();
+    let pairs = tools.extract_fused_samples(path, &durations, cancel)?;
+    let frames: Vec<Option<Gray32>> = pairs.iter().map(|(g, _)| g.clone()).collect();
+    let analysis: Vec<Gray64> = pairs.into_iter().filter_map(|(_, g)| g).collect();
     let samples = build_samples(&times_ms, &frames, &analysis, &cfg.visual);
+    report(Stage::Hashing, 0.15);
 
-    sink.report(cs_core::Progress::new(Stage::AudioFp, 0, 1));
+    report(Stage::Hashing, 0.15);
     let audio = fingerprint_audio(tools, path, &info, cfg, cancel)?;
+    report(Stage::Hashing, 0.55);
 
     let mut dense = None;
     let mut dense_interval_ms = 5000u32;
     if cfg.ai.enabled {
-        let (frames, interval) = sample_dense(tools, path, &info, cfg, cancel)?;
+        let (frames, interval) = sample_dense(tools, path, &info, cfg, cancel, |fraction| {
+            report(Stage::Hashing, 0.55 + 0.45 * fraction);
+        })?;
         dense = Some(frames);
         dense_interval_ms = u32::try_from(interval).unwrap_or(5000);
     }
+    report(Stage::Hashing, 1.0);
 
     let status = match audio.state {
         AudioState::NoAudio => FileStatus::NoAudio,
@@ -149,46 +165,6 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn extract_gray32(
-    tools: &MediaTools,
-    path: &Path,
-    times_ms: &[u64],
-    cancel: &CancelToken,
-) -> Result<Vec<Option<Gray32>>, PipelineError> {
-    let durations: Vec<Duration> = times_ms
-        .iter()
-        .map(|ms| Duration::from_millis(*ms))
-        .collect();
-    let frames = tools.extract_samples(path, &durations, SampleKind::Gray32, cancel)?;
-    Ok(frames
-        .into_iter()
-        .map(|f| match f {
-            Some(Frame::Gray32(g)) => Some(g),
-            _ => None,
-        })
-        .collect())
-}
-
-fn extract_gray64(
-    tools: &MediaTools,
-    path: &Path,
-    times_ms: &[u64],
-    cancel: &CancelToken,
-) -> Result<Vec<Gray64>, PipelineError> {
-    let durations: Vec<Duration> = times_ms
-        .iter()
-        .map(|ms| Duration::from_millis(*ms))
-        .collect();
-    let frames = tools.extract_samples(path, &durations, SampleKind::Gray64, cancel)?;
-    Ok(frames
-        .into_iter()
-        .filter_map(|f| match f {
-            Some(Frame::Gray64(g)) => Some(g),
-            _ => None,
-        })
-        .collect())
-}
-
 /// Streams the first audio track through the chroma extractor.
 fn fingerprint_audio(
     tools: &MediaTools,
@@ -236,6 +212,7 @@ fn sample_dense(
     info: &MediaInfo,
     cfg: &Config,
     cancel: &CancelToken,
+    mut progress: impl FnMut(f32),
 ) -> Result<(Vec<Option<QuantEmbedding>>, u64), PipelineError> {
     let duration_ms = cs_core::time::to_ms(info.duration);
     let (source_interval, _clip_interval) = cs_ai::grid_intervals(
@@ -259,6 +236,10 @@ fn sample_dense(
     let mut pending: Vec<(u64, Rgb224)> = Vec::with_capacity(cfg.ai.max_batch.max(1));
     let mut embed_error: Option<PipelineError> = None;
     let interval = Duration::from_millis(source_interval);
+    // An estimate of how many frames will come: the timeline length is the same
+    // formula the sampler uses for its cap, so the fraction reaches 1 at the end.
+    let expected = timeline.len().max(1) as f32;
+    let mut embedded = 0usize;
     tools.stream_dense_frames(
         path,
         interval,
@@ -277,6 +258,9 @@ fn sample_dense(
                     embed_pending(&model, cfg, &mut pending, &mut timeline, source_interval)
                 {
                     embed_error = Some(e);
+                } else {
+                    embedded += cfg.ai.max_batch.max(1);
+                    progress((embedded as f32 / expected).min(0.99));
                 }
             }
         },
@@ -286,6 +270,7 @@ fn sample_dense(
         return Err(e);
     }
     embed_pending(&model, cfg, &mut pending, &mut timeline, source_interval)?;
+    progress(1.0);
     Ok((timeline, source_interval))
 }
 

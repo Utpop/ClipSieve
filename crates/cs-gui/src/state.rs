@@ -69,6 +69,11 @@ pub struct TaskState {
     pub failures: usize,
     /// Files that were fingerprinted and stored so far.
     pub stored: usize,
+    /// Whether the AI embedding pass is enabled for this run.
+    pub ai_enabled: bool,
+    /// Units of work in progress, fractional: the sum of the per-file fractions
+    /// reported by all workers. May exceed 1 while several files decode at once.
+    pub partial: f32,
 }
 
 impl TaskState {
@@ -91,6 +96,8 @@ impl TaskState {
             workers: 0,
             failures: 0,
             stored: 0,
+            ai_enabled: false,
+            partial: 0.0,
         }
     }
 
@@ -100,7 +107,9 @@ impl TaskState {
         if self.total == 0 {
             return 0.0;
         }
-        (self.done as f32 / self.total as f32).clamp(0.0, 1.0)
+        // The current file contributes its fractional progress: without it a scan of a
+        // few large files sat at 0/N for minutes and then jumped to N/N.
+        ((self.done as f32 + self.partial.max(0.0)) / self.total as f32).clamp(0.0, 1.0)
     }
 
     /// Elapsed time since the task started.
@@ -112,12 +121,21 @@ impl TaskState {
     /// Estimated remaining time, when enough progress was observed.
     #[must_use]
     pub fn eta(&self) -> Option<Duration> {
-        if self.done < 3 || self.total == 0 {
+        // A fraction of any file counts as a sample now that workers report partial
+        // progress; waiting for three whole files delayed the estimate by minutes.
+        let progress = self.done as f64 + f64::from(self.partial.max(0.0));
+        if progress < 1.0 || self.total == 0 {
             return None;
         }
         let elapsed = self.elapsed().as_secs_f64();
-        let per_unit = elapsed / self.done as f64;
-        let left = self.total.saturating_sub(self.done) as f64;
+        let progress = self.done as f64 + f64::from(self.partial.max(0.0));
+        let left = self.total as f64 - progress;
+        // Once every unit is done there is nothing left to estimate; showing "剩余 0s"
+        // while the compare stages still run reads as if the work had finished.
+        if left <= 0.0 {
+            return None;
+        }
+        let per_unit = elapsed / progress.max(1.0);
         Duration::try_from_secs_f64(per_unit * left).ok()
     }
 
@@ -231,6 +249,8 @@ pub struct AppState {
     pub history: Vec<HistoryEntry>,
     /// Folders queued for the next scan.
     pub roots: Vec<PathBuf>,
+    /// Folders whose subtrees are skipped by the next scan.
+    pub excludes: Vec<PathBuf>,
     /// Theme choice.
     pub theme: ThemeChoice,
     /// Open dialog.
@@ -312,6 +332,7 @@ impl AppState {
             compare: None,
             history: Vec::new(),
             roots: Vec::new(),
+            excludes: Vec::new(),
             theme: ThemeChoice::default(),
             dialog: Dialog::None,
             toast: None,
@@ -484,6 +505,25 @@ mod tests {
             (8..=12).contains(&eta.as_secs()),
             "ten seconds for five of ten leaves about ten: {eta:?}"
         );
+    }
+
+    #[test]
+    fn partial_progress_moves_the_bar_before_a_file_finishes() {
+        let mut task = TaskState::new(TaskKind::Scan);
+        task.total = 2;
+        task.partial = 0.5;
+        assert!((task.ratio() - 0.25).abs() < 1e-4);
+        // Two workers each half done contribute a full unit between them.
+        task.partial = 1.0;
+        assert!((task.ratio() - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn no_remaining_time_once_every_unit_is_done() {
+        let mut task = TaskState::new(TaskKind::Compare);
+        task.total = 10;
+        task.done = 10;
+        assert!(task.eta().is_none());
     }
 
     #[test]

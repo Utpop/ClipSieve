@@ -16,7 +16,8 @@ pub mod types;
 pub mod version;
 
 pub use config::{
-    AiConfig, AudioConfig, Config, MatchConfig, MediaConfig, StoreConfig, VisualConfig,
+    AiConfig, AudioConfig, Config, MatchConfig, MediaConfig, NetworkConfig, ProxyMode, StoreConfig,
+    VisualConfig,
 };
 pub use error::CoreError;
 pub use fingerprint::{AudioFingerprint, AudioState, Border, DenseTimeline, VisualSample};

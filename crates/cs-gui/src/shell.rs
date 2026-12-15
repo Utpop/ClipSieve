@@ -12,7 +12,9 @@ use crate::components::{
     PREVIEW_H, PREVIEW_W,
 };
 use crate::icons::{self, Icon};
-use crate::model::{format_bytes, format_clock, format_clock_precise, format_percent, Page};
+use crate::model::{
+    format_bytes, format_clock, format_clock_precise, format_duration, format_percent, Page,
+};
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 
@@ -621,11 +623,11 @@ pub fn status_bar(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
             Some(task) => {
                 let eta = task
                     .eta()
-                    .map(|d| format!(" · 剩余 {}s", d.as_secs()))
+                    .map(|d| format!(" · 剩余 {}", format_duration(d)))
                     .unwrap_or_default();
                 (
                     format!(
-                        "{} · {} · {}/{}{}",
+                        "{} · {} · {}/{} · {}{}",
                         task.kind.label(),
                         if task.paused {
                             "已暂停"
@@ -634,6 +636,7 @@ pub fn status_bar(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
                         },
                         task.done,
                         task.total.max(task.done),
+                        format_percent(task.ratio()),
                         eta
                     ),
                     if task.paused {
