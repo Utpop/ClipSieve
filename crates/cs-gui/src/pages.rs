@@ -18,8 +18,8 @@ use crate::components::{
 };
 use crate::icons::{self, Icon};
 use crate::model::{
-    format_bytes, format_clock, format_clock_precise, format_percent, shorten_path, GroupView,
-    Page, PairView, SortKey, ViewMode,
+    format_bytes, format_clock, format_clock_precise, format_percent, shorten_path, ClipTab,
+    GroupView, Page, PairView, SortKey, ViewMode,
 };
 use crate::state::{AppState, TaskKind};
 use crate::theme::{self, Palette, RADIUS};
@@ -623,36 +623,68 @@ fn group_card(
 
 /// The sub-clip page: a pair list plus a two track comparison.
 fn clips(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &Palette) {
+    let (contained, partial) = state.library.clip_counts();
     page_header(
         ui,
         palette,
         "重复片段",
-        &format!("{} 对片段包含", state.library.count_for(Page::Clips)),
+        &format!(
+            "共 {} 对 · 可放心删除 {contained} 对 · 需人工审查 {partial} 对",
+            contained + partial
+        ),
     );
     library_toolbar(ui, ctx, state, palette);
-    ui.add_space(6.0);
+    ui.add_space(8.0);
+    clip_tab_selector(ui, ctx, state, palette);
+    ui.add_space(8.0);
 
-    let pairs = state
+    let tab = state.clip_tab;
+    let pairs: Vec<PairView> = state
         .library
-        .pairs_for(Page::Clips, &state.filter, state.sort);
+        .pairs_for(Page::Clips, &state.filter, state.sort)
+        .into_iter()
+        .filter(|p| match tab {
+            ClipTab::Contained => p.is_fully_contained(),
+            ClipTab::Partial => !p.is_fully_contained(),
+        })
+        .collect();
     if pairs.is_empty() {
         let (title, hint) = if state.library.is_empty() {
             ("库是空的", "先扫描目录并运行比对，再回到这里。")
-        } else if !state.filter.is_empty() {
-            ("没有符合筛选的片段", "清除筛选条件后重新查看。")
-        } else {
+        } else if state.library.count_for(Page::Clips) == 0 {
             (
                 "没有片段包含",
                 "片段包含需要音频或嵌入通道命中；确认设置里已启用对应选项。",
             )
+        } else if state.filter.is_empty() {
+            match tab {
+                ClipTab::Contained => (
+                    "没有可放心删除的片段",
+                    "还没有找到被主视频完整包含的片段。切换上方「不完全包含」看看需人工审查的片段。",
+                ),
+                ClipTab::Partial => (
+                    "没有需要人工审查的片段",
+                    "所有找到的片段都完整包含在源文件里，可以放心删除。",
+                ),
+            }
+        } else {
+            ("没有符合筛选的片段", "清除筛选条件后重新查看。")
         };
         empty_state(ui, palette, Icon::Scissors, title, hint);
         return;
     }
 
     // The same treatment as the group list: a comparison card is the most expensive
-    // widget on any page, so only the ones on screen are built.
-    let keys: Vec<u64> = (0..pairs.len() as u64).collect();
+    // widget on any page, so only the ones on screen are built. The key carries the
+    // active category, so cards in one tab never inherit the measured heights of
+    // cards in the other tab.
+    let tab_key: u64 = match tab {
+        ClipTab::Contained => 0,
+        ClipTab::Partial => 1,
+    };
+    let keys: Vec<u64> = (0..pairs.len() as u64)
+        .map(|index| (tab_key << 32) | index)
+        .collect();
     let mut pending: Option<AppAction> = None;
     let mut cards = std::mem::take(&mut state.pair_list);
     cards.show(ui, "pairs-list", &keys, 8.0, |card_ui, index| {
@@ -670,7 +702,94 @@ fn clips(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
     }
 }
 
-/// One side by side comparison card.
+/// The two category tabs at the top of the clip page.
+///
+/// "Fully contained" means the source holds every frame of the clip for practical
+/// purposes, so the clip is safe to delete. Everything else goes under "not fully
+/// contained" and asks for a human look. Each tab states its own meaning, so the
+/// distinction is visible before a single card is read.
+fn clip_tab_selector(
+    ui: &mut Ui,
+    ctx: &mut UiContext<'_>,
+    state: &mut AppState,
+    palette: &Palette,
+) {
+    let (contained, partial) = state.library.clip_counts();
+    let spacing = ui.spacing().item_spacing.x;
+    let width = ((ui.available_width() - spacing) * 0.5).max(160.0);
+    ui.horizontal(|ui| {
+        for (tab, count, title, hint, accent) in [
+            (
+                ClipTab::Contained,
+                contained,
+                "完全包含",
+                "主视频完整包含片段，可以放心删除",
+                theme::SUCCESS,
+            ),
+            (
+                ClipTab::Partial,
+                partial,
+                "不完全包含",
+                "片段有部分内容对不上，需要人工审查",
+                theme::WARN,
+            ),
+        ] {
+            let selected = state.clip_tab == tab;
+            let (rect, response) = ui.allocate_exact_size(vec2(width, 50.0), egui::Sense::click());
+            if response.hovered() && !selected {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let fill = if selected {
+                palette.selected
+            } else if response.hovered() {
+                palette.hover
+            } else {
+                palette.canvas
+            };
+            let border = if selected { accent } else { palette.border };
+            let painter = ui.painter();
+            painter.rect_filled(rect, egui::CornerRadius::same(RADIUS), fill);
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::same(RADIUS),
+                Stroke::new(if selected { 1.5 } else { 1.0 }, border),
+                egui::StrokeKind::Inside,
+            );
+            let title_color = if selected { accent } else { palette.text };
+            let title_galley = painter.layout_no_wrap(
+                format!("{title}  {count} 对"),
+                egui::FontId::new(14.0, egui::FontFamily::Proportional),
+                title_color,
+            );
+            painter.galley(
+                egui::pos2(rect.left() + 12.0, rect.top() + 7.0),
+                title_galley,
+                title_color,
+            );
+            let hint_galley = painter.layout(
+                hint.to_owned(),
+                egui::FontId::new(11.0, egui::FontFamily::Proportional),
+                palette.text_weak,
+                (rect.width() - 24.0).max(40.0),
+            );
+            painter.galley(
+                egui::pos2(rect.left() + 12.0, rect.top() + 28.0),
+                hint_galley,
+                palette.text_weak,
+            );
+            if response.clicked() && !selected {
+                state.clip_tab = tab;
+                state.pair_list.clear();
+                ctx.action = AppAction::SaveSession;
+            }
+        }
+    });
+}
+
+/// One side by side comparison card. The first row states the verdict `completely
+/// contained, safe to delete` or `not completely contained, review before deleting`,
+/// the timeline shows where the matched and unmatched audio sit, and the sentence
+/// under it records the covered duration and the remaining gap in seconds.
 fn pair_card(
     ui: &mut Ui,
     ctx: &mut UiContext<'_>,
@@ -688,6 +807,7 @@ fn pair_card(
     };
     let clip = state.library.files.get(&clip_id).cloned();
     let source = state.library.files.get(&source_id).cloned();
+    let contained = pair.is_fully_contained();
 
     egui::Frame::new()
         .fill(palette.canvas)
@@ -695,26 +815,7 @@ fn pair_card(
         .corner_radius(egui::CornerRadius::same(RADIUS))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                badge(
-                    ui,
-                    kind_label(pair.kind),
-                    kind_color(pair.kind, palette),
-                    true,
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "共享 {} · 偏移 {}",
-                        format_clock(pair.shared_ms()),
-                        format_clock_precise(pair.offset_ms)
-                    ))
-                    .text_style(icons::TextStyleName::Caption.font())
-                    .color(palette.text_weak),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    components::algorithm_chips(ui, pair.algorithms, palette);
-                });
-            });
+            title_row(ui, palette, pair, contained);
             ui.add_space(6.0);
 
             let (Some(clip), Some(source)) = (clip, source) else {
@@ -727,14 +828,9 @@ fn pair_card(
             // a missing piece of audio when the audio actually matched through.
             let merged = cs_core::types::merge_ranges(pair.segments.clone());
             // The clip's shared intervals are expressed on the source timeline; on
-            // its own timeline the same content starts at offset zero.
-            let clip_segments: Vec<cs_core::TimeRange> = merged
-                .iter()
-                .map(|s| {
-                    let start = s.start_ms.saturating_sub(pair.offset_ms);
-                    cs_core::TimeRange::new(start, start + s.len_ms())
-                })
-                .collect();
+            // its own timeline the same content starts at offset zero. Clamp to the
+            // clip length so ranges outside the shorter file cannot draw past its edge.
+            let clip_segments = pair.clip_segments();
 
             let response = dual_timeline(
                 ui,
@@ -747,23 +843,12 @@ fn pair_card(
                 palette,
             );
             response.on_hover_text(
-                "蓝色区间是声音指纹对得上的内容，中间断开的白色区间是对不上的部分。上排按源文件时长画，下排按片段时长画，所以同一段内容在两排的位置和宽度不同。",
+                "蓝色是对上的部分，白色是对不上的部分。上排是源文件，下排是片段，两排各按自己的时长画。",
             );
-            // The count and total spell out what the picture shows: several blocks are
-            // genuinely separate matched ranges, not one broken range.
-            let total_ms: u64 = merged.iter().map(cs_core::TimeRange::len_ms).sum();
-            caption(
-                ui,
-                palette,
-                &format!(
-                    "对上的区间共 {} 段，合计 {}；断开的 {} 段是声音对不上的部分。",
-                    merged.len(),
-                    format_clock(total_ms),
-                    merged.len().saturating_sub(1)
-                ),
-            );
-
+            ui.add_space(4.0);
+            coverage_summary(ui, palette, pair, contained);
             ui.add_space(6.0);
+
             // Both halves are given an explicit width. ui.available_width() inside the
             // loop is the running remainder, so measuring from it made the second column
             // narrower than the first and pushed its metadata out of the card. The gap
@@ -830,18 +915,62 @@ fn pair_card(
                     ui,
                     palette,
                     &format!(
-                        "源 {} · 片段 {} · 覆盖 {:.0}%",
+                        "源 {} · 片段 {} · 偏移 {}",
                         format_clock(source.duration_ms),
                         format_clock(clip.duration_ms),
-                        if clip.duration_ms == 0 {
-                            0.0
-                        } else {
-                            pair.shared_ms() as f32 / clip.duration_ms as f32 * 100.0
-                        }
+                        format_clock_precise(pair.offset_ms)
                     ),
                 );
             });
         });
+}
+
+/// The header row of one comparison card: what kind of match it is and how much
+/// of the clip matched, stated in words instead of leaving the numbers to be
+/// interpreted.
+fn title_row(ui: &mut Ui, palette: &Palette, pair: &PairView, contained: bool) {
+    ui.horizontal(|ui| {
+        let (label, color) = if contained {
+            ("完全包含 · 可放心删除", theme::SUCCESS)
+        } else {
+            ("不完全包含 · 需人工审查", theme::WARN)
+        };
+        badge(ui, label, color, true);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            components::algorithm_chips(ui, pair.algorithms, palette);
+        });
+    });
+}
+
+/// Formats a short remaining gap, keeping sub-second precision visible so a
+/// 0.3 second boundary loss does not read as "0:00".
+fn format_gap(ms: u64) -> String {
+    if ms < 60_000 {
+        format!("{:.1} 秒", ms as f64 / 1000.0)
+    } else {
+        format_clock(ms)
+    }
+}
+
+/// One plain sentence that tells the user whether the clip can be removed.
+fn coverage_summary(ui: &mut Ui, palette: &Palette, pair: &PairView, contained: bool) {
+    let total = pair.clip_ms;
+    let missing = pair.uncovered_ms();
+    let text = if total == 0 {
+        "片段时长未知，无法判断是否完整包含，请人工确认。".to_owned()
+    } else if contained {
+        format!(
+            "主视频完整包含了这个片段：只差 {} 的边界误差，其余内容都对得上。可以放心删除。",
+            format_gap(missing)
+        )
+    } else {
+        format!(
+            "主视频没有包含片段的全部内容：只对上了 {:.0}%，还有 {} 对不上。删除前请人工审查。",
+            pair.cover_ratio() * 100.0,
+            format_gap(missing)
+        )
+    };
+    caption(ui, palette, &text);
 }
 
 /// The history page: what previous runs did.
@@ -1517,30 +1646,54 @@ mod tests {
             fingerprint_key: None,
             indexed_at: None,
         };
-        let pair = |a: u64, b: u64, kind, offset: u64| PairMatch {
-            a: cs_core::FileId(a),
-            b: cs_core::FileId(b),
-            kind,
-            clip_is: Side::B,
-            offset_ms: offset,
-            segments: vec![cs_core::TimeRange::new(0, 30_000)],
-            evidence: MatchEvidence {
-                visual_score: 0.9,
-                audio_score: Some(0.95),
-                ai_score: None,
-                algorithms: cs_core::AlgorithmFlags::AUDIO,
-            },
-        };
+        let pair =
+            |a: u64, b: u64, kind, offset: u64, segments: Vec<cs_core::TimeRange>| PairMatch {
+                a: cs_core::FileId(a),
+                b: cs_core::FileId(b),
+                kind,
+                clip_is: Side::B,
+                offset_ms: offset,
+                segments,
+                evidence: MatchEvidence {
+                    visual_score: 0.9,
+                    audio_score: Some(0.95),
+                    ai_score: None,
+                    algorithms: cs_core::AlgorithmFlags::AUDIO,
+                },
+            };
         let lib = FullLibrary {
             library: cs_pipeline::Library {
                 files: vec![
                     row(1, "source.mp4", 240),
                     row(2, "copy.mp4", 240),
                     row(3, "clip30.mp4", 30),
+                    row(4, "long.mp4", 120),
+                    row(5, "halfclip.mp4", 30),
                 ],
                 pairs: vec![
-                    pair(1, 2, RelationKind::SameContent, 0),
-                    pair(1, 3, RelationKind::SubClip, 90_000),
+                    pair(
+                        1,
+                        2,
+                        RelationKind::SameContent,
+                        0,
+                        vec![cs_core::TimeRange::new(0, 240_000)],
+                    ),
+                    // The source fully contains this clip (only tiny edge loss).
+                    pair(
+                        1,
+                        3,
+                        RelationKind::SubClip,
+                        90_000,
+                        vec![cs_core::TimeRange::new(90_200, 120_000)],
+                    ),
+                    // Only 40% of this clip matched: must land in manual review.
+                    pair(
+                        4,
+                        5,
+                        RelationKind::SubClip,
+                        10_000,
+                        vec![cs_core::TimeRange::new(10_000, 22_000)],
+                    ),
                 ],
                 groups: vec![Group {
                     id: 1,
@@ -1608,15 +1761,69 @@ mod tests {
         let mut state = sample_state();
         let text = render_page(Page::Clips, &mut state);
         assert!(
-            text.contains("蓝色 = 声音对得上的区间"),
+            text.contains("蓝色 = 对上的部分"),
             "the timeline legend must explain what the filled bar means: {text}"
         );
         assert!(
-            text.contains("断开的"),
-            "the caption must explain the gaps: {text}"
+            text.contains("空白 = 对不上的部分"),
+            "the timeline legend must explain the gaps: {text}"
         );
         assert!(text.contains("源文件"), "top track label: {text}");
         assert!(text.contains("片段文件"), "bottom track label: {text}");
+        assert!(
+            text.contains("主视频完整包含了这个片段"),
+            "the card must state the verdict in words: {text}"
+        );
+    }
+
+    #[test]
+    fn clip_categories_split_safe_deletes_from_manual_review() {
+        let mut state = sample_state();
+        let text = render_page(Page::Clips, &mut state);
+        assert!(
+            text.contains("可放心删除 1 对") && text.contains("需人工审查 1 对"),
+            "the header must show one pair per category for this fixture: {text}"
+        );
+        assert!(
+            text.contains("完全包含"),
+            "the safe-to-delete category must be named: {text}"
+        );
+        assert!(
+            text.contains("不完全包含"),
+            "the review category must be named: {text}"
+        );
+        assert!(
+            text.contains("可放心删除"),
+            "the safe category must say deleting is safe: {text}"
+        );
+        assert!(
+            text.contains("需人工审查"),
+            "the review category must say a human must check: {text}"
+        );
+        assert!(
+            text.contains("主视频完整包含了这个片段"),
+            "the fully matched clip card must show its verdict: {text}"
+        );
+        assert!(
+            !text.contains("halfclip.mp4"),
+            "a partially matched clip must not be listed as fully contained: {text}"
+        );
+
+        // Switching to the review tab shows only the partial clip.
+        state.clip_tab = ClipTab::Partial;
+        let text = render_page(Page::Clips, &mut state);
+        assert!(
+            text.contains("halfclip.mp4"),
+            "the partial clip belongs on the review tab: {text}"
+        );
+        assert!(
+            !text.contains("clip30.mp4"),
+            "the fully contained clip must not appear on the review tab: {text}"
+        );
+        assert!(
+            text.contains("需人工审查"),
+            "the review category must say a human must check: {text}"
+        );
     }
 
     #[test]
@@ -1625,6 +1832,10 @@ mod tests {
         let text = render_page(Page::Clips, &mut state);
         assert!(text.contains("clip30.mp4"), "the clip is named: {text}");
         assert!(text.contains("source.mp4"), "the source is named: {text}");
+        assert!(
+            text.contains("只差 0.2 秒"),
+            "a tiny boundary loss must stay readable: {text}"
+        );
     }
 
     #[test]

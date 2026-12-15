@@ -235,6 +235,8 @@ pub struct AppState {
     pub filter: Filter,
     /// Row ordering.
     pub sort: SortKey,
+    /// Category of the clip page: fully contained or needs review.
+    pub clip_tab: crate::model::ClipTab,
     /// Selected files.
     pub selection: HashSet<FileId>,
     /// File shown in the detail panel.
@@ -325,6 +327,7 @@ impl AppState {
             view: ViewMode::List,
             filter: Filter::default(),
             sort: SortKey::default(),
+            clip_tab: crate::model::ClipTab::default(),
             selection: HashSet::new(),
             focus: None,
             task: None,

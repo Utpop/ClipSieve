@@ -326,6 +326,16 @@ impl GroupView {
     }
 }
 
+/// The two categories the clip page splits its comparisons into.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum ClipTab {
+    /// The source contains the whole clip, leaving only tiny boundary losses.
+    #[default]
+    Contained,
+    /// Part of the clip did not match and needs a human look before deleting.
+    Partial,
+}
+
 /// One pair of videos shown side by side.
 #[derive(Clone, Debug)]
 pub struct PairView {
@@ -339,6 +349,8 @@ pub struct PairView {
     pub clip_is: cs_core::Side,
     /// Offset of the clip inside the source.
     pub offset_ms: u64,
+    /// Duration of the shorter file (the clip), in milliseconds.
+    pub clip_ms: u64,
     /// Shared intervals on the source timeline.
     pub segments: Vec<TimeRange>,
     /// Visual score.
@@ -370,6 +382,63 @@ impl PairView {
     pub fn shared_ms(&self) -> u64 {
         cs_core::types::total_len_ms(&self.segments)
     }
+
+    /// Shared intervals on the clip's own timeline.
+    ///
+    /// The stored intervals lie on the source timeline. Clipping them to
+    /// `offset..offset + clip_ms` before the shift keeps audio that matched outside
+    /// the shorter file from inflating its coverage.
+    #[must_use]
+    pub fn clip_segments(&self) -> Vec<TimeRange> {
+        let clip_end = self.offset_ms.saturating_add(self.clip_ms);
+        cs_core::types::merge_ranges(self.segments.clone())
+            .into_iter()
+            .filter_map(|range| {
+                let start = range.start_ms.max(self.offset_ms);
+                let end = range.end_ms.min(clip_end);
+                (end > start).then(|| TimeRange::new(start - self.offset_ms, end - self.offset_ms))
+            })
+            .collect()
+    }
+
+    /// Part of the clip covered by shared intervals, in milliseconds.
+    #[must_use]
+    pub fn covered_ms(&self) -> u64 {
+        self.clip_segments().iter().map(TimeRange::len_ms).sum()
+    }
+
+    /// Share of the clip that matched, in 0..=1.
+    #[must_use]
+    pub fn cover_ratio(&self) -> f32 {
+        if self.clip_ms == 0 {
+            return 0.0;
+        }
+        (self.covered_ms() as f32 / self.clip_ms as f32).clamp(0.0, 1.0)
+    }
+
+    /// Part of the clip with no matching audio.
+    #[must_use]
+    pub fn uncovered_ms(&self) -> u64 {
+        self.clip_ms.saturating_sub(self.covered_ms())
+    }
+
+    /// True when the source holds the whole clip for practical purposes.
+    ///
+    /// Boundary walking can leave a fraction of a second at the cut points, and a
+    /// re-encode can shift the edges. A pair counts as fully contained only when at
+    /// least 98% of the clip matched and at most five seconds are unaccounted for:
+    /// both the relative and the absolute cap have to hold, because 2% of a small
+    /// clip is noise while five seconds of a long clip is unique content. Anything
+    /// short of that stays in manual review instead of being called safe to delete.
+    #[must_use]
+    pub fn is_fully_contained(&self) -> bool {
+        if self.clip_ms == 0 {
+            return false;
+        }
+        let covered = u128::from(self.covered_ms());
+        let total = u128::from(self.clip_ms);
+        covered * 100 >= total * 98 && self.uncovered_ms() <= 5_000
+    }
 }
 
 /// The whole interface library projection.
@@ -396,6 +465,10 @@ pub struct LibraryView {
     /// Groups that belong on the similar page: purely similar, without any
     /// full-length duplicate pair. See [LibraryView::compute_similar_groups].
     similar_groups: Vec<u32>,
+    /// Clip pairs whose source contains the whole clip.
+    clip_contained: usize,
+    /// Clip pairs with unmatched content that need manual review.
+    clip_partial: usize,
 }
 
 impl LibraryView {
@@ -427,17 +500,26 @@ impl LibraryView {
             .library
             .pairs
             .iter()
-            .map(|p| PairView {
-                a: p.a,
-                b: p.b,
-                kind: p.kind,
-                clip_is: p.clip_is,
-                offset_ms: p.offset_ms,
-                segments: p.segments.clone(),
-                visual_score: p.evidence.visual_score,
-                audio_score: p.evidence.audio_score,
-                ai_score: p.evidence.ai_score,
-                algorithms: p.evidence.algorithms,
+            .map(|p| {
+                let clip_id = match p.clip_is {
+                    cs_core::Side::A => p.a,
+                    cs_core::Side::B => p.b,
+                };
+                PairView {
+                    a: p.a,
+                    b: p.b,
+                    kind: p.kind,
+                    clip_is: p.clip_is,
+                    offset_ms: p.offset_ms,
+                    // Missing rows (deleted files still referenced by a stale pair)
+                    // have no duration; the card shows 0% rather than guessing.
+                    clip_ms: files.get(&clip_id).map_or(0, |entry| entry.duration_ms),
+                    segments: p.segments.clone(),
+                    visual_score: p.evidence.visual_score,
+                    audio_score: p.evidence.audio_score,
+                    ai_score: p.evidence.ai_score,
+                    algorithms: p.evidence.algorithms,
+                }
             })
             .collect();
 
@@ -514,6 +596,17 @@ impl LibraryView {
             );
         }
 
+        let mut clip_contained = 0usize;
+        let mut clip_partial = 0usize;
+        for p in &pairs {
+            if p.kind == RelationKind::SubClip {
+                if p.is_fully_contained() {
+                    clip_contained += 1;
+                } else {
+                    clip_partial += 1;
+                }
+            }
+        }
         let mut view = Self {
             total_files: files.len(),
             total_pairs: pairs.len(),
@@ -523,6 +616,8 @@ impl LibraryView {
             reclaimable_bytes: reclaimable_total,
             duplicate_groups: Vec::new(),
             similar_groups: Vec::new(),
+            clip_contained,
+            clip_partial,
         };
         view.duplicate_groups = view.compute_duplicate_groups();
         view.similar_groups = view.compute_similar_groups();
@@ -542,7 +637,6 @@ impl LibraryView {
     /// because of a search term would read as data loss.
     #[must_use]
     pub fn count_for(&self, page: Page) -> usize {
-        let kinds = page.kinds();
         match page {
             // Duplicate groups are counted the way they are listed, which is decided
             // by their pairs rather than by the single kind the clusterer stored.
@@ -553,14 +647,18 @@ impl LibraryView {
             Page::Similar => self.similar_group_count(),
             // Clip entries are pairs: one source can contain several unrelated
             // excerpts and each deserves its own comparison card.
-            Page::Clips => self
-                .pairs
-                .iter()
-                .filter(|p| kinds.contains(&p.kind))
-                .count(),
+            Page::Clips => self.clip_contained + self.clip_partial,
             Page::Tasks => self.total_files,
             Page::History | Page::Settings => 0,
         }
+    }
+
+    /// Number of clip comparisons in each category: fully contained, then
+    /// partial (needs review). Cached at build time; the counts must never walk
+    /// every pair on the frame path twice.
+    #[must_use]
+    pub fn clip_counts(&self) -> (usize, usize) {
+        (self.clip_contained, self.clip_partial)
     }
 
     /// True when the pair is a full length duplicate rather than an excerpt.
@@ -1039,6 +1137,7 @@ mod tests {
             kind,
             clip_is: Side::B,
             offset_ms: 0,
+            clip_ms: 1000,
             segments: vec![TimeRange::new(0, 1000)],
             visual_score: 0.9,
             audio_score: None,
@@ -1452,6 +1551,152 @@ mod tests {
         );
         let by_score = view.pairs_for(Page::Clips, &Filter::default(), SortKey::Similarity);
         assert!((by_score[0].best_score() - 0.95).abs() < 1e-6);
+    }
+
+    #[test]
+    fn only_nearly_complete_clips_count_as_fully_contained() {
+        let mut p = pair(1, 2, RelationKind::SubClip);
+        p.clip_ms = 30_000;
+        p.offset_ms = 90_000;
+        p.segments = vec![TimeRange::new(90_200, 120_000)];
+        assert!(
+            p.is_fully_contained(),
+            "0.2 s edge loss is a boundary artifact"
+        );
+        assert_eq!(p.covered_ms(), 29_800);
+        assert_eq!(p.uncovered_ms(), 200);
+
+        // 5% of a short clip is noise: the relative floor has to hold as well.
+        p.clip_ms = 4_000;
+        p.offset_ms = 0;
+        p.segments = vec![TimeRange::new(200, 4_000)];
+        assert!(!p.is_fully_contained(), "200 ms of a 4 s clip is 5%");
+        assert_eq!(p.covered_ms(), 3_800);
+
+        // Five seconds is the absolute cap even on a long clip.
+        p.clip_ms = 3_600_000;
+        p.offset_ms = 0;
+        p.segments = vec![TimeRange::new(5_001, 3_600_000)];
+        assert!(!p.is_fully_contained());
+        p.segments = vec![TimeRange::new(5_000, 3_600_000)];
+        assert!(p.is_fully_contained());
+    }
+
+    #[test]
+    fn clip_ranges_are_clamped_to_the_shorter_file() {
+        // A source segment lying before the clip or past its end must not be drawn
+        // on the clip's own track or counted as clip coverage.
+        let mut p = pair(1, 2, RelationKind::SubClip);
+        p.clip_ms = 30_000;
+        p.offset_ms = 90_000;
+        p.segments = vec![
+            TimeRange::new(89_000, 100_000),
+            TimeRange::new(110_000, 130_000),
+            TimeRange::new(115_000, 119_000),
+        ];
+        let ranges = p.clip_segments();
+        assert_eq!(
+            ranges,
+            vec![TimeRange::new(0, 10_000), TimeRange::new(20_000, 30_000)]
+        );
+        assert_eq!(p.covered_ms(), 20_000);
+        assert!(!p.is_fully_contained());
+    }
+
+    #[test]
+    fn clip_counts_split_the_two_categories() {
+        let lib = FullLibrary {
+            library: cs_pipeline::Library {
+                files: vec![
+                    FileRow {
+                        id: FileId(1),
+                        path: PathBuf::from("source.mp4"),
+                        size: 1,
+                        mtime_ns: 0,
+                        duration_ms: Some(240_000),
+                        width: None,
+                        height: None,
+                        fps: None,
+                        codec: None,
+                        bitrate: None,
+                        status: FileStatus::Ok,
+                        audio_state: None,
+                        fingerprint_key: None,
+                        indexed_at: None,
+                    },
+                    FileRow {
+                        id: FileId(2),
+                        path: PathBuf::from("full.mp4"),
+                        size: 1,
+                        mtime_ns: 0,
+                        duration_ms: Some(30_000),
+                        width: None,
+                        height: None,
+                        fps: None,
+                        codec: None,
+                        bitrate: None,
+                        status: FileStatus::Ok,
+                        audio_state: None,
+                        fingerprint_key: None,
+                        indexed_at: None,
+                    },
+                    FileRow {
+                        id: FileId(3),
+                        path: PathBuf::from("half.mp4"),
+                        size: 1,
+                        mtime_ns: 0,
+                        duration_ms: Some(30_000),
+                        width: None,
+                        height: None,
+                        fps: None,
+                        codec: None,
+                        bitrate: None,
+                        status: FileStatus::Ok,
+                        audio_state: None,
+                        fingerprint_key: None,
+                        indexed_at: None,
+                    },
+                ],
+                pairs: vec![
+                    PairMatch {
+                        a: FileId(1),
+                        b: FileId(2),
+                        kind: RelationKind::SubClip,
+                        clip_is: Side::B,
+                        offset_ms: 90_000,
+                        segments: vec![TimeRange::new(90_200, 120_000)],
+                        evidence: MatchEvidence::default(),
+                    },
+                    PairMatch {
+                        a: FileId(1),
+                        b: FileId(3),
+                        kind: RelationKind::SubClip,
+                        clip_is: Side::B,
+                        offset_ms: 10_000,
+                        segments: vec![TimeRange::new(10_000, 25_000)],
+                        evidence: MatchEvidence::default(),
+                    },
+                ],
+                groups: Vec::new(),
+            },
+            stats: HashMap::new(),
+        };
+        let view = LibraryView::build(&lib);
+        assert_eq!(view.clip_counts(), (1, 1));
+        assert_eq!(view.count_for(Page::Clips), 2);
+        let contained = view.pairs_for(Page::Clips, &Filter::default(), SortKey::Duration);
+        assert_eq!(contained.len(), 2, "pairs_for still lists both tables");
+        let in_tab = |tab: ClipTab| {
+            view.pairs_for(Page::Clips, &Filter::default(), SortKey::Duration)
+                .into_iter()
+                .filter(|p| match tab {
+                    ClipTab::Contained => p.is_fully_contained(),
+                    ClipTab::Partial => !p.is_fully_contained(),
+                })
+                .count()
+        };
+        assert_eq!(in_tab(ClipTab::Contained), 1);
+        assert_eq!(in_tab(ClipTab::Partial), 1);
     }
 
     #[test]

@@ -160,6 +160,7 @@ impl ClipSieveApp {
         state.page = session.page;
         state.view = session.view;
         state.sort = session.sort;
+        state.clip_tab = session.clip_tab;
         state.filter = session.filter.clone();
         state.search.clone_from(&session.filter.query);
         state.theme = session.theme;
@@ -316,6 +317,7 @@ impl ClipSieveApp {
             page: self.state.page,
             view: self.state.view,
             sort: self.state.sort,
+            clip_tab: self.state.clip_tab,
             filter: self.state.filter.clone(),
             theme: self.state.theme,
             detail_width: self.detail_width,

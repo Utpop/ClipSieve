@@ -41,6 +41,8 @@ pub struct Session {
     pub view: ViewMode,
     /// Row ordering.
     pub sort: SortKey,
+    /// Active category on the clip page.
+    pub clip_tab: crate::model::ClipTab,
     /// Active filter.
     pub filter: Filter,
     /// Theme choice.
@@ -65,6 +67,7 @@ impl Default for Session {
             page: Page::Tasks,
             view: ViewMode::List,
             sort: SortKey::Duration,
+            clip_tab: crate::model::ClipTab::default(),
             filter: Filter::default(),
             theme: ThemeChoice::System,
             detail_width: crate::theme::DETAIL_WIDTH,
@@ -265,6 +268,7 @@ mod tests {
         session.page = Page::Clips;
         session.view = ViewMode::Thumbnails;
         session.sort = SortKey::Similarity;
+        session.clip_tab = crate::model::ClipTab::Partial;
         session.theme = ThemeChoice::Dark;
         session.filter.query = "clip".into();
         session.history.push(crate::state::HistoryEntry {
@@ -285,6 +289,7 @@ mod tests {
         assert_eq!(back.page, Page::Clips);
         assert_eq!(back.view, ViewMode::Thumbnails);
         assert_eq!(back.sort, SortKey::Similarity);
+        assert_eq!(back.clip_tab, crate::model::ClipTab::Partial);
         assert_eq!(back.theme, ThemeChoice::Dark);
         assert_eq!(back.filter.query, "clip");
         assert_eq!(back.history.len(), 1, "the run history survives a restart");
