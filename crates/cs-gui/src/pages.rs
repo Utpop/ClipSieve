@@ -874,16 +874,9 @@ fn bulk_actions(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, pale
             state.mark_panel_open = !state.mark_panel_open;
         }
         if count > 0 {
-            if icons::labeled_button(
-                ui,
-                Icon::Trash,
-                &format!("删除所选（{count}）"),
-                theme::DANGER,
-                true,
-                true,
-            )
-            .on_hover_text("先核对已勾选的文件，确认后统一移到回收站")
-            .clicked()
+            if icons::danger_button(ui, Icon::Trash, &format!("删除所选（{count}）"), true)
+                .on_hover_text("先核对已勾选的文件，确认后统一移到回收站")
+                .clicked()
             {
                 let mut ids: Vec<cs_core::FileId> = state.delete_marks.iter().copied().collect();
                 ids.sort_by(|a, b| {
@@ -4430,6 +4423,83 @@ mod tests {
             !text.contains("删除全部副本"),
             "only the batch delete action should remain: {text}"
         );
+    }
+
+    #[test]
+    fn batch_delete_button_has_the_same_height_as_neighbouring_buttons() {
+        let mut state = sample_state();
+        state.page = Page::Duplicates;
+        state.delete_marks.insert(cs_core::FileId(2));
+        let ctx = egui::Context::default();
+        crate::theme::install_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let palette = Palette::light();
+        let engine = crate::engine::Engine::start(Config::default());
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    vec2(1100.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(1100.0);
+                let mut ctx_action = UiContext {
+                    ctx: &ctx,
+                    engine: &engine,
+                    action: AppAction::None,
+                };
+                show(ui, &mut ctx_action, &mut state, &palette);
+            },
+        );
+        output.textures_delta.clear();
+        let mut rects = Vec::new();
+        let mut labels = Vec::new();
+        for clipped in &output.shapes {
+            let mut stack = vec![&clipped.shape];
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::epaint::Shape::Vec(shapes) => stack.extend(shapes.iter()),
+                    egui::epaint::Shape::Rect(rect) => rects.push(rect.rect),
+                    egui::epaint::Shape::Text(text) => labels.push(text.clone()),
+                    _ => {}
+                }
+            }
+        }
+        let mut heights = Vec::new();
+        for expected in ["按规则批量标记", "删除所选（1）", "清空标记"] {
+            let center = labels
+                .iter()
+                .find(|text| text.galley.text() == expected)
+                .map(|text| text.galley.rect.translate(text.pos.to_vec2()).center())
+                .unwrap_or_else(|| panic!("button label missing: {expected}"));
+            let button = rects
+                .iter()
+                .filter(|rect| {
+                    rect.contains(center)
+                        && rect.height() >= 30.0
+                        && rect.height() <= 46.0
+                        && rect.width() > 50.0
+                })
+                .min_by(|a, b| {
+                    a.width()
+                        .partial_cmp(&b.width())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .unwrap_or_else(|| panic!("button surface missing for {expected}"));
+            heights.push(button.height());
+        }
+        for height in &heights {
+            assert!(
+                (height - heights[0]).abs() < 0.1,
+                "delete button and neighbours must share one height: {heights:?}"
+            );
+            assert!(
+                (height - 38.0).abs() < 0.1,
+                "standard secondary height is 38: {heights:?}"
+            );
+        }
     }
 
     #[test]

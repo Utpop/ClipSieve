@@ -829,13 +829,13 @@ pub fn confirm_dialog(
             });
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            if ui.button("取消").clicked() {
+            if icons::labeled_button(ui, Icon::Close, "取消", palette.text_weak, false, true)
+                .clicked()
+            {
                 result = ConfirmResult::Dismissed;
             }
             ui.add_space(6.0);
-            let danger = egui::Button::new(RichText::new(accept_label).color(Color32::WHITE))
-                .fill(theme::DANGER);
-            if ui.add(danger).clicked() {
+            if icons::danger_button(ui, Icon::Trash, accept_label, true).clicked() {
                 result = ConfirmResult::Accepted;
             }
         });

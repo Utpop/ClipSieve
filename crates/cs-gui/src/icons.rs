@@ -734,6 +734,68 @@ pub fn toggle_button(ui: &mut Ui, checked: bool, label: &str, enabled: bool) -> 
     response
 }
 
+/// Destructive action drawn in danger red but with exactly the same geometry as
+/// an ordinary secondary labeled button (38px high, 14x9 padding, 13.5px label,
+/// 17px icon, 8px icon/label gap, same radius). It looks dangerous without being
+/// physically larger than its neighbours.
+pub fn danger_button(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> Response {
+    let font = FontId::new(13.5, egui::FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER);
+    let icon_side = 17.0;
+    let padding = egui::vec2(14.0, 9.0);
+    let size = Vec2::new(
+        galley.size().x + icon_side + 8.0 + padding.x * 2.0,
+        (galley.size().y + padding.y * 2.0).max(38.0),
+    );
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let palette = crate::theme::Palette::of(if ui.visuals().dark_mode {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    });
+    let (bg, border, fg) = if !enabled {
+        (palette.surface_raised, palette.border, palette.text_weak)
+    } else if response.hovered() {
+        (
+            crate::theme::DANGER.gamma_multiply(0.88),
+            crate::theme::DANGER,
+            Color32::WHITE,
+        )
+    } else {
+        (crate::theme::DANGER, crate::theme::DANGER, Color32::WHITE)
+    };
+    let radius = egui::CornerRadius::same(crate::theme::RADIUS_SMALL);
+    ui.painter().rect_filled(rect, radius, bg);
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.left() + padding.x + icon_side * 0.5, rect.center().y),
+        Vec2::splat(icon_side),
+    );
+    paint(ui.painter(), icon_rect, icon, fg);
+    let ink = ink_bounds(&galley);
+    ui.painter().galley(
+        pos2(
+            icon_rect.right() + 8.0 - ink.left(),
+            rect.center().y - ink.center().y,
+        ),
+        galley,
+        fg,
+    );
+    response
+}
+
 /// Pagination footer used under long lists.
 pub fn caption(ui: &mut Ui, text: &str, color: Color32) {
     ui.label(
