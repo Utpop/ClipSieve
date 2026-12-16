@@ -68,6 +68,8 @@ pub enum Icon {
     HelpCircle,
     /// Pencil outline used to rename a group.
     Edit,
+    /// Check mark used by toggle controls.
+    Check,
 }
 
 /// Rotates a 2D vector by `(cos, sin)`.
@@ -371,6 +373,10 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             }
             line(p(0.60, 0.24), p(0.76, 0.40));
         }
+        Icon::Check => {
+            line(p(0.18, 0.54), p(0.42, 0.78));
+            line(p(0.42, 0.78), p(0.84, 0.24));
+        }
     }
 }
 
@@ -570,6 +576,109 @@ pub fn labeled_button(
     ui.painter().galley(
         pos2(
             icon_rect.right() + 8.0 - ink.left(),
+            rect.center().y - ink.center().y,
+        ),
+        galley,
+        fg,
+    );
+    response
+}
+
+/// A checkbox-style toggle drawn as the same rounded secondary button used by
+/// "添加目录" and the other task actions. A real square check indicator sits where
+/// those buttons put their icon; when checked the button takes the soft accent
+/// fill/border/text so on/off state is obvious without the default tiny egui box.
+pub fn toggle_button(ui: &mut Ui, checked: bool, label: &str, enabled: bool) -> Response {
+    let font = FontId::new(13.5, egui::FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER);
+    let icon_side = 17.0;
+    let padding = egui::vec2(14.0, 9.0);
+    let size = Vec2::new(
+        galley.size().x + icon_side + 8.0 + padding.x * 2.0,
+        (galley.size().y + padding.y * 2.0).max(38.0),
+    );
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let palette = crate::theme::Palette::of(if ui.visuals().dark_mode {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    });
+    let (bg, border, fg, box_fill, box_stroke, mark) = if !enabled {
+        (
+            palette.surface_raised,
+            palette.border,
+            palette.text_weak,
+            palette.surface_raised,
+            palette.border,
+            palette.text_weak,
+        )
+    } else if checked {
+        (
+            palette.selected,
+            palette.accent,
+            palette.accent,
+            palette.accent,
+            palette.accent,
+            Color32::WHITE,
+        )
+    } else if response.hovered() {
+        (
+            palette.hover,
+            palette.accent,
+            palette.accent,
+            palette.canvas,
+            palette.accent,
+            palette.accent,
+        )
+    } else {
+        (
+            palette.surface_raised,
+            palette.border,
+            palette.text,
+            palette.canvas,
+            palette.text_weak,
+            palette.text_weak,
+        )
+    };
+    let radius = egui::CornerRadius::same(crate::theme::RADIUS_SMALL);
+    ui.painter().rect_filled(rect, radius, bg);
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    let box_rect = Rect::from_center_size(
+        pos2(rect.left() + padding.x + icon_side * 0.5, rect.center().y),
+        Vec2::splat(icon_side),
+    );
+    ui.painter()
+        .rect_filled(box_rect, egui::CornerRadius::same(4), box_fill);
+    ui.painter().rect_stroke(
+        box_rect,
+        egui::CornerRadius::same(4),
+        Stroke::new(1.3, box_stroke),
+        egui::StrokeKind::Inside,
+    );
+    if checked {
+        paint(
+            ui.painter(),
+            Rect::from_center_size(box_rect.center(), Vec2::splat(12.0)),
+            Icon::Check,
+            mark,
+        );
+    }
+    let ink = ink_bounds(&galley);
+    ui.painter().galley(
+        pos2(
+            box_rect.right() + 8.0 - ink.left(),
             rect.center().y - ink.center().y,
         ),
         galley,

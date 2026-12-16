@@ -517,25 +517,21 @@ fn tasks_content(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, pal
                     .runtime_path
                     .as_ref()
                     .is_some_and(|p| p.is_file());
-            ui.add_enabled_ui(ai_ready, |ui| {
-                ui.checkbox(&mut state.cfg.ai.enabled, "启用 AI 扫描（嵌入通道）")
-                    .on_hover_text(if ai_ready {
-                        "扫描时计算关键帧嵌入；关闭后只做音频与画面指纹，重新开启时只补齐缺失的 AI 数据"
-                    } else {
-                        "需要先在设置页下载 ONNX Runtime 和 DINOv2 模型"
-                    });
-            });
-            let (help_rect, help_response) =
-                ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
-            icons::paint(
-                ui.painter(),
-                egui::Rect::from_center_size(help_rect.center(), vec2(16.0, 16.0)),
-                Icon::HelpCircle,
-                palette.text_weak,
-            );
-            help_response.on_hover_text(
-                "扫描目录：勾选后参与下一次扫描，取消勾选只是暂时跳过；\n排除目录：勾选后其子目录不扫描，取消勾选暂时恢复；\n根目录左侧箭头可折叠它下面的排除项目。移除扫描目录不会删除磁盘文件。",
-            );
+            if icons::toggle_button(
+                ui,
+                state.cfg.ai.enabled,
+                "启用 AI 扫描（嵌入通道）",
+                ai_ready,
+            )
+            .on_hover_text(if ai_ready {
+                "扫描时计算关键帧嵌入；关闭后只做音频与画面指纹，重新开启时只补齐缺失的 AI 数据"
+            } else {
+                "需要先在设置页下载 ONNX Runtime 和 DINOv2 模型"
+            })
+            .clicked()
+            {
+                state.cfg.ai.enabled = !state.cfg.ai.enabled;
+            }
         });
     });
 
@@ -717,49 +713,74 @@ fn tasks_content(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, pal
     }
 }
 
-/// One labelled number in a task metric strip.
-fn metric(ui: &mut Ui, palette: &Palette, label: &str, value: &str) {
-    ui.add(
-        egui::Label::new(
-            RichText::new(value)
-                .font(theme::bold_font(22.0))
-                .color(palette.text),
-        )
-        .wrap_mode(egui::TextWrapMode::Extend),
-    );
-    ui.add_space(1.0);
-    ui.add(
-        egui::Label::new(
-            RichText::new(label)
-                .text_style(icons::TextStyleName::Caption.font())
-                .color(palette.text_weak),
-        )
-        .wrap_mode(egui::TextWrapMode::Extend),
-    );
+/// Stable capacity template for a metric column, used only to reserve width.
+/// The real value is drawn left-aligned in this slot; changing digits never move
+/// separators or the following columns.
+fn metric_width_template(label: &str) -> &'static str {
+    match label {
+        "总计视频" | "已扫描" | "已发现" | "总计" | "已完成" | "缓存复用" => {
+            "0000000"
+        }
+        "新增" | "复用" | "文件" | "配对" | "分组" => "000000",
+        "失败" => "0000",
+        "目录" => "00000",
+        "线程" => "00",
+        "可释放" => "000.00 GiB",
+        "耗时" => "00h00m00s",
+        _ => "000000",
+    }
 }
 
 /// Row of large numbers separated by faint vertical rules, as on the task overview.
 ///
-/// Each metric gets its natural width (measured from the value and label) so a
-/// long duration such as "2h06m05s" never breaks inside its number. Whole metric
-/// blocks wrap to the next row when the strip is narrower than their sum, with
-/// separators only between neighbours on the same row.
+/// Columns are painted directly at fixed offsets inside slots reserved from stable
+/// capacity templates (using the widest digit for the font). The current value is
+/// drawn left-aligned inside its slot, so 0 -> 68000 -> 200000 changes only the
+/// glyphs, never the column width, separators, or any following number. Whole
+/// metric blocks wrap to the next row when the strip is narrower than their sum.
 fn metric_strip(ui: &mut Ui, palette: &Palette, items: &[(&str, String)]) {
+    let value_font = theme::bold_font(22.0);
+    let label_font = egui::FontId::new(12.0, egui::FontFamily::Proportional);
+    // Proportional fonts need not give every digit the same advance. Fill each
+    // capacity template with the widest digit so any real number using that many
+    // digits fits its reserved slot.
+    let widest_digit = ('0'..='9')
+        .max_by(|a, b| {
+            let wa = ui
+                .painter()
+                .layout_no_wrap(a.to_string(), value_font.clone(), palette.text)
+                .size()
+                .x;
+            let wb = ui
+                .painter()
+                .layout_no_wrap(b.to_string(), value_font.clone(), palette.text)
+                .size()
+                .x;
+            wa.partial_cmp(&wb).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or('0');
     let widths: Vec<f32> = items
         .iter()
-        .map(|(label, value)| {
+        .map(|(label, _value)| {
+            let reserved = metric_width_template(label);
+            let widest_reserved: String = reserved
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii_digit() {
+                        widest_digit
+                    } else {
+                        ch
+                    }
+                })
+                .collect();
             let value_width = ui
                 .painter()
-                .layout_no_wrap(value.clone(), theme::bold_font(22.0), palette.text)
+                .layout_no_wrap(widest_reserved, value_font.clone(), palette.text)
                 .size()
                 .x;
             let label_width = ui
                 .painter()
-                .layout_no_wrap(
-                    (*label).to_owned(),
-                    egui::FontId::new(12.0, egui::FontFamily::Proportional),
-                    palette.text_weak,
-                )
+                .layout_no_wrap((*label).to_owned(), label_font.clone(), palette.text_weak)
                 .size()
                 .x;
             value_width.max(label_width).max(32.0).ceil() + 2.0
@@ -776,7 +797,7 @@ fn metric_strip(ui: &mut Ui, palette: &Palette, items: &[(&str, String)]) {
             let extra = if end == start {
                 widths[end]
             } else {
-                GAP + SEPARATOR_WIDTH + GAP + widths[end]
+                GAP * 2.0 + SEPARATOR_WIDTH + widths[end]
             };
             if end > start && used + extra > available + 0.5 {
                 break;
@@ -786,34 +807,44 @@ fn metric_strip(ui: &mut Ui, palette: &Palette, items: &[(&str, String)]) {
         }
         if end == start {
             end = start + 1;
+            used = widths[start];
         }
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = GAP;
-            for index in start..end {
-                if index > start {
-                    ui.allocate_ui_with_layout(
-                        vec2(SEPARATOR_WIDTH, 48.0),
-                        Layout::top_down(Align::Center),
-                        |ui| {
-                            ui.add_space(6.0);
-                            let (rect, _) = ui.allocate_exact_size(
-                                vec2(SEPARATOR_WIDTH, 36.0),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().rect_filled(rect, 0, palette.border);
-                        },
-                    );
-                }
-                let (label, value) = &items[index];
-                ui.allocate_ui_with_layout(
-                    vec2(widths[index], 48.0),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        metric(ui, palette, label, value);
-                    },
+        let (row_rect, _) = ui.allocate_exact_size(vec2(used, 48.0), egui::Sense::hover());
+        let mut x = row_rect.left();
+        for index in start..end {
+            let (label, value) = &items[index];
+            let value_galley =
+                ui.painter()
+                    .layout_no_wrap(value.clone(), value_font.clone(), palette.text);
+            let label_galley = ui.painter().layout_no_wrap(
+                (*label).to_owned(),
+                label_font.clone(),
+                palette.text_weak,
+            );
+            let slot =
+                egui::Rect::from_min_size(egui::pos2(x, row_rect.top()), vec2(widths[index], 48.0));
+            let painter = ui.painter().with_clip_rect(slot);
+            let value_height = value_galley.size().y;
+            painter.galley(egui::pos2(x, row_rect.top()), value_galley, palette.text);
+            painter.galley(
+                egui::pos2(x, row_rect.top() + value_height + 1.0),
+                label_galley,
+                palette.text_weak,
+            );
+            x += widths[index];
+            if index + 1 < end {
+                x += GAP;
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(x, row_rect.top() + 6.0),
+                        vec2(SEPARATOR_WIDTH, 36.0),
+                    ),
+                    0,
+                    palette.border,
                 );
+                x += SEPARATOR_WIDTH + GAP;
             }
-        });
+        }
         start = end;
         if start < items.len() {
             ui.add_space(6.0);
@@ -3886,6 +3917,230 @@ mod tests {
         assert!(
             (label.pos.x - value.pos.x).abs() < 2.0,
             "label and value stay together as one metric block"
+        );
+    }
+
+    #[test]
+    fn metric_separators_stay_put_while_numbers_change() {
+        let ctx = egui::Context::default();
+        crate::theme::install_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let palette = Palette::light();
+        let engine = crate::engine::Engine::start(Config::default());
+        let mut state = sample_state();
+        state.page = Page::Tasks;
+        let mut task = crate::state::TaskState::new(TaskKind::Compare);
+        task.stage = cs_core::Stage::Embedding;
+        task.total = 200_000;
+        task.done = 68_000;
+        task.found = 0;
+        task.cached = 0;
+        task.workers = 0;
+        task.failures = 0;
+        task.started = std::time::Instant::now();
+        state.task = Some(task);
+        let render = |state: &mut AppState| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        vec2(900.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(900.0);
+                    let mut ctx_action = UiContext {
+                        ctx: &ctx,
+                        engine: &engine,
+                        action: AppAction::None,
+                    };
+                    show(ui, &mut ctx_action, state, &palette);
+                },
+            );
+            output.textures_delta.clear();
+            let mut separators = Vec::new();
+            for clipped in &output.shapes {
+                let mut stack = vec![&clipped.shape];
+                while let Some(shape) = stack.pop() {
+                    match shape {
+                        egui::epaint::Shape::Vec(shapes) => stack.extend(shapes.iter()),
+                        egui::epaint::Shape::Rect(rect)
+                            if rect.fill == palette.border
+                                && (rect.rect.width() - 1.0).abs() < 0.2
+                                && (rect.rect.height() - 36.0).abs() < 0.5 =>
+                        {
+                            separators.push(rect.rect.center().x);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            separators.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            separators
+        };
+        let before = render(&mut state);
+        assert_eq!(
+            before.len(),
+            6,
+            "seven task metrics have six separators: {before:?}"
+        );
+        if let Some(task) = state.task.as_mut() {
+            task.total = 9_999_999;
+            task.done = 1;
+            task.found = 42;
+            task.cached = 7;
+            task.workers = 6;
+            task.failures = 3;
+        }
+        let after = render(&mut state);
+        assert_eq!(after.len(), before.len(), "separator count must not change");
+        for (index, (left, right)) in before.iter().zip(after.iter()).enumerate() {
+            assert!(
+                (left - right).abs() < 0.1,
+                "separator {index} moved when digits changed: before={left}, after={right}"
+            );
+        }
+    }
+
+    #[test]
+    fn ai_toggle_is_a_unified_button_without_help_icon_and_click_toggles_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime.dll");
+        let model = dir.path().join("model.onnx");
+        std::fs::write(&runtime, b"runtime").unwrap();
+        std::fs::write(&model, b"model").unwrap();
+        let ctx = egui::Context::default();
+        crate::theme::install_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let palette = Palette::light();
+        let engine = crate::engine::Engine::start(Config::default());
+        let mut state = sample_state();
+        state.page = Page::Tasks;
+        state.cfg.ai.runtime_path = Some(runtime);
+        state.cfg.ai.model_path = Some(model);
+        state.cfg.ai.enabled = false;
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(900.0, 900.0));
+        let render = |raw: egui::RawInput, state: &mut AppState| {
+            let mut output = ctx.run_ui(raw, |ui| {
+                ui.set_width(900.0);
+                let mut ctx_action = UiContext {
+                    ctx: &ctx,
+                    engine: &engine,
+                    action: AppAction::None,
+                };
+                show(ui, &mut ctx_action, state, &palette);
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let first = render(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            &mut state,
+        );
+        let has_help = first.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::epaint::Shape::Text(text) if text.galley.text().trim() == "?")
+        });
+        assert!(!has_help, "the ? help icon must be removed");
+        let label = text_shapes(&first, "启用 AI 扫描（嵌入通道）")
+            .into_iter()
+            .next()
+            .expect("AI toggle label exists");
+        let label_rect = label.galley.rect.translate(label.pos.to_vec2());
+        let center = label_rect.center();
+        // The toggle uses the same 38px rounded secondary-button surface as its neighbours.
+        let mut button_rect = None;
+        let mut rects = Vec::new();
+        for clipped in &first.shapes {
+            let mut stack = vec![&clipped.shape];
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::epaint::Shape::Vec(shapes) => stack.extend(shapes.iter()),
+                    egui::epaint::Shape::Rect(rect) => rects.push(rect.rect),
+                    _ => {}
+                }
+            }
+        }
+        for rect in rects {
+            if (rect.height() - 38.0).abs() < 0.6 && rect.width() > 100.0 && rect.contains(center) {
+                button_rect = Some(rect);
+            }
+        }
+        assert!(
+            button_rect.is_some(),
+            "AI toggle should be drawn as a 38px rounded button like adjacent buttons"
+        );
+        let press = render(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.1),
+                events: vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+                ..Default::default()
+            },
+            &mut state,
+        );
+        drop(press);
+        let _release = render(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.2),
+                events: vec![egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                }],
+                ..Default::default()
+            },
+            &mut state,
+        );
+        assert!(
+            state.cfg.ai.enabled,
+            "clicking the toggle button must enable AI scanning"
+        );
+        // The click is applied after this frame was painted; the next frame draws the
+        // checked style from the updated state.
+        let settled = render(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.3),
+                events: vec![egui::Event::PointerMoved(egui::pos2(20.0, 20.0))],
+                ..Default::default()
+            },
+            &mut state,
+        );
+        let mut checked_fill = false;
+        for clipped in &settled.shapes {
+            let mut stack = vec![&clipped.shape];
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::epaint::Shape::Vec(shapes) => stack.extend(shapes.iter()),
+                    egui::epaint::Shape::Rect(rect)
+                        if rect.fill == palette.selected
+                            && (rect.rect.height() - 38.0).abs() < 0.6
+                            && rect.rect.width() > 100.0 =>
+                    {
+                        checked_fill = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            checked_fill,
+            "checked state should use the soft accent button fill"
         );
     }
 
