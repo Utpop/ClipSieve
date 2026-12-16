@@ -353,6 +353,23 @@ pub fn put_dense(
     Ok(())
 }
 
+/// True when a dense embedding timeline has been stored for this file.
+///
+/// The grid row and frames are written in one transaction by [put_dense]. Older
+/// databases may predate dense_grids but still hold dense_frames, so either table
+/// with a row for the file counts as AI data present. This is the per-file switch
+/// for incremental AI backfill: a missing timeline is filled without recomputing
+/// the visual and audio fingerprints.
+pub fn has_dense_timeline(conn: &Connection, file: FileId) -> Result<bool, StoreError> {
+    let found: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM dense_grids WHERE file_id = ?1)
+             OR EXISTS(SELECT 1 FROM dense_frames WHERE file_id = ?1)",
+        [i64::try_from(file.0).unwrap_or(0)],
+        |row| row.get(0),
+    )?;
+    Ok(found != 0)
+}
+
 /// Reads the sampling interval a file's embeddings were produced on.
 ///
 /// Returns None for a row written before the grid was recorded; callers then fall
@@ -723,6 +740,24 @@ mod tests {
         assert!(back[0].is_none());
         assert!(back[1].is_some());
         assert!(back[2].is_none());
+    }
+
+    #[test]
+    fn dense_timeline_presence_distinguishes_base_fingerprints_from_ai_data() {
+        let mut conn = open_memory().unwrap();
+        let id = upsert_file(&conn, &row("a.mp4", 10)).unwrap();
+        let other = upsert_file(&conn, &row("b.mp4", 10)).unwrap();
+        assert!(
+            !has_dense_timeline(&conn, id).unwrap(),
+            "a base row without dense embeddings must be reported as missing AI data"
+        );
+        let frames = vec![Some(QuantEmbedding::default())];
+        put_dense(&mut conn, id, 5000, &frames).unwrap();
+        assert!(has_dense_timeline(&conn, id).unwrap());
+        assert!(
+            !has_dense_timeline(&conn, other).unwrap(),
+            "having AI data on one file must not hide missing data on another"
+        );
     }
 
     #[test]

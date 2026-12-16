@@ -107,7 +107,7 @@ clipsieve init-config [PATH]          # 写默认配置
 | 原子写盘 | 可用 | `cs_core::fsx::write_replacing`：临时文件 + rename；rename 失败先清只读重试，再退回直接写目标。session.json、clipsieve.toml、导出报告共用同一实现；session 写失败保留 dirty 重试 |
 | 会话持久化 | 可用 | `<data>/session.json`：目录、页面、视图、排序、筛选、主题、详情栏宽度、运行历史；退出后重开仍在 |
 | 配置持久化 | 可用 | 设置页改动即时生效并写回 `clipsieve.toml`（700 ms 防抖 + 退出补写） |
-| 缓存失效 | 可用 | 判定看大小 + mtime + `fingerprint_key`；原地重编码（等长改写）也会重算 |
+| 缓存失效 | 可用 | 判定看大小 + mtime + `fingerprint_key`；原地重编码（等长改写）也会重算。v0.3.9 起 `fingerprint_key` 规范化忽略 `ai.enabled`（恒写 0 字节以兼容旧 AI-off 行）；AI 数据是否齐全由 `dense_grids`/`dense_frames` 单独判断 |
 | 增量删除 | 可用 | 删文件只清涉及它的 pairs / groups，剩一个成员的组一并删除；其余结果保留 |
 | 长列表 | 可用 | 分组卡片与片段卡片按实测高度虚拟化，只绘制可见项 |
 | 列表行与详情栏排版 | 可用 | v0.1.1：行尾元数据先量宽再截断文件名（`trailing_width` + `caption_width`）、选中底色内缩 4 px、详情栏键值两列 + 预览封顶 132 px、导航栏目录与页条目同列 |
@@ -126,7 +126,7 @@ clipsieve init-config [PATH]          # 写默认配置
 | 扫描进度连续性 | 可用 | `Progress.partial`（0..1）由每个 worker 按 probing/画面/音频/嵌入分段上报，经 `ScanMessage::Progress` 聚合所有在跑文件的小数进度；`TaskState.ratio` = (done + partial)/total，不再从 0 直接跳到 1 |
 | ETA 显示 | 可用 | `model::format_duration`：<60s 显示秒，<1h 显示 `XmYYs`，≥1h 显示 `XhYYm`（有秒再带 `ZZs`）；任务卡与状态栏共用；所有文件完成后不显示剩余时间 |
 | 合并抽帧 | 可用 | 5 个采样时刻的 32×32 与 64×64 灰度帧由一次 ffmpeg 进程（多 `-ss` 输入 + `hstack`/`vstack` filter_complex）产出，每行 128 字节（左 32 宽 + 右 64 宽），像素与逐帧两进程方案逐字节一致；失败回退旧路径 |
-| AI 扫描开关 | 可用 | 扫描页「启用 AI 扫描（嵌入通道）」直接切换 `ai.enabled`；组件（模型+运行时）未就绪时复选框禁用并提示先下载；设置页仍有同名开关 |
+| AI 扫描开关与增量补齐 | 可用 | v0.3.9：扫描页/设置页开关直接切换 `ai.enabled`；组件（模型+运行时）未就绪时复选框禁用并提示先下载。`cache_status` 把文件分为 Cached / AiBackfill / Miss：视觉/音频基础指纹有效的已入库文件，若 AI 已启用但 `has_dense_timeline(file)` 为假（dense_grids 与 dense_frames 均无该文件记录）则进入 AI-only 队列；`DriveGroup.backfill` 路径集让 worker 调用 `backfill_dense_file`，仅探测并计算 dense 嵌入（Stage::Embedding），完成后 `put_dense` 只写 dense 时间线，不 upsert 文件行、不重写 visual_samples/audio_words/基础 fingerprint_key。AI 启用时已有 dense 数据的直接 Cached，AI 关闭时保留既有 dense 且不补算；坏文件（DecodeFailed）不反复补齐；取消/失败不提交半截数据、下次重试。旧版启用 AI 扫描的行带 legacy enabled=true 指纹键，`fingerprint_key_legacy_ai_enabled` 识别后原地规范化为 canonical key，避免一次性全量重扫。开关变化仍改变 settings_key，比对前自动清旧配对重算 |
 | 推理预处理 | 可用 | ONNX 输入归一化改为每通道 256 项查表（`lut`），去掉每像素两次浮点运算和除法 |
 | 整段重复标签 | 可用 | 重复页分组按组内最强关系对显示：完全相同 / 整段重复（重编码）/ 镜像重复 / 裁剪重复；分数标签对非相似关系显示「重复度」，只有 `RelationKind::Similar` 显示「相似度」 |
 | 重复/相似页面易读性 | 可用 | v0.3.3/v0.3.5：重复页卡片显示「可信度」，相似页仍显示琥珀色「相似程度」（`GroupView::degree()` 原始证据分均值）；去掉组号、偏移/共享时钟；白话结论 + 大号百分比 + 10px 圆角条；折叠仍显示结论/程度；展开才显示成员与操作。相似组仍无「可释放」「删除全部副本」。 |
@@ -154,7 +154,7 @@ clipsieve init-config [PATH]          # 写默认配置
 | 应用图标 | 可用 | v0.3.1：`crates/cs-gui/assets/clipsieve-source.png`（透明 PNG）经 `scripts/make_icon.py` 裁掉透明边并居中，生成 512×512 `clipsieve.png` 与 16/20/24/32/40/48/64/128/256 多尺寸 `clipsieve.ico`；`build.rs`（winresource）嵌入 exe 资源，`main.rs` 用 PNG 设置窗口/任务栏/Alt+Tab 图标 |
 | 发布包 | 可用 | `scripts/package.sh` → `EXE/ClipSieve-<version>.zip`（单个 exe + 使用说明，不内置 ffmpeg/模型） |
 
-## 8. 十九个必踩的坑（都已修，别改回去）
+## 8. 二十个必踩的坑（都已修，别改回去）
 
 1. **PDQ 质量分必须是标准差，不是梯度。**
    32×32 是面积加权降采样，邻域差极小，梯度度量会把所有真实帧判为低质（<50），
@@ -243,6 +243,9 @@ clipsieve init-config [PATH]          # 写默认配置
 
 19. **页面背景和卡片不能用同一个颜色，侧栏保持全高悬浮卡片。**
     v0.3.7 起浅色主题 `backdrop`(#F2F6FC) 只用于中央页底/工具栏/状态栏/导航外侧，卡片必须填白色 `canvas`/`surface`，否则白卡与浅蓝背景的层次消失、又变回旧版一整片纯白。`Frame::shadow` 后卡片边框/阴影会作为嵌套 `Shape::Vec` 发出，无头测试检查卡片矩形要递归进 Vec；只看顶层会误把标签页的小边框当成卡片。导航条不要加回顶部工具栏或旧左侧目录列表；品牌纹理通过 `ctx.data` 缓存，测试必须清空 `textures_delta`。高对比目录按钮仍用原色（红/琥珀），不要为了配色改成低对比灰色；按钮必须保持文字、真实可点、同列对齐。改主题令牌要同时检查深色主题、可读字号下限（按钮13.8、导航15、标题28）和上述样式回归测试。粗体必须走 `bold_font`，测试仅有 install_style 的默认字体别名；真实应用必须最后 install_fonts 覆盖。目录树复选框不是装饰：根取消勾选必须不进入 StartScan roots，排除取消勾选必须不进入 excludes，折叠只影响显示不能删除排除规则；不要把 disabled/collapsed 状态写丢成只画图标的死控件。
+
+20. **AI 开关不能继续放在基础指纹键里，否则要么全库重扫、要么关掉 AI 就丢缓存。**
+    v0.3.9：`fingerprint_key` 的 AI 参数哈希固定写 disabled 字节（与旧 AI-off 键逐字节一致），`ai.enabled` 只影响 settings_key。是否已有 AI 数据绝不能看 fingerprint_key，而要看 `cs_store::has_dense_timeline(file_id)`（dense_grids 或 dense_frames 存在即算完整；put_dense 事务原子写入）。`run_scan` 必须用 `cache_status` 三分：Miss=全量扫描；Cached=跳过；AiBackfill=只进 `DriveGroup.backfill`，由 `backfill_dense_file` 计算 dense 后仅 `put_dense`，绝不能用全量 scan_file 覆盖已有效的 visual_samples/audio_words 或把已扫描计数算错。旧 AI-on 行用 `fingerprint_key_legacy_ai_enabled` 兼容并规范化；若删掉该兼容会让旧 AI-on 库突然全量重扫。坏文件、取消/失败不能当作已补齐；变更 AI 采样参数仍会改变基础键触发全量重扫，这是刻意的（嵌入网格/维度必须匹配）。
 
 ## 8.5 AI 通道的四个必知约束
 

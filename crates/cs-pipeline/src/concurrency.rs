@@ -10,7 +10,7 @@
 //! writer, and funnelling every result back through one channel keeps the schema
 //! code free of locking.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
 
@@ -20,7 +20,7 @@ use cs_store::FileStatus;
 use tracing::{debug, warn};
 
 use crate::error::PipelineError;
-use crate::scan::{scan_file, ScannedFile};
+use crate::scan::{backfill_dense_file, scan_file, DenseBackfill, ScannedFile};
 use crate::walker::WalkedFile;
 
 /// A batch of files sharing one device and therefore one concurrency budget.
@@ -30,6 +30,9 @@ pub struct DriveGroup {
     pub root: PathBuf,
     /// Files that will be scanned on this device.
     pub files: Vec<WalkedFile>,
+    /// Files in this group that only need a missing dense AI timeline; every other
+    /// file receives a full fingerprint scan.
+    pub backfill: HashSet<PathBuf>,
     /// Worker count chosen for this device.
     pub concurrency: usize,
 }
@@ -59,6 +62,7 @@ pub fn plan_groups(files: &[WalkedFile], cfg: &Config, roots: &[PathBuf]) -> Vec
             DriveGroup {
                 root,
                 files,
+                backfill: HashSet::new(),
                 concurrency,
             }
         })
@@ -92,7 +96,17 @@ pub struct ScanResult {
     /// The file that was scanned.
     pub path: PathBuf,
     /// Outcome; an error means this one file failed, not the run.
-    pub outcome: Result<ScannedFile, PipelineError>,
+    pub outcome: Result<ScanOutcome, PipelineError>,
+}
+
+/// What the worker did for one planned file.
+#[derive(Debug)]
+pub enum ScanOutcome {
+    /// Full visual, audio and (when enabled) AI fingerprint scan.
+    Full(Box<ScannedFile>),
+    /// Only the missing dense AI embedding timeline was computed for an already
+    /// fingerprinted file; its stored visual/audio fingerprints stay untouched.
+    AiBackfill(DenseBackfill),
 }
 
 /// What a worker reports while the scan runs.
@@ -162,6 +176,7 @@ pub fn scan_all(
         let cfg = cfg.clone();
         let cancel = cancel.clone();
         let pause = pause.clone();
+        let backfill = std::sync::Arc::new(group.backfill.clone());
         std::thread::spawn(move || {
             run_group(
                 &tools,
@@ -172,6 +187,7 @@ pub fn scan_all(
                 &tx,
                 &cancel,
                 &pause,
+                &backfill,
             );
         });
     }
@@ -188,6 +204,7 @@ fn run_group(
     tx: &std::sync::mpsc::SyncSender<ScanMessage>,
     cancel: &CancelToken,
     pause: &PauseToken,
+    backfill: &std::sync::Arc<HashSet<PathBuf>>,
 ) {
     // A tiny work queue keeps the workers busy without spawning one thread per
     // file: on a library of thousands of files that would be thousands of stacks.
@@ -207,6 +224,7 @@ fn run_group(
         let cancel = cancel.clone();
         let tx = tx.clone();
         let pause = pause.clone();
+        let backfill = std::sync::Arc::clone(backfill);
         handles.push(std::thread::spawn(move || loop {
             if cancel.is_cancelled() {
                 return;
@@ -241,15 +259,21 @@ fn run_group(
                 tx: tx.clone(),
                 index: base_index + i,
             };
-            let outcome = scan_file(
-                &tools,
-                &file.path,
-                file.size,
-                file.mtime_ns,
-                &cfg,
-                &sink,
-                &cancel,
-            );
+            let outcome = if backfill.contains(&file.path) {
+                backfill_dense_file(&tools, &file.path, &cfg, &sink, &cancel)
+                    .map(ScanOutcome::AiBackfill)
+            } else {
+                scan_file(
+                    &tools,
+                    &file.path,
+                    file.size,
+                    file.mtime_ns,
+                    &cfg,
+                    &sink,
+                    &cancel,
+                )
+                .map(|scanned| ScanOutcome::Full(Box::new(scanned)))
+            };
             debug!(path = %file.path.display(), "worker finished");
             if tx
                 .send(ScanMessage::Finished(Box::new(ScanResult {
@@ -276,18 +300,27 @@ pub fn count_planned(groups: &[DriveGroup]) -> usize {
     groups.iter().map(|g| g.files.len()).sum()
 }
 
-/// True when a file should be skipped because its cached row is current.
+/// How a walked file relates to its stored row under the current scan settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheStatus {
+    /// Base visual/audio fingerprints are missing, stale or invalidated.
+    Miss,
+    /// The row is fully current. With AI enabled this also means a dense timeline
+    /// is already stored.
+    Cached,
+    /// Base fingerprints are current, but AI is enabled and this file has no dense
+    /// embedding timeline yet; only that missing pass should run.
+    AiBackfill,
+}
+
+/// True when size, mtime and fingerprint key make the base row reusable.
 ///
 /// The modification time is part of the check, not just the size: a file that was
 /// re-encoded in place can keep its byte count exactly, and comparing size alone
-/// would then serve fingerprints of the old content forever. The timestamp is the
-/// one the walker already read, so the check costs no extra stat call.
+/// would then serve fingerprints of the old content forever.
 ///
-/// A failed decode is cached too. Retrying it on every scan would cost a full
-/// probe pass over a folder of broken files each time, so retrying is opt in
-/// through [crate::ScanRequest]'s configuration.
-#[must_use]
-pub fn is_cached(
+/// A failed decode is cached too unless retry_failed asks for another attempt.
+fn base_cache_valid(
     row: &cs_store::FileRow,
     file: &WalkedFile,
     key: &str,
@@ -299,6 +332,44 @@ pub fn is_cached(
     row.size == file.size
         && row.mtime_ns == file.mtime_ns
         && row.fingerprint_key.as_deref() == Some(key)
+}
+
+/// Decides between skipping, full scanning, or running only the missing AI pass.
+///
+/// AI enablement is intentionally absent from the base fingerprint key. Turning AI
+/// on therefore keeps a valid visual/audio row and asks for [CacheStatus::AiBackfill]
+/// only when no dense timeline is present. DecodeFailed rows are never backfilled,
+/// and turning AI off never discards previously stored dense data.
+#[must_use]
+pub fn cache_status(
+    row: &cs_store::FileRow,
+    file: &WalkedFile,
+    key: &str,
+    retry_failed: bool,
+    ai_enabled: bool,
+    has_dense: bool,
+) -> CacheStatus {
+    if !base_cache_valid(row, file, key, retry_failed) {
+        return CacheStatus::Miss;
+    }
+    if ai_enabled && row.status != FileStatus::DecodeFailed && !has_dense {
+        return CacheStatus::AiBackfill;
+    }
+    CacheStatus::Cached
+}
+
+/// True when a file should be skipped because its cached base row is current.
+///
+/// This does not consider missing AI embeddings; callers that can backfill should
+/// use [cache_status] so enabling AI schedules the dense-only pass.
+#[must_use]
+pub fn is_cached(
+    row: &cs_store::FileRow,
+    file: &WalkedFile,
+    key: &str,
+    retry_failed: bool,
+) -> bool {
+    base_cache_valid(row, file, key, retry_failed)
 }
 #[cfg(test)]
 mod tests {
@@ -396,6 +467,61 @@ mod tests {
         assert!(
             !is_cached(&row, &touched, "key", false),
             "a rewritten failed file is retried even without the flag"
+        );
+    }
+    #[test]
+    fn enabling_ai_schedules_only_missing_dense_data_for_current_rows() {
+        let mut row = cs_store::FileRow {
+            id: cs_core::FileId(7),
+            path: PathBuf::from("a.mp4"),
+            size: 100,
+            mtime_ns: 1,
+            duration_ms: Some(1000),
+            width: Some(640),
+            height: Some(360),
+            fps: None,
+            codec: None,
+            bitrate: None,
+            status: FileStatus::Ok,
+            audio_state: None,
+            fingerprint_key: Some("base-key".into()),
+            indexed_at: Some(1),
+        };
+        let file = walked("a.mp4", 100);
+        // AI off: no dense timeline is fine, file is fully cached.
+        assert_eq!(
+            cache_status(&row, &file, "base-key", false, false, false),
+            CacheStatus::Cached
+        );
+        // AI on: same base fingerprints, missing dense data => only AI pass.
+        assert_eq!(
+            cache_status(&row, &file, "base-key", false, true, false),
+            CacheStatus::AiBackfill
+        );
+        // Existing dense data: nothing to do even with AI on.
+        assert_eq!(
+            cache_status(&row, &file, "base-key", false, true, true),
+            CacheStatus::Cached
+        );
+        // AI off with previously stored dense data keeps everything cached.
+        assert_eq!(
+            cache_status(&row, &file, "base-key", false, false, true),
+            CacheStatus::Cached
+        );
+        // Changed file/key or changed file timestamp still requires a full scan.
+        assert_eq!(
+            cache_status(&row, &walked("a.mp4", 101), "base-key", false, true, false),
+            CacheStatus::Miss
+        );
+        assert_eq!(
+            cache_status(&row, &file, "other-key", false, true, false),
+            CacheStatus::Miss
+        );
+        row.status = FileStatus::DecodeFailed;
+        assert_eq!(
+            cache_status(&row, &file, "base-key", false, true, false),
+            CacheStatus::Cached,
+            "a cached decode failure must not spin retrying AI inference"
         );
     }
 }

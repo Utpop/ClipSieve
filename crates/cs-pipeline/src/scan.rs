@@ -32,6 +32,47 @@ pub struct ScannedFile {
     pub dense_interval_ms: u32,
 }
 
+/// Dense embedding timeline produced by an AI-only backfill pass.
+#[derive(Clone, Debug)]
+pub struct DenseBackfill {
+    /// Embedded frames on the adaptive dense grid; gaps are None.
+    pub dense: Vec<Option<QuantEmbedding>>,
+    /// Grid interval recorded alongside the timeline.
+    pub dense_interval_ms: u32,
+}
+
+/// Probes and computes only the dense AI embeddings for a file whose visual and
+/// audio fingerprints are already stored and current.
+///
+/// This is the incremental path used when AI scanning is enabled later. It never
+/// rewrites visual samples, audio words or the file row: the caller stores the
+/// returned timeline under the existing file id, preserving its base fingerprints.
+pub fn backfill_dense_file(
+    tools: &MediaTools,
+    path: &Path,
+    cfg: &Config,
+    sink: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<DenseBackfill, PipelineError> {
+    cancel.check().map_err(|_| PipelineError::Cancelled)?;
+    let report = |partial: f32| {
+        let mut p = cs_core::Progress::new(Stage::Embedding, 0, 1);
+        p.partial = partial;
+        sink.report(p);
+    };
+    report(0.03);
+    let info = tools.probe_with(path, cancel)?;
+    report(0.08);
+    let (dense, interval) = sample_dense(tools, path, &info, cfg, cancel, |fraction| {
+        report(0.08 + 0.92 * fraction);
+    })?;
+    report(1.0);
+    Ok(DenseBackfill {
+        dense,
+        dense_interval_ms: u32::try_from(interval).unwrap_or(5000),
+    })
+}
+
 /// Probes, samples and fingerprints one file.
 ///
 /// A decode failure is recorded rather than propagated: the row keeps the file

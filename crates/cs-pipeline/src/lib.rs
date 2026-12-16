@@ -22,7 +22,8 @@ pub use compare::{
 };
 pub use components::{download, installed, ComponentKind, ComponentPaths, DownloadProgress};
 pub use concurrency::{
-    count_planned, is_cached, plan_groups, scan_all, DriveGroup, ScanMessage, ScanResult,
+    cache_status, count_planned, is_cached, plan_groups, scan_all, CacheStatus, DriveGroup,
+    ScanMessage, ScanOutcome, ScanResult,
 };
 pub use cs_ai::{grid_intervals, match_timelines, VoteConfig};
 pub use error::PipelineError;
@@ -32,5 +33,5 @@ pub use run::{
     open_database, preview_frame, preview_thumbnail, run_compare, run_scan, stored_report,
     CompareReport, FullLibrary, Library, Previewer, RunEvent, ScanReport, ScanRequest, ToolStatus,
 };
-pub use scan::{scan_file, ScannedFile};
+pub use scan::{backfill_dense_file, scan_file, DenseBackfill, ScannedFile};
 pub use walker::{mtime_ns, mtime_of, walk, WalkOptions, WalkedFile, VIDEO_EXTENSIONS};

@@ -14,6 +14,23 @@ use cs_core::{AiConfig, AudioConfig, Config, VisualConfig};
 /// Builds a stable short hash over the fingerprint-relevant configuration.
 #[must_use]
 pub fn fingerprint_key(cfg: &Config, ffmpeg_version: &str) -> String {
+    fingerprint_key_with_ai_byte(cfg, ffmpeg_version, false)
+}
+
+/// Legacy base-key variant written before AI enablement was decoupled from the
+/// fingerprint key: rows scanned with AI on stored the configuration byte true.
+/// Read compatibility only: when such a row matches, callers normalize its key to
+/// [fingerprint_key] and decide AI backfill from the dense timeline instead.
+#[must_use]
+pub fn fingerprint_key_legacy_ai_enabled(cfg: &Config, ffmpeg_version: &str) -> String {
+    fingerprint_key_with_ai_byte(cfg, ffmpeg_version, true)
+}
+
+fn fingerprint_key_with_ai_byte(
+    cfg: &Config,
+    ffmpeg_version: &str,
+    ai_enabled_byte: bool,
+) -> String {
     let mut hasher = blake3::Hasher::new();
     // v2: chroma whitening moved from a causal running average to a centred
     // local average, so every stored word stream is stale.
@@ -21,7 +38,7 @@ pub fn fingerprint_key(cfg: &Config, ffmpeg_version: &str) -> String {
     hasher.update(ffmpeg_version.as_bytes());
     hash_visual(&mut hasher, &cfg.visual);
     hash_audio(&mut hasher, &cfg.audio);
-    hash_ai(&mut hasher, &cfg.ai);
+    hash_ai(&mut hasher, &cfg.ai, ai_enabled_byte);
     hasher.finalize().to_hex().to_string()
 }
 
@@ -134,8 +151,15 @@ fn hash_audio(hasher: &mut blake3::Hasher, cfg: &AudioConfig) {
     hasher.update(&cfg.repetitive_distinct_share.to_bits().to_le_bytes());
 }
 
-fn hash_ai(hasher: &mut blake3::Hasher, cfg: &AiConfig) {
-    hasher.update(&[u8::from(cfg.enabled)]);
+fn hash_ai(hasher: &mut blake3::Hasher, cfg: &AiConfig, enabled_byte: bool) {
+    // AI availability is tracked by the presence of a dense timeline, not by the
+    // fingerprint key. The canonical key keeps writing the old "disabled" byte so
+    // rows fingerprinted before this change with AI off remain valid base
+    // fingerprints; enabling AI later can then backfill only dense embeddings
+    // instead of re-decoding every file's visual and audio streams. Comparisons
+    // still treat ai.enabled as a setting (hash_ai_match), so pairs are recomputed
+    // when the switch changes.
+    hasher.update(&[u8::from(enabled_byte)]);
     hasher.update(&cfg.input_side.to_le_bytes());
     hasher.update(&cfg.dimensions.to_le_bytes());
     hasher.update(&cfg.hit_percent.to_bits().to_le_bytes());
@@ -284,6 +308,34 @@ mod tests {
         key_after!("ai.max_gap_frames", |c: &mut Config| c.ai.max_gap_frames =
             2);
         key_after!("ai.enabled", |c: &mut Config| c.ai.enabled = true);
+    }
+
+    #[test]
+    fn enabling_ai_keeps_base_fingerprints_but_invalidates_comparison_results() {
+        let mut off = Config::default();
+        off.ai.enabled = false;
+        let mut on = off.clone();
+        on.ai.enabled = true;
+        assert_eq!(
+            fingerprint_key(&off, V6),
+            fingerprint_key(&on, V6),
+            "turning AI on/off must not throw away visual/audio fingerprints; dense presence decides backfill"
+        );
+        assert_ne!(
+            settings_key(&off),
+            settings_key(&on),
+            "comparison semantics still differ with AI enabled"
+        );
+        assert_ne!(
+            fingerprint_key_legacy_ai_enabled(&on, V6),
+            fingerprint_key(&on, V6),
+            "legacy AI-on rows are recognisable so they can be normalized once"
+        );
+        assert_ne!(
+            fingerprint_key_legacy_ai_enabled(&off, V6),
+            fingerprint_key(&off, V6),
+            "the legacy enabled byte must not collide with the canonical key"
+        );
     }
 
     #[test]

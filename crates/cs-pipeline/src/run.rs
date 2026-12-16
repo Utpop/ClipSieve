@@ -6,7 +6,7 @@
 //! twice keeps the ffmpeg and SQLite contact in one crate, which is what lets the
 //! GUI crate stay free of both.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,9 @@ use cs_store::{FileRow, FileStatus};
 use tracing::{info, warn};
 
 use crate::compare::CompareInput;
-use crate::concurrency::{count_planned, is_cached, plan_groups, scan_all, ScanMessage};
+use crate::concurrency::{
+    cache_status, count_planned, plan_groups, scan_all, CacheStatus, ScanMessage, ScanOutcome,
+};
 use crate::error::PipelineError;
 use crate::report::{build_report, Report};
 use crate::walker::{walk, WalkOptions};
@@ -204,6 +206,7 @@ pub fn run_scan(
     let tools = MediaTools::discover(&cfg.media)?;
     let mut conn = open_database(cfg, req.roots.first().map(PathBuf::as_path))?;
     let key = cs_store::fingerprint_key(cfg, &tools.version().key());
+    let legacy_ai_key = cs_store::fingerprint_key_legacy_ai_enabled(cfg, &tools.version().key());
 
     send(tx, RunEvent::Stage(Stage::Probing));
     let mut opts = WalkOptions::new(req.roots.clone());
@@ -216,20 +219,66 @@ pub fn run_scan(
     cancel.check().map_err(|_| PipelineError::Cancelled)?;
 
     let mut todo: Vec<crate::walker::WalkedFile> = Vec::with_capacity(found.len());
+    let mut backfill_paths: HashSet<PathBuf> = HashSet::new();
     let mut cached = 0usize;
     for f in found {
-        match cs_store::find_file(&conn, &f.path)? {
-            Some(row) if is_cached(&row, &f, &key, cfg.store.retry_failed) => cached += 1,
-            _ => todo.push(f),
+        let Some(row) = cs_store::find_file(&conn, &f.path)? else {
+            todo.push(f);
+            continue;
+        };
+        let has_dense = if cfg.ai.enabled {
+            cs_store::has_dense_timeline(&conn, row.id)?
+        } else {
+            false
+        };
+        // Rows written by older versions with AI enabled carry the legacy key.
+        // They describe exactly the same base fingerprints, so accept them once and
+        // rewrite the key canonically instead of forcing a full visual/audio rescan.
+        let legacy_match = row.fingerprint_key.as_deref() == Some(legacy_ai_key.as_str());
+        let row_for_check = if legacy_match {
+            let mut normalized = row.clone();
+            normalized.fingerprint_key = Some(key.clone());
+            normalized
+        } else {
+            row.clone()
+        };
+        let status = cache_status(
+            &row_for_check,
+            &f,
+            &key,
+            cfg.store.retry_failed,
+            cfg.ai.enabled,
+            has_dense,
+        );
+        if legacy_match && status != CacheStatus::Miss {
+            cs_store::upsert_file(&conn, &row_for_check)?;
+        }
+        match status {
+            CacheStatus::Cached => cached += 1,
+            CacheStatus::AiBackfill => {
+                backfill_paths.insert(f.path.clone());
+                todo.push(f);
+            }
+            CacheStatus::Miss => todo.push(f),
         }
     }
 
-    let groups = plan_groups(&todo, cfg, &req.roots);
+    let mut groups = plan_groups(&todo, cfg, &req.roots);
+    for group in &mut groups {
+        group.backfill = group
+            .files
+            .iter()
+            .filter(|file| backfill_paths.contains(&file.path))
+            .map(|file| file.path.clone())
+            .collect();
+    }
+    let ai_backfills = backfill_paths.len();
     let workers: usize = groups.iter().map(|g| g.concurrency).sum();
     let total = count_planned(&groups);
     info!(
         total,
         cached,
+        ai_backfills,
         unreadable,
         groups = groups.len(),
         "scan planned"
@@ -248,7 +297,14 @@ pub fn run_scan(
     let mut scanned = 0usize;
     let mut failed = 0usize;
     if total > 0 {
-        send(tx, RunEvent::Stage(Stage::Hashing));
+        send(
+            tx,
+            RunEvent::Stage(if ai_backfills == total {
+                Stage::Embedding
+            } else {
+                Stage::Hashing
+            }),
+        );
         let sink = ForwardSink { tx };
         let rx = scan_all(&tools, &groups, cfg, &sink, cancel, pause);
         // The plan order, not the arrival order, drives the reported progress: a
@@ -325,8 +381,13 @@ pub fn run_scan(
             if cancel.is_cancelled() {
                 break;
             }
+            let result_stage = match &result.outcome {
+                Ok(ScanOutcome::AiBackfill(_)) => Stage::Embedding,
+                _ => Stage::Hashing,
+            };
             match result.outcome {
-                Ok(scanned_file) => {
+                Ok(ScanOutcome::Full(scanned_file)) => {
+                    let scanned_file = *scanned_file;
                     let mut row = scanned_file.row;
                     row.fingerprint_key = Some(key.clone());
                     let id = cs_store::upsert_file(&conn, &row)?;
@@ -352,6 +413,37 @@ pub fn run_scan(
                         },
                     );
                 }
+                Ok(ScanOutcome::AiBackfill(backfill)) => {
+                    // Only the dense timeline is new. Do not touch the row's key,
+                    // samples or audio words: those were already current.
+                    if let Some(row) = cs_store::find_file(&conn, &result.path)? {
+                        cs_store::put_dense(
+                            &mut conn,
+                            row.id,
+                            backfill.dense_interval_ms,
+                            &backfill.dense,
+                        )?;
+                        scanned += 1;
+                        send(
+                            tx,
+                            RunEvent::FileStored {
+                                index: result.index,
+                                total,
+                                id: row.id,
+                                path: result.path,
+                            },
+                        );
+                    } else {
+                        failed += 1;
+                        send(
+                            tx,
+                            RunEvent::FileFailed {
+                                path: result.path,
+                                error: "补齐 AI 数据时找不到对应文件记录".into(),
+                            },
+                        );
+                    }
+                }
                 Err(PipelineError::Cancelled) => break,
                 Err(e) => {
                     failed += 1;
@@ -367,7 +459,7 @@ pub fn run_scan(
             send(
                 tx,
                 RunEvent::Progress {
-                    stage: Stage::Hashing,
+                    stage: result_stage,
                     done: u64::try_from(done).unwrap_or(0),
                     total: u64::try_from(total).unwrap_or(0),
                     // The finished file moved its path into the stored event, so the
