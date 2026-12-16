@@ -202,7 +202,30 @@ pub fn run_scan(
     pause: &PauseToken,
 ) -> Result<ScanReport, PipelineError> {
     let started = Instant::now();
-    let cfg = &req.cfg;
+    // AI scanning is on by default, but a fresh install may not have the model and
+    // runtime yet. Skip only the AI pass in that case: audio/visual scanning still
+    // works, and once components are installed the next scan backfills missing dense
+    // timelines for stored files.
+    let mut effective_cfg = req.cfg.clone();
+    if effective_cfg.ai.enabled {
+        let runtime_ready = effective_cfg
+            .ai
+            .runtime_path
+            .as_ref()
+            .is_some_and(|p| p.is_file())
+            || crate::components::installed(crate::components::ComponentKind::OnnxRuntime);
+        let model_ready = effective_cfg
+            .ai
+            .model_path
+            .as_ref()
+            .is_some_and(|p| p.is_file())
+            || crate::components::installed(crate::components::ComponentKind::Model);
+        if !(runtime_ready && model_ready) {
+            warn!("AI scanning is enabled by default but ONNX Runtime / DINOv2 model are missing; skipping the AI pass for this scan");
+            effective_cfg.ai.enabled = false;
+        }
+    }
+    let cfg = &effective_cfg;
     let tools = MediaTools::discover(&cfg.media)?;
     let mut conn = open_database(cfg, req.roots.first().map(PathBuf::as_path))?;
     let key = cs_store::fingerprint_key(cfg, &tools.version().key());

@@ -18,8 +18,8 @@ use crate::components::{
 };
 use crate::icons::{self, Icon};
 use crate::model::{
-    format_bytes, format_clock, format_percent, shorten_path, ClipTab, GroupView, Page, PairView,
-    SortKey, ViewMode,
+    format_bytes, format_clock, format_percent, plan_batch_marks, shorten_path, ClipTab, GroupView,
+    KeepStrategy, Page, PairView, SortKey, ViewMode,
 };
 use crate::state::{AppState, GroupRename, TaskKind};
 use crate::theme::{self, Palette, RADIUS};
@@ -517,18 +517,13 @@ fn tasks_content(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, pal
                     .runtime_path
                     .as_ref()
                     .is_some_and(|p| p.is_file());
-            if icons::toggle_button(
-                ui,
-                state.cfg.ai.enabled,
-                "启用 AI 扫描（嵌入通道）",
-                ai_ready,
-            )
-            .on_hover_text(if ai_ready {
-                "扫描时计算关键帧嵌入；关闭后只做音频与画面指纹，重新开启时只补齐缺失的 AI 数据"
-            } else {
-                "需要先在设置页下载 ONNX Runtime 和 DINOv2 模型"
-            })
-            .clicked()
+            if icons::toggle_button(ui, state.cfg.ai.enabled, "启用 AI 扫描", ai_ready)
+                .on_hover_text(if ai_ready {
+                    "扫描时计算关键帧嵌入；关闭后只做音频与画面指纹，重新开启时只补齐缺失的 AI 数据"
+                } else {
+                    "需要先在设置页下载 ONNX Runtime 和 DINOv2 模型"
+                })
+                .clicked()
             {
                 state.cfg.ai.enabled = !state.cfg.ai.enabled;
             }
@@ -856,6 +851,169 @@ fn short_duration(d: std::time::Duration) -> String {
     crate::model::format_duration(d)
 }
 
+/// Batch deletion controls on the duplicate page: automatic rule marking,
+/// pending-mark count/size, clear action and the single delete button.
+fn bulk_actions(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &Palette) {
+    let count = state.delete_marks.len();
+    let marked_bytes: u64 = state
+        .delete_marks
+        .iter()
+        .filter_map(|id| state.library.files.get(id))
+        .map(|entry| entry.size)
+        .fold(0u64, u64::saturating_add);
+    ui.horizontal_wrapped(|ui| {
+        let panel_label = if state.mark_panel_open {
+            "收起批量标记规则"
+        } else {
+            "按规则批量标记"
+        };
+        if icons::labeled_button(ui, Icon::Filter, panel_label, palette.accent, false, true)
+            .on_hover_text("按综合质量、时长、分辨率或体积，每组保留一个并自动勾选其余完整副本")
+            .clicked()
+        {
+            state.mark_panel_open = !state.mark_panel_open;
+        }
+        if count > 0 {
+            if icons::labeled_button(
+                ui,
+                Icon::Trash,
+                &format!("删除所选（{count}）"),
+                theme::DANGER,
+                true,
+                true,
+            )
+            .on_hover_text("先核对已勾选的文件，确认后统一移到回收站")
+            .clicked()
+            {
+                let mut ids: Vec<cs_core::FileId> = state.delete_marks.iter().copied().collect();
+                ids.sort_by(|a, b| {
+                    let pa = state.library.files.get(a).map(|e| e.path.clone());
+                    let pb = state.library.files.get(b).map(|e| e.path.clone());
+                    pa.cmp(&pb)
+                });
+                ctx.action = AppAction::AskDelete(ids);
+            }
+            if icons::labeled_button(ui, Icon::Close, "清空标记", palette.text_weak, false, true)
+                .clicked()
+            {
+                state.delete_marks.clear();
+            }
+            caption(
+                ui,
+                palette,
+                &format!(
+                    "已标记 {count} 个文件，合计 {}；确认后移到回收站",
+                    format_bytes(marked_bytes)
+                ),
+            );
+        } else {
+            caption(
+                ui,
+                palette,
+                "先在视频左侧勾选要删除的文件，或用「按规则批量标记」自动勾选",
+            );
+        }
+    });
+    if state.mark_panel_open {
+        ui.add_space(6.0);
+        card(ui, palette, |ui| {
+            section_title(ui, palette, "按规则批量标记要删除的副本");
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                caption(ui, palette, "每组保留一个，保留依据：");
+                egui::ComboBox::from_id_salt("mark-strategy")
+                    .selected_text(state.mark_strategy.label())
+                    .width(190.0)
+                    .show_ui(ui, |ui| {
+                        for strategy in KeepStrategy::ALL {
+                            ui.selectable_value(
+                                &mut state.mark_strategy,
+                                strategy,
+                                strategy.label(),
+                            );
+                        }
+                    });
+            });
+            ui.add_space(2.0);
+            caption(ui, palette, state.mark_strategy.description());
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let mut duration_on = state.mark_max_duration_mins.is_some();
+                if ui.checkbox(&mut duration_on, "只标记时长不超过").changed() {
+                    state.mark_max_duration_mins = if duration_on { Some(10) } else { None };
+                }
+                if let Some(minutes) = state.mark_max_duration_mins.as_mut() {
+                    ui.add(
+                        egui::DragValue::new(minutes)
+                            .range(1..=100_000)
+                            .suffix(" 分钟"),
+                    );
+                }
+                ui.add_space(10.0);
+                let mut size_on = state.mark_max_size_mb.is_some();
+                if ui.checkbox(&mut size_on, "只标记体积不超过").changed() {
+                    state.mark_max_size_mb = if size_on { Some(500) } else { None };
+                }
+                if let Some(mb) = state.mark_max_size_mb.as_mut() {
+                    ui.add(egui::DragValue::new(mb).range(1..=10_000_000).suffix(" MB"));
+                }
+            });
+            let plan = {
+                let groups = state
+                    .library
+                    .groups_for(Page::Duplicates, &state.filter, state.sort);
+                plan_batch_marks(
+                    &groups,
+                    state.mark_strategy,
+                    state
+                        .mark_max_duration_mins
+                        .map(|minutes| u64::from(minutes) * 60_000),
+                    state
+                        .mark_max_size_mb
+                        .map(|mb| mb.saturating_mul(1024 * 1024)),
+                )
+            };
+            ui.add_space(4.0);
+            let mut preview = format!(
+                "按当前规则：将在 {} 组中标记 {} 个文件，预计释放 {}",
+                plan.groups_touched,
+                plan.marks.len(),
+                format_bytes(plan.release_bytes)
+            );
+            if plan.skipped_by_limit > 0 {
+                preview.push_str(&format!(
+                    "；另有 {} 个超出时长/体积限制，不会自动标记",
+                    plan.skipped_by_limit
+                ));
+            }
+            preview.push_str("。只处理整段重复的完整视频，片段成员不会自动标记；会替换当前已勾选的标记，之后仍可逐个增删。");
+            caption(ui, palette, &preview);
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if icons::labeled_button(
+                    ui,
+                    Icon::Check,
+                    &format!("按此规则标记（{}）", plan.marks.len()),
+                    palette.accent,
+                    false,
+                    !plan.marks.is_empty(),
+                )
+                .clicked()
+                {
+                    state.delete_marks.clear();
+                    state.delete_marks.extend(plan.marks.iter().copied());
+                    state.mark_panel_open = false;
+                }
+                if icons::labeled_button(ui, Icon::Close, "取消", palette.text_weak, false, true)
+                    .clicked()
+                {
+                    state.mark_panel_open = false;
+                }
+            });
+        });
+    }
+}
+
 /// Duplicate and similar pages: groups with expandable members.
 fn groups(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &Palette) {
     let subtitle = match state.page {
@@ -874,6 +1032,10 @@ fn groups(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &
     // library page usable without hunting for the global search box.
     library_toolbar(ui, ctx, state, palette);
     ui.add_space(6.0);
+    if state.page == Page::Duplicates {
+        bulk_actions(ui, ctx, state, palette);
+        ui.add_space(8.0);
+    }
 
     let list = state
         .library
@@ -1338,7 +1500,12 @@ fn group_card(
                     } else {
                         Some(member.role)
                     };
-                    let response = file_tile(
+                    let marked = if similar_group {
+                        None
+                    } else {
+                        Some(state.delete_marks.contains(&member.entry.id))
+                    };
+                    let (response, mark_response) = file_tile(
                         ui,
                         palette,
                         &member.entry,
@@ -1348,6 +1515,7 @@ fn group_card(
                             member.entry.duration_ms / 3,
                         ),
                         state.selection.contains(&member.entry.id),
+                        marked,
                         shown_role,
                         trailing_w,
                         &|ui| {
@@ -1356,14 +1524,15 @@ fn group_card(
                             }
                         },
                     );
-                    if response.clicked() {
+                    if mark_response.is_some_and(|mark| mark.clicked()) {
+                        action = Some(AppAction::ToggleDeleteMark(member.entry.id));
+                    } else if response.double_clicked() {
+                        action = Some(AppAction::Reveal(member.entry.path.clone()));
+                    } else if response.clicked() {
                         action = Some(AppAction::Select(
                             member.entry.id,
                             ui.input(|i| i.modifiers),
                         ));
-                    }
-                    if response.double_clicked() {
-                        action = Some(AppAction::Reveal(member.entry.path.clone()));
                     }
                 });
                 if let Some(a) = action {
@@ -1403,68 +1572,78 @@ fn group_card(
                     } else {
                         Some(role)
                     };
-                    let response = file_row(
-                        ui,
-                        palette,
-                        &entry,
-                        state
-                            .images
-                            .thumbnail(ctx.engine, &entry.path, entry.duration_ms / 3),
-                        selected,
-                        shown_role,
-                        trailing_w,
-                        &|ui| {
-                            if !trailing.is_empty() {
-                                caption(ui, palette, &trailing);
+                    let marked = state.delete_marks.contains(&entry.id);
+                    let row_response = ui
+                        .horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            if !similar_group {
+                                let mark = icons::mark_checkbox(ui, palette, marked).on_hover_text(
+                                    if marked {
+                                        "取消标记此视频"
+                                    } else {
+                                        "标记此视频为待删除"
+                                    },
+                                );
+                                if mark.clicked() {
+                                    ctx.action = AppAction::ToggleDeleteMark(entry.id);
+                                }
+                                ui.add_space(2.0);
                             }
-                        },
-                    );
-                    if response.clicked() {
-                        ctx.action = AppAction::Select(member.entry.id, ui.input(|i| i.modifiers));
-                    }
-                    if response.double_clicked() {
-                        ctx.action = AppAction::Reveal(member.entry.path.clone());
-                    }
-                    response.context_menu(|ui| {
-                        if ui.button("在详情中查看").clicked() {
-                            ctx.action = AppAction::Focus(member.entry.id);
-                            ui.close();
-                        }
-                        if ui.button("在资源管理器中显示").clicked() {
-                            ctx.action = AppAction::Reveal(member.entry.path.clone());
-                            ui.close();
-                        }
-                        if ui.button("删除（移到回收站）").clicked() {
-                            ctx.action = AppAction::AskDelete(vec![member.entry.id]);
-                            ui.close();
-                        }
-                    });
+                            let thumb = state.images.thumbnail(
+                                ctx.engine,
+                                &entry.path,
+                                entry.duration_ms / 3,
+                            );
+                            let response = file_row(
+                                ui,
+                                palette,
+                                &entry,
+                                thumb,
+                                selected,
+                                shown_role,
+                                trailing_w,
+                                &|ui| {
+                                    if !trailing.is_empty() {
+                                        caption(ui, palette, &trailing);
+                                    }
+                                },
+                            );
+                            if response.double_clicked() {
+                                ctx.action = AppAction::Reveal(entry.path.clone());
+                            } else if response.clicked() {
+                                ctx.action = AppAction::Select(entry.id, ui.input(|i| i.modifiers));
+                            }
+                            response.context_menu(|ui| {
+                                if ui.button("在详情中查看").clicked() {
+                                    ctx.action = AppAction::Focus(entry.id);
+                                    ui.close();
+                                }
+                                if ui.button("在资源管理器中显示").clicked() {
+                                    ctx.action = AppAction::Reveal(entry.path.clone());
+                                    ui.close();
+                                }
+                                if similar_group {
+                                    if ui.button("删除（移到回收站）").clicked() {
+                                        ctx.action = AppAction::AskDelete(vec![entry.id]);
+                                        ui.close();
+                                    }
+                                } else if ui
+                                    .button(if marked {
+                                        "取消标记待删除"
+                                    } else {
+                                        "标记为待删除"
+                                    })
+                                    .clicked()
+                                {
+                                    ctx.action = AppAction::ToggleDeleteMark(entry.id);
+                                    ui.close();
+                                }
+                            });
+                            response
+                        })
+                        .inner;
+                    let _ = row_response;
                 }
-            }
-
-            if !similar_group {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if icons::labeled_button(
-                        ui,
-                        Icon::Trash,
-                        "删除全部副本",
-                        theme::DANGER,
-                        false,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        let ids: Vec<_> = group
-                            .members
-                            .iter()
-                            .filter(|m| m.role != MemberRole::Source)
-                            .map(|m| m.entry.id)
-                            .collect();
-                        ctx.action = AppAction::AskDelete(ids);
-                    }
-                    caption(ui, palette, "保留源文件，移走其余成员");
-                });
             }
         });
     state.group_rename = rename;
@@ -2124,7 +2303,7 @@ fn settings(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette:
             card(ui, palette, |ui| {
                 section_title(ui, palette, "AI 片段检测");
                 ui.add_space(6.0);
-                ui.checkbox(&mut state.cfg.ai.enabled, "启用嵌入通道（需要 ONNX 模型）");
+                ui.checkbox(&mut state.cfg.ai.enabled, "启用 AI 扫描");
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     caption(ui, palette, "单帧命中阈值");
@@ -2404,7 +2583,7 @@ pub fn library_toolbar(
                         ui.selectable_value(&mut state.sort, key, key.label());
                     }
                 });
-            if !state.selection.is_empty() {
+            if state.page != Page::Duplicates && !state.selection.is_empty() {
                 let count = state.selection.len();
                 if icons::labeled_button(
                     ui,
@@ -4046,7 +4225,7 @@ mod tests {
             matches!(&clipped.shape, egui::epaint::Shape::Text(text) if text.galley.text().trim() == "?")
         });
         assert!(!has_help, "the ? help icon must be removed");
-        let label = text_shapes(&first, "启用 AI 扫描（嵌入通道）")
+        let label = text_shapes(&first, "启用 AI 扫描")
             .into_iter()
             .next()
             .expect("AI toggle label exists");
@@ -4066,7 +4245,7 @@ mod tests {
             }
         }
         for rect in rects {
-            if (rect.height() - 38.0).abs() < 0.6 && rect.width() > 100.0 && rect.contains(center) {
+            if (rect.height() - 38.0).abs() < 0.6 && rect.width() > 60.0 && rect.contains(center) {
                 button_rect = Some(rect);
             }
         }
@@ -4130,7 +4309,7 @@ mod tests {
                     egui::epaint::Shape::Rect(rect)
                         if rect.fill == palette.selected
                             && (rect.rect.height() - 38.0).abs() < 0.6
-                            && rect.rect.width() > 100.0 =>
+                            && rect.rect.width() > 60.0 =>
                     {
                         checked_fill = true;
                     }
@@ -4208,6 +4387,107 @@ mod tests {
             clip.width() <= max_text_width + 0.5,
             "tile text clip must end inside the tile: clip width={} max={max_text_width}",
             clip.width()
+        );
+    }
+    #[test]
+    fn duplicate_page_uses_checked_marks_and_one_batch_delete_button() {
+        let mut state = sample_state();
+        state.page = Page::Duplicates;
+        let text = render_page(Page::Duplicates, &mut state);
+        assert!(
+            !text.contains("删除全部副本"),
+            "the old per-group delete-all button must be gone: {text}"
+        );
+        assert!(
+            !text.contains("删除所选"),
+            "no batch delete button should appear before anything is marked: {text}"
+        );
+        assert!(
+            text.contains("按规则批量标记"),
+            "auto-mark rule button missing: {text}"
+        );
+        assert!(
+            text.contains("先在视频左侧勾选要删除的文件"),
+            "empty marking guidance missing: {text}"
+        );
+
+        state.delete_marks.insert(cs_core::FileId(2));
+        state.delete_marks.insert(cs_core::FileId(3));
+        let text = render_page(Page::Duplicates, &mut state);
+        assert!(
+            text.contains("删除所选（2）"),
+            "one batch delete button missing: {text}"
+        );
+        assert!(
+            text.contains("清空标记"),
+            "clear marks button missing: {text}"
+        );
+        assert!(
+            text.contains("已标记 2 个文件"),
+            "marked count and size summary missing: {text}"
+        );
+        assert!(
+            !text.contains("删除全部副本"),
+            "only the batch delete action should remain: {text}"
+        );
+    }
+
+    #[test]
+    fn auto_mark_panel_explains_quality_rules_and_optional_limits() {
+        let mut state = sample_state();
+        state.page = Page::Duplicates;
+        state.mark_panel_open = true;
+        let text = render_page(Page::Duplicates, &mut state);
+        for expected in [
+            "按规则批量标记要删除的副本",
+            "综合质量优先（推荐）",
+            "分辨率 50% + 码率 30% + 时长 20%",
+            "只标记时长不超过",
+            "只标记体积不超过",
+            "按此规则标记（1）",
+            "预计释放",
+            "片段成员不会自动标记",
+            "会替换当前已勾选的标记",
+        ] {
+            assert!(
+                text.contains(expected),
+                "auto-mark panel missing {expected}: {text}"
+            );
+        }
+        state.mark_max_duration_mins = Some(1);
+        state.mark_max_size_mb = Some(1);
+        let text = render_page(Page::Duplicates, &mut state);
+        assert!(
+            text.contains("按此规则标记（0）"),
+            "limits should filter the preview: {text}"
+        );
+        assert!(
+            text.contains("超出时长/体积限制，不会自动标记"),
+            "panel must explain why candidates were skipped: {text}"
+        );
+    }
+
+    #[test]
+    fn folder_path_is_visible_on_duplicate_member_rows() {
+        let mut state = sample_state();
+        state
+            .library
+            .groups
+            .get_mut(&1)
+            .expect("sample group")
+            .members[0]
+            .entry
+            .path = PathBuf::from(r"D:\Videos\收藏合集\source.mp4");
+        let text = render_page(Page::Duplicates, &mut state);
+        let meta = text
+            .lines()
+            .find(|line| {
+                line.starts_with("4:00 · ") && !line.contains("source") && line.contains("1000 B")
+            })
+            .unwrap_or_else(|| panic!("source metadata line missing: {text}"));
+        assert!(
+            meta.contains(r"D:\Videos\收藏合集"),
+            "folder path should appear beside metadata: {meta}"
         );
     }
 }

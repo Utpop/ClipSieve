@@ -54,6 +54,8 @@ pub enum AppAction {
     Select(FileId, egui::Modifiers),
     /// Show a file in the detail panel without changing the selection.
     Focus(FileId),
+    /// Tick or untick one file for batch deletion on the duplicate page.
+    ToggleDeleteMark(FileId),
     /// Ask for confirmation before deleting.
     AskDelete(Vec<FileId>),
     /// Ask for confirmation before deleting the selection.
@@ -710,6 +712,11 @@ impl ClipSieveApp {
             AppAction::Focus(id) => {
                 self.state.focus = Some(id);
             }
+            AppAction::ToggleDeleteMark(id) => {
+                if !self.state.delete_marks.remove(&id) {
+                    self.state.delete_marks.insert(id);
+                }
+            }
             AppAction::AskDelete(ids) => {
                 let entries: Vec<_> = ids
                     .iter()
@@ -773,10 +780,22 @@ impl ClipSieveApp {
             if input.consume_key(egui::Modifiers::NONE, egui::Key::F5) {
                 action = Some(AppAction::Reload);
             }
-            if input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
-                && !self.state.selection.is_empty()
-            {
-                action = Some(AppAction::AskDeleteSelection);
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::Delete) {
+                if self.state.page == Page::Duplicates {
+                    // The duplicate page deletes only files the user explicitly ticked
+                    // for deletion; viewing a file (the detail selection) must never
+                    // make it a deletion candidate.
+                    if !self.state.delete_marks.is_empty() {
+                        let mut ids: Vec<FileId> =
+                            self.state.delete_marks.iter().copied().collect();
+                        ids.sort_by_key(|id| {
+                            self.state.library.files.get(id).map(|e| e.path.clone())
+                        });
+                        action = Some(AppAction::AskDelete(ids));
+                    }
+                } else if !self.state.selection.is_empty() {
+                    action = Some(AppAction::AskDeleteSelection);
+                }
             }
             if input.consume_key(egui::Modifiers::CTRL, egui::Key::O) {
                 action = Some(AppAction::PickFolders);
@@ -841,6 +860,8 @@ impl ClipSieveApp {
                     files: paths,
                     ids: raw,
                 });
+                self.state.delete_marks.retain(|id| !ids.contains(id));
+                self.state.selection.retain(|id| !ids.contains(id));
                 self.state.dialog = Dialog::None;
             }
             ConfirmResult::Dismissed => self.state.dialog = Dialog::None,

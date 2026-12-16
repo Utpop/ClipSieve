@@ -964,19 +964,26 @@ pub fn file_row(
         meta.push_str(" · ");
         meta.push_str(&entry.codec);
     }
+    let folder = entry.folder();
+    if !folder.is_empty() {
+        meta.push_str(" · ");
+        meta.push_str(&folder);
+    }
     let mut meta_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(meta_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
-    meta_ui.add(
-        egui::Label::new(
-            RichText::new(meta)
-                .text_style(icons::TextStyleName::Caption.font())
-                .color(palette.text_weak),
+    meta_ui
+        .add(
+            egui::Label::new(
+                RichText::new(&meta)
+                    .text_style(icons::TextStyleName::Caption.font())
+                    .color(palette.text_weak),
+            )
+            .truncate(),
         )
-        .truncate(),
-    );
+        .on_hover_text(&meta);
 
     if reserved > 0.0 {
         let mut trailing_ui = ui.new_child(
@@ -1032,10 +1039,11 @@ pub fn file_tile(
     entry: &FileEntry,
     thumb: Option<egui::load::SizedTexture>,
     selected: bool,
+    marked: Option<bool>,
     role: Option<MemberRole>,
     trailing_width: f32,
     trailing: &dyn Fn(&mut Ui),
-) -> Response {
+) -> (Response, Option<Response>) {
     let width = TILE_WIDTH;
     let height = TILE_HEIGHT;
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
@@ -1136,22 +1144,43 @@ pub fn file_tile(
         palette.text_weak,
     );
 
+    let mark_response = marked.map(|checked| {
+        let mark_rect = Rect::from_min_size(
+            pos2(thumb_rect.right() - 25.0, thumb_rect.top() + 4.0),
+            Vec2::splat(21.0),
+        );
+        let response = ui.interact(
+            mark_rect.expand(4.0),
+            ui.make_persistent_id(("tile-mark", entry.id.0)),
+            Sense::click(),
+        );
+        icons::paint_check_box(
+            ui.painter(),
+            mark_rect,
+            checked,
+            palette,
+            response.hovered(),
+        );
+        response
+    });
+
     if trailing_width > 0.0 {
+        let mark_gap = if marked.is_some() { 28.0 } else { 0.0 };
         let mut trailing_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(Rect::from_min_max(
                     pos2(
-                        thumb_rect.right() - trailing_width - 4.0,
+                        thumb_rect.right() - trailing_width - 4.0 - mark_gap,
                         thumb_rect.top() + 3.0,
                     ),
-                    pos2(thumb_rect.right() - 4.0, thumb_rect.top() + 21.0),
+                    pos2(thumb_rect.right() - 4.0 - mark_gap, thumb_rect.top() + 21.0),
                 ))
                 .layout(Layout::right_to_left(Align::Center)),
         );
         trailing(&mut trailing_ui);
     }
 
-    response
+    (response, mark_response)
 }
 
 /// Shortens text by measured pixel width for the given font, appending an ellipsis.
@@ -1524,5 +1553,52 @@ mod tests {
             // 34 px was the fixed pill width; the longest label needs more than that.
             assert!(width > 20.0, "{label} measured {width}");
         }
+    }
+    #[test]
+    fn file_row_metadata_includes_folder_path_for_context() {
+        let ctx = egui::Context::default();
+        crate::theme::install_style(&ctx);
+        let palette = Palette::light();
+        let entry = FileEntry {
+            id: cs_core::FileId(1),
+            path: std::path::PathBuf::from(r"D:\Videos\收藏合集\source.mp4"),
+            size: 1_234_567,
+            duration_ms: 240_000,
+            resolution: Some((1920, 1080)),
+            codec: "h264".to_string(),
+            status: cs_store::FileStatus::Ok,
+            stat: cs_store::FingerprintStat::default(),
+        };
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(760.0);
+            file_row(
+                ui,
+                &palette,
+                &entry,
+                None,
+                false,
+                Some(MemberRole::Copy),
+                100.0,
+                &|ui| caption(ui, &palette, "可信度 95.0%"),
+            );
+        });
+        output.textures_delta.clear();
+        let mut meta_text = None;
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(shape) = &clipped.shape {
+                if shape.galley.text().starts_with("4:00 · ") {
+                    meta_text = Some(shape.galley.text().to_owned());
+                }
+            }
+        }
+        let meta = meta_text.expect("metadata line is drawn");
+        assert!(
+            meta.contains(r"D:\Videos\收藏合集"),
+            "folder path missing from metadata line: {meta}"
+        );
+        assert!(
+            meta.contains("h264"),
+            "existing metadata should stay before the path: {meta}"
+        );
     }
 }

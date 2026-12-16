@@ -13,7 +13,7 @@ use cs_pipeline::{CompareReport, FullLibrary, ScanReport};
 use cs_store::FileRow;
 
 use crate::components::{ImageCache, VirtualList};
-use crate::model::{Filter, LibraryView, Page, SortKey, ViewMode};
+use crate::model::{Filter, KeepStrategy, LibraryView, Page, SortKey, ViewMode};
 use crate::theme::ThemeChoice;
 
 /// Which task is running, if any.
@@ -329,6 +329,16 @@ pub struct AppState {
     pub pair_list: VirtualList,
     /// Duplicate groups whose credibility calculation is expanded.
     pub credibility_open: HashSet<u32>,
+    /// Files explicitly ticked for batch deletion on the duplicate page.
+    pub delete_marks: HashSet<FileId>,
+    /// Whether the automatic batch-marking panel is open.
+    pub mark_panel_open: bool,
+    /// Which copy the automatic marking rules keep in each duplicate group.
+    pub mark_strategy: KeepStrategy,
+    /// Optional upper limit in minutes for automatically marked files.
+    pub mark_max_duration_mins: Option<u32>,
+    /// Optional upper limit in MiB for automatically marked files.
+    pub mark_max_size_mb: Option<u64>,
     /// User-assigned group names keyed by the stable sorted-member key.
     pub group_names: HashMap<String, String>,
     /// Inline group rename currently open in the group card header.
@@ -419,6 +429,11 @@ impl AppState {
             group_list: VirtualList::new(180.0),
             pair_list: VirtualList::new(260.0),
             credibility_open: HashSet::new(),
+            delete_marks: HashSet::new(),
+            mark_panel_open: false,
+            mark_strategy: KeepStrategy::default(),
+            mark_max_duration_mins: None,
+            mark_max_size_mb: None,
             group_names: HashMap::new(),
             group_rename: None,
             loading: true,
@@ -438,6 +453,8 @@ impl AppState {
         // A selected file that no longer exists must not stay selected: the detail
         // panel would keep showing a path the user can no longer act on.
         self.selection
+            .retain(|id| self.library.files.contains_key(id));
+        self.delete_marks
             .retain(|id| self.library.files.contains_key(id));
         if self
             .focus

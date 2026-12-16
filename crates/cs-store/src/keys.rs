@@ -307,7 +307,7 @@ mod tests {
             0.7);
         key_after!("ai.max_gap_frames", |c: &mut Config| c.ai.max_gap_frames =
             2);
-        key_after!("ai.enabled", |c: &mut Config| c.ai.enabled = true);
+        key_after!("ai.enabled", |c: &mut Config| c.ai.enabled = !c.ai.enabled);
     }
 
     #[test]

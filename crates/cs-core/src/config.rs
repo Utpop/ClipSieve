@@ -451,7 +451,8 @@ impl AudioConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiConfig {
-    /// Master switch; the AI pass is skipped when false.
+    /// Master switch; on by default. When components are missing the GUI disables
+    /// the control and the scan runner skips the AI pass without failing files.
     pub enabled: bool,
     /// Path to the ONNX model; None means the cache directory.
     pub model_path: Option<PathBuf>,
@@ -502,7 +503,7 @@ pub struct AiConfig {
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             model_path: None,
             runtime_path: None,
             intra_threads: default_intra_threads(),
@@ -801,7 +802,7 @@ mod tests {
     #[test]
     fn ai_defaults_match_the_parameter_table() {
         let a = AiConfig::default();
-        assert!(!a.enabled);
+        assert!(a.enabled, "AI scanning is on by default");
         assert_eq!(a.max_batch, 16);
         assert!((a.hit_percent - 0.89).abs() < 1e-6);
         assert_eq!(a.min_consistent_hits, 3);

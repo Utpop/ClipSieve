@@ -474,6 +474,53 @@ pub fn soft_button(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> Respo
     response
 }
 
+/// Paints the rounded square mark used for pending-deletion selection.
+pub fn paint_check_box(
+    painter: &egui::Painter,
+    rect: Rect,
+    checked: bool,
+    palette: &crate::theme::Palette,
+    hovered: bool,
+) {
+    let radius = egui::CornerRadius::same(5);
+    let border = if hovered || checked {
+        palette.accent
+    } else {
+        palette.border
+    };
+    let fill = if checked {
+        palette.accent
+    } else if hovered {
+        palette.hover
+    } else {
+        palette.canvas
+    };
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.5, border),
+        egui::StrokeKind::Inside,
+    );
+    if checked {
+        paint(
+            painter,
+            Rect::from_center_size(rect.center(), Vec2::splat(rect.width() * 0.64)),
+            Icon::Check,
+            Color32::WHITE,
+        );
+    }
+}
+
+/// A clickable mark box for a list row. The 30x44 click target is centred in the
+/// row height; the visible 20px rounded square sits in its middle.
+pub fn mark_checkbox(ui: &mut Ui, palette: &crate::theme::Palette, checked: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(30.0, 44.0), Sense::click());
+    let box_rect = Rect::from_center_size(rect.center(), Vec2::splat(20.0));
+    paint_check_box(ui.painter(), box_rect, checked, palette, response.hovered());
+    response
+}
+
 /// Bounding box of the glyphs that will actually be painted inside a laid out text.
 ///
 /// A galley's size is its line box: ascent, descent and any leading. Centring on that

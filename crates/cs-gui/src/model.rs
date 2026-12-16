@@ -371,6 +371,226 @@ pub struct MemberView {
     pub credibility: Option<Credibility>,
 }
 
+/// Which copy to keep when auto-marking duplicates for deletion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeepStrategy {
+    /// Balanced video quality: resolution 50%, bitrate 30%, duration 20%.
+    #[default]
+    Balanced,
+    /// Keep the longest duration (tie-break by comprehensive quality).
+    Longest,
+    /// Keep the highest pixel resolution (tie-break by comprehensive quality).
+    HighestResolution,
+    /// Keep the largest file size (usually the highest-bitrate copy).
+    LargestSize,
+}
+
+impl KeepStrategy {
+    /// Every strategy in display order.
+    pub const ALL: [Self; 4] = [
+        Self::Balanced,
+        Self::Longest,
+        Self::HighestResolution,
+        Self::LargestSize,
+    ];
+
+    /// Short menu label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "综合质量优先（推荐）",
+            Self::Longest => "保留时长最长",
+            Self::HighestResolution => "保留分辨率最高",
+            Self::LargestSize => "保留体积最大",
+        }
+    }
+
+    /// Human explanation of how the kept copy is chosen.
+    #[must_use]
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Balanced => {
+                "综合质量分 = 分辨率 50% + 码率 30% + 时长 20%，每组保留分数最高的一个，其余完整副本标记为待删除"
+            }
+            Self::Longest => "每组保留时长最长的一个，时长相同再看综合质量与体积，其余完整副本标记为待删除",
+            Self::HighestResolution => {
+                "每组保留画面像素最多的一个（先看长×宽像素，再看综合质量），其余完整副本标记为待删除"
+            }
+            Self::LargestSize => {
+                "每组保留文件体积最大的一个（通常码率也最高），体积相同再看综合质量和时长，其余完整副本标记为待删除"
+            }
+        }
+    }
+}
+
+/// Result of applying the batch-marking rules to the visible duplicate groups.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MarkPlan {
+    /// Files that should be checked for deletion, in group/member order.
+    pub marks: Vec<FileId>,
+    /// Sum of the sizes of marked files.
+    pub release_bytes: u64,
+    /// Number of duplicate groups where at least one file would be marked.
+    pub groups_touched: usize,
+    /// Candidates left unchecked because they exceeded a duration/size limit.
+    pub skipped_by_limit: usize,
+}
+
+fn entry_pixels(entry: &FileEntry) -> u64 {
+    entry
+        .resolution
+        .map_or(0, |(w, h)| u64::from(w) * u64::from(h))
+}
+
+fn entry_bitrate_bps(entry: &FileEntry) -> f64 {
+    if entry.duration_ms == 0 {
+        0.0
+    } else {
+        entry.size as f64 * 8.0 / (entry.duration_ms as f64 / 1000.0)
+    }
+}
+
+fn quality_score(entry: &FileEntry, max_pixels: u64, max_bitrate: f64, max_duration: u64) -> f64 {
+    let pixels_share = if max_pixels == 0 {
+        0.0
+    } else {
+        entry_pixels(entry) as f64 / max_pixels as f64
+    };
+    let bitrate_share = if max_bitrate <= 0.0 {
+        0.0
+    } else {
+        entry_bitrate_bps(entry) / max_bitrate
+    };
+    let duration_share = if max_duration == 0 {
+        0.0
+    } else {
+        entry.duration_ms as f64 / max_duration as f64
+    };
+    50.0 * pixels_share + 30.0 * bitrate_share + 20.0 * duration_share
+}
+
+/// Returns true when candidate a should be kept instead of b.
+fn prefer_keep(
+    strategy: KeepStrategy,
+    a: &FileEntry,
+    b: &FileEntry,
+    max_pixels: u64,
+    max_bitrate: f64,
+    max_duration: u64,
+) -> bool {
+    let primary = match strategy {
+        KeepStrategy::Balanced => {
+            let qa = quality_score(a, max_pixels, max_bitrate, max_duration);
+            let qb = quality_score(b, max_pixels, max_bitrate, max_duration);
+            if (qa - qb).abs() <= 1e-9 {
+                std::cmp::Ordering::Equal
+            } else {
+                qa.partial_cmp(&qb).unwrap_or(std::cmp::Ordering::Equal)
+            }
+        }
+        KeepStrategy::Longest => a.duration_ms.cmp(&b.duration_ms),
+        KeepStrategy::HighestResolution => entry_pixels(a).cmp(&entry_pixels(b)),
+        KeepStrategy::LargestSize => a.size.cmp(&b.size),
+    };
+    if primary != std::cmp::Ordering::Equal {
+        return primary == std::cmp::Ordering::Greater;
+    }
+    // Strategy tie-break: comprehensive quality, then size, duration, resolution;
+    // exact ties keep the smaller id (usually the original source row) deterministically.
+    if strategy != KeepStrategy::Balanced {
+        let qa = quality_score(a, max_pixels, max_bitrate, max_duration);
+        let qb = quality_score(b, max_pixels, max_bitrate, max_duration);
+        if (qa - qb).abs() > 1e-9 {
+            return qa > qb;
+        }
+    }
+    let tie = a
+        .size
+        .cmp(&b.size)
+        .then(a.duration_ms.cmp(&b.duration_ms))
+        .then(entry_pixels(a).cmp(&entry_pixels(b)))
+        .then(b.id.0.cmp(&a.id.0));
+    tie == std::cmp::Ordering::Greater
+}
+
+/// Builds a deletion-marking plan from the visible duplicate groups.
+///
+/// Only full-length duplicates (Source/Copy, never Clip members) are considered.
+/// One best file is kept per group according to the strategy; every other full
+/// copy is a candidate. Optional duration and size limits are applied to
+/// candidates only: an over-limit candidate stays unchecked for manual review
+/// instead of deleting something longer/larger than the user allowed. The plan
+/// never deletes anything by itself; it only returns which checkboxes to mark.
+#[must_use]
+pub fn plan_batch_marks<'a>(
+    groups: impl IntoIterator<Item = &'a GroupView>,
+    strategy: KeepStrategy,
+    max_duration_ms: Option<u64>,
+    max_size_bytes: Option<u64>,
+) -> MarkPlan {
+    let mut plan = MarkPlan::default();
+    for group in groups {
+        if group.is_similar() {
+            continue;
+        }
+        let full: Vec<&MemberView> = group
+            .members
+            .iter()
+            .filter(|member| member.role != MemberRole::Clip)
+            .collect();
+        if full.len() < 2 {
+            continue;
+        }
+        let max_pixels = full
+            .iter()
+            .map(|member| entry_pixels(&member.entry))
+            .max()
+            .unwrap_or(0);
+        let max_duration = full
+            .iter()
+            .map(|member| member.entry.duration_ms)
+            .max()
+            .unwrap_or(0);
+        let max_bitrate = full
+            .iter()
+            .map(|member| entry_bitrate_bps(&member.entry))
+            .fold(0.0_f64, f64::max);
+        let mut keep_index = 0usize;
+        for index in 1..full.len() {
+            if prefer_keep(
+                strategy,
+                &full[index].entry,
+                &full[keep_index].entry,
+                max_pixels,
+                max_bitrate,
+                max_duration,
+            ) {
+                keep_index = index;
+            }
+        }
+        let mut touched = false;
+        for (index, member) in full.iter().enumerate() {
+            if index == keep_index {
+                continue;
+            }
+            let entry = &member.entry;
+            let allowed_duration = max_duration_ms.is_none_or(|limit| entry.duration_ms <= limit);
+            let allowed_size = max_size_bytes.is_none_or(|limit| entry.size <= limit);
+            if !(allowed_duration && allowed_size) {
+                plan.skipped_by_limit += 1;
+                continue;
+            }
+            plan.marks.push(entry.id);
+            plan.release_bytes = plan.release_bytes.saturating_add(entry.size);
+            touched = true;
+        }
+        if touched {
+            plan.groups_touched += 1;
+        }
+    }
+    plan
+}
+
 /// One duplicate group ready to render.
 #[derive(Clone, Debug)]
 pub struct GroupView {
@@ -2307,5 +2527,77 @@ mod tests {
         assert!(view.groups.contains_key(&1));
         assert_eq!(view.pairs[0].shared_ms(), 1000);
         assert!((view.pairs[0].best_score() - 0.92).abs() < 1e-6);
+    }
+    fn batch_mark_group() -> GroupView {
+        let mk =
+            |id: u64, role: MemberRole, duration_ms: u64, resolution: (u32, u32), size: u64| {
+                let mut m = member(id, duration_ms / 1000, role);
+                m.entry.duration_ms = duration_ms;
+                m.entry.resolution = Some(resolution);
+                m.entry.size = size;
+                m
+            };
+        GroupView {
+            id: 1,
+            kind: RelationKind::SameContent,
+            display_kind: RelationKind::SameContent,
+            source: FileId(1),
+            members: vec![
+                mk(
+                    1,
+                    MemberRole::Source,
+                    100_000,
+                    (1920, 1080),
+                    100 * 1024 * 1024,
+                ),
+                mk(2, MemberRole::Copy, 98_000, (1280, 720), 200 * 1024 * 1024),
+                mk(3, MemberRole::Copy, 96_000, (3840, 2160), 150 * 1024 * 1024),
+                mk(4, MemberRole::Clip, 30_000, (640, 360), 20 * 1024 * 1024),
+            ],
+            reclaimable_bytes: 0,
+            expanded: true,
+        }
+    }
+
+    #[test]
+    fn batch_mark_plan_follows_quality_duration_resolution_and_size_priorities() {
+        let group = batch_mark_group();
+        let groups = [&group];
+        let ids = |plan: &MarkPlan| plan.marks.clone();
+        let balanced = plan_batch_marks(groups, KeepStrategy::Balanced, None, None);
+        assert_eq!(ids(&balanced), vec![FileId(1), FileId(2)]);
+        assert_eq!(balanced.release_bytes, 300 * 1024 * 1024);
+        assert_eq!(balanced.groups_touched, 1);
+        let longest = plan_batch_marks(groups, KeepStrategy::Longest, None, None);
+        assert_eq!(ids(&longest), vec![FileId(2), FileId(3)]);
+        let resolution = plan_batch_marks(groups, KeepStrategy::HighestResolution, None, None);
+        assert_eq!(ids(&resolution), vec![FileId(1), FileId(2)]);
+        let largest = plan_batch_marks(groups, KeepStrategy::LargestSize, None, None);
+        assert_eq!(ids(&largest), vec![FileId(1), FileId(3)]);
+        for plan in [balanced, longest, resolution, largest] {
+            assert!(
+                !plan.marks.contains(&FileId(4)),
+                "clip members are never auto-marked"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_mark_limits_leave_large_or_long_candidates_unmarked() {
+        let group = batch_mark_group();
+        let groups = [&group];
+        let size_limited = plan_batch_marks(
+            groups,
+            KeepStrategy::Balanced,
+            None,
+            Some(150 * 1024 * 1024),
+        );
+        assert_eq!(size_limited.marks, vec![FileId(1)]);
+        assert_eq!(size_limited.release_bytes, 100 * 1024 * 1024);
+        assert_eq!(size_limited.skipped_by_limit, 1);
+        let duration_limited = plan_batch_marks(groups, KeepStrategy::Balanced, Some(97_000), None);
+        assert!(duration_limited.marks.is_empty());
+        assert_eq!(duration_limited.skipped_by_limit, 2);
+        assert_eq!(duration_limited.groups_touched, 0);
     }
 }

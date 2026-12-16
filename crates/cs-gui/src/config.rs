@@ -63,6 +63,9 @@ pub fn load() -> (Config, Option<String>) {
         _ => (Config::default(), None),
     };
     adopt_downloaded(&mut cfg);
+    if cfg.ai.enabled && !ai_components_ready(&cfg) {
+        cfg.ai.enabled = false;
+    }
     (cfg, error)
 }
 
@@ -103,6 +106,17 @@ pub fn adopt_downloaded(cfg: &mut Config) {
     }
 }
 
+/// Whether both AI components exist. AI scanning defaults to on, but the switch is
+/// only meaningful when the runtime library and model weights are actually present.
+#[must_use]
+pub fn ai_components_ready(cfg: &Config) -> bool {
+    let runtime = cfg.ai.runtime_path.as_ref().is_some_and(|p| p.is_file())
+        || cs_pipeline::components::installed(cs_pipeline::components::ComponentKind::OnnxRuntime);
+    let model = cfg.ai.model_path.as_ref().is_some_and(|p| p.is_file())
+        || cs_pipeline::components::installed(cs_pipeline::components::ComponentKind::Model);
+    runtime && model
+}
+
 /// Puts every setting back to its documented default, keeping the component paths.
 ///
 /// The paths are not preferences: `media.ffmpeg_path = C:\ffmpeg\bin\ffmpeg.exe` says
@@ -125,6 +139,9 @@ pub fn reset_to_defaults(cfg: &mut Config) {
     cfg.ai.runtime_path = kept.2;
     cfg.ai.model_path = kept.3;
     adopt_downloaded(cfg);
+    if cfg.ai.enabled && !ai_components_ready(cfg) {
+        cfg.ai.enabled = false;
+    }
 }
 
 /// Writes the configuration back to the resolved path.
@@ -173,19 +190,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ffmpeg = dir.path().join("ffmpeg.exe");
         let model = dir.path().join("dinov2.onnx");
+        let runtime = dir.path().join("runtime.dll");
         std::fs::write(&ffmpeg, b"").unwrap();
         std::fs::write(&model, b"").unwrap();
+        std::fs::write(&runtime, b"").unwrap();
         let mut cfg = Config::default();
         cfg.audio.min_share = 0.71;
         cfg.visual.sample_count = 3;
-        cfg.ai.enabled = true;
+        cfg.ai.enabled = false;
         cfg.media.ffmpeg_path = Some(ffmpeg.clone());
         cfg.ai.model_path = Some(model.clone());
+        cfg.ai.runtime_path = Some(runtime.clone());
         reset_to_defaults(&mut cfg);
         let defaults = Config::default();
         assert_eq!(cfg.audio.min_share, defaults.audio.min_share);
         assert_eq!(cfg.visual.sample_count, defaults.visual.sample_count);
-        assert!(!cfg.ai.enabled, "a reset must not leave the AI channel on");
+        assert!(
+            cfg.ai.enabled,
+            "reset restores the default: AI scanning on when components are present"
+        );
         assert_eq!(cfg.media.ffmpeg_path.as_deref(), Some(ffmpeg.as_path()));
         assert_eq!(cfg.ai.model_path.as_deref(), Some(model.as_path()));
     }
