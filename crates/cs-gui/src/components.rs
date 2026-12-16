@@ -1109,19 +1109,30 @@ pub fn file_tile(
         pos2(inner.left(), thumb_rect.bottom() + TILE_TEXT_GAP),
         pos2(inner.right(), inner.bottom()),
     );
-    let name = ellipsis(&entry.name(), 26);
-    ui.painter().text(
+    let name_font = FontId::new(12.0, egui::FontFamily::Proportional);
+    let name = fit_text_width(ui, &entry.name(), &name_font, text_rect.width());
+    let meta_font = FontId::new(10.5, egui::FontFamily::Proportional);
+    let meta = fit_text_width(
+        ui,
+        &format!("{} · {}", entry.duration_text(), format_bytes(entry.size)),
+        &meta_font,
+        text_rect.width(),
+    );
+    // Paint through a painter clipped to this tile's text strip: even an unusually
+    // wide glyph or a fallback font can never spill into the neighbouring tile.
+    let clipped = ui.painter().with_clip_rect(text_rect);
+    clipped.text(
         pos2(text_rect.left(), text_rect.top()),
         Align2::LEFT_TOP,
         name,
-        FontId::new(12.0, egui::FontFamily::Proportional),
+        name_font,
         palette.text,
     );
-    ui.painter().text(
+    clipped.text(
         pos2(text_rect.left(), text_rect.top() + 17.0),
         Align2::LEFT_TOP,
-        format!("{} · {}", entry.duration_text(), format_bytes(entry.size)),
-        FontId::new(10.5, egui::FontFamily::Proportional),
+        meta,
+        meta_font,
         palette.text_weak,
     );
 
@@ -1143,13 +1154,32 @@ pub fn file_tile(
     response
 }
 
-/// Shortens a file name to a character budget, keeping the extension.
-fn ellipsis(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
+/// Shortens text by measured pixel width for the given font, appending an ellipsis.
+/// CJK glyphs are roughly twice as wide as Latin ones, so a character-count budget
+/// is not enough to keep a tile name inside its own column.
+fn fit_text_width(ui: &Ui, text: &str, font: &FontId, max_width: f32) -> String {
+    let width_of = |candidate: &str| {
+        ui.painter()
+            .layout_no_wrap(candidate.to_owned(), font.clone(), Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    if width_of(text) <= max_width {
+        return text.to_owned();
     }
-    let head: String = text.chars().take(max.saturating_sub(2)).collect();
-    format!("{head}…")
+    let chars: Vec<char> = text.chars().collect();
+    let mut low = 0usize;
+    let mut high = chars.len();
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        let candidate: String = chars[..mid].iter().collect::<String>() + "…";
+        if width_of(&candidate) <= max_width {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    chars[..low].iter().collect::<String>() + "…"
 }
 
 /// Lays out a run of tiles in a wrapping grid.

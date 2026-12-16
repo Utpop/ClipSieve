@@ -264,7 +264,21 @@ fn accent_heading(ui: &mut Ui, palette: &Palette, icon: Icon, title: &str) {
 }
 
 /// The scan task page: roots, progress and counters.
+///
+/// The whole page scrolls vertically: many directory rows, a live task and the two
+/// last-run cards can easily be taller than the window.
 fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &Palette) {
+    egui::ScrollArea::vertical()
+        .id_salt("tasks-scroll")
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+        .show(ui, |ui| {
+            tasks_content(ui, ctx, state, palette);
+        });
+}
+
+/// Body of the task page; laid out inside the page's vertical scroll area.
+fn tasks_content(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &Palette) {
     page_header(
         ui,
         palette,
@@ -705,41 +719,106 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
 
 /// One labelled number in a task metric strip.
 fn metric(ui: &mut Ui, palette: &Palette, label: &str, value: &str) {
-    ui.label(
-        RichText::new(value)
-            .font(theme::bold_font(22.0))
-            .color(palette.text),
+    ui.add(
+        egui::Label::new(
+            RichText::new(value)
+                .font(theme::bold_font(22.0))
+                .color(palette.text),
+        )
+        .wrap_mode(egui::TextWrapMode::Extend),
     );
     ui.add_space(1.0);
-    ui.label(
-        RichText::new(label)
-            .text_style(icons::TextStyleName::Caption.font())
-            .color(palette.text_weak),
+    ui.add(
+        egui::Label::new(
+            RichText::new(label)
+                .text_style(icons::TextStyleName::Caption.font())
+                .color(palette.text_weak),
+        )
+        .wrap_mode(egui::TextWrapMode::Extend),
     );
 }
 
 /// Row of large numbers separated by faint vertical rules, as on the task overview.
+///
+/// Each metric gets its natural width (measured from the value and label) so a
+/// long duration such as "2h06m05s" never breaks inside its number. Whole metric
+/// blocks wrap to the next row when the strip is narrower than their sum, with
+/// separators only between neighbours on the same row.
 fn metric_strip(ui: &mut Ui, palette: &Palette, items: &[(&str, String)]) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
-        for (index, (label, value)) in items.iter().enumerate() {
-            ui.allocate_ui_with_layout(vec2(84.0, 48.0), Layout::top_down(Align::Min), |ui| {
-                metric(ui, palette, label, value);
-            });
-            if index + 1 < items.len() {
+    let widths: Vec<f32> = items
+        .iter()
+        .map(|(label, value)| {
+            let value_width = ui
+                .painter()
+                .layout_no_wrap(value.clone(), theme::bold_font(22.0), palette.text)
+                .size()
+                .x;
+            let label_width = ui
+                .painter()
+                .layout_no_wrap(
+                    (*label).to_owned(),
+                    egui::FontId::new(12.0, egui::FontFamily::Proportional),
+                    palette.text_weak,
+                )
+                .size()
+                .x;
+            value_width.max(label_width).max(32.0).ceil() + 2.0
+        })
+        .collect();
+    const GAP: f32 = 12.0;
+    const SEPARATOR_WIDTH: f32 = 1.0;
+    let available = ui.available_width().max(1.0);
+    let mut start = 0usize;
+    while start < items.len() {
+        let mut end = start;
+        let mut used = 0.0_f32;
+        while end < items.len() {
+            let extra = if end == start {
+                widths[end]
+            } else {
+                GAP + SEPARATOR_WIDTH + GAP + widths[end]
+            };
+            if end > start && used + extra > available + 0.5 {
+                break;
+            }
+            used += extra;
+            end += 1;
+        }
+        if end == start {
+            end = start + 1;
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            for index in start..end {
+                if index > start {
+                    ui.allocate_ui_with_layout(
+                        vec2(SEPARATOR_WIDTH, 48.0),
+                        Layout::top_down(Align::Center),
+                        |ui| {
+                            ui.add_space(6.0);
+                            let (rect, _) = ui.allocate_exact_size(
+                                vec2(SEPARATOR_WIDTH, 36.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(rect, 0, palette.border);
+                        },
+                    );
+                }
+                let (label, value) = &items[index];
                 ui.allocate_ui_with_layout(
-                    vec2(1.0, 48.0),
-                    Layout::top_down(Align::Center),
+                    vec2(widths[index], 48.0),
+                    Layout::top_down(Align::Min),
                     |ui| {
-                        ui.add_space(6.0);
-                        let (rect, _) =
-                            ui.allocate_exact_size(vec2(1.0, 36.0), egui::Sense::hover());
-                        ui.painter().rect_filled(rect, 0, palette.border);
+                        metric(ui, palette, label, value);
                     },
                 );
             }
+        });
+        start = end;
+        if start < items.len() {
+            ui.add_space(6.0);
         }
-    });
+    }
 }
 
 fn short_duration(d: std::time::Duration) -> String {
@@ -3613,5 +3692,267 @@ mod tests {
             assert!(!page.label().is_empty());
             let _ = page.icon();
         }
+    }
+    fn text_shapes<'a>(
+        output: &'a egui::FullOutput,
+        needle: &str,
+    ) -> Vec<&'a egui::epaint::TextShape> {
+        let mut found = Vec::new();
+        for clipped in &output.shapes {
+            let mut stack = vec![&clipped.shape];
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::epaint::Shape::Vec(shapes) => stack.extend(shapes.iter()),
+                    egui::epaint::Shape::Text(text) if text.galley.text().contains(needle) => {
+                        found.push(text);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn task_page_scrolls_to_reach_bottom_cards() {
+        let ctx = egui::Context::default();
+        crate::theme::install_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let palette = Palette::light();
+        let engine = crate::engine::Engine::start(Config::default());
+        let mut state = sample_state();
+        state.page = Page::Tasks;
+        for index in 0..14 {
+            state
+                .roots
+                .push(PathBuf::from(format!(r"D:\Videos\Folder{index:02}")));
+        }
+        let mut task = crate::state::TaskState::new(TaskKind::Compare);
+        task.stage = cs_core::Stage::Embedding;
+        task.done = 38000;
+        task.total = 200000;
+        task.started = std::time::Instant::now();
+        state.task = Some(task);
+        state.last_scan = Some(cs_pipeline::ScanReport {
+            roots: vec![PathBuf::from(r"D:\Videos")],
+            found: 1078,
+            cached: 595,
+            scanned: 483,
+            failed: 4,
+            unreadable: 0,
+            groups: 1,
+            workers: 6,
+            elapsed: std::time::Duration::from_secs(2 * 3600 + 6 * 60 + 5),
+        });
+        state.compare = Some(cs_pipeline::CompareReport {
+            files: 1074,
+            pairs: 12,
+            groups: 6,
+            reclaimable_bytes: 4096,
+            elapsed: std::time::Duration::from_secs(8),
+        });
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(900.0, 420.0));
+        let render = |raw: egui::RawInput, state: &mut AppState| {
+            let mut output = ctx.run_ui(raw, |ui| {
+                ui.set_width(900.0);
+                let mut ctx_action = UiContext {
+                    ctx: &ctx,
+                    engine: &engine,
+                    action: AppAction::None,
+                };
+                show(ui, &mut ctx_action, state, &palette);
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let before = render(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            &mut state,
+        );
+        assert!(
+            text_shapes(&before, "Folder10").is_empty(),
+            "setup should overflow the viewport so the tenth directory is below the fold"
+        );
+        let mut after = before;
+        for (step, with_wheel) in [(1usize, true), (2, false), (3, false), (4, false)] {
+            let events = if with_wheel {
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(450.0, 220.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, -600.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ]
+            } else {
+                Vec::new()
+            };
+            after = render(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(step as f64 * 0.1),
+                    events,
+                    ..Default::default()
+                },
+                &mut state,
+            );
+        }
+        if text_shapes(&after, "Folder10").is_empty() {
+            let mut texts = Vec::new();
+            for clipped in &after.shapes {
+                let mut stack = vec![&clipped.shape];
+                while let Some(shape) = stack.pop() {
+                    match shape {
+                        egui::epaint::Shape::Vec(shapes) => stack.extend(shapes.iter()),
+                        egui::epaint::Shape::Text(text) => {
+                            texts.push(format!("{}@{:.1}", text.galley.text(), text.pos.y));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            panic!(
+                "wheel scrolling must reveal Folder10; texts after: {}",
+                texts.join(" | ")
+            );
+        }
+    }
+
+    #[test]
+    fn long_duration_in_last_scan_metric_stays_on_one_line_and_inside_panel() {
+        let ctx = egui::Context::default();
+        crate::theme::install_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let palette = Palette::light();
+        let engine = crate::engine::Engine::start(Config::default());
+        let mut state = sample_state();
+        state.page = Page::Tasks;
+        state.last_scan = Some(cs_pipeline::ScanReport {
+            roots: vec![PathBuf::from(r"D:\Videos")],
+            found: 1078,
+            cached: 595,
+            scanned: 483,
+            failed: 4,
+            unreadable: 0,
+            groups: 1,
+            workers: 6,
+            elapsed: std::time::Duration::from_secs(2 * 3600 + 6 * 60 + 5),
+        });
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    vec2(450.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(450.0);
+                let mut ctx_action = UiContext {
+                    ctx: &ctx,
+                    engine: &engine,
+                    action: AppAction::None,
+                };
+                show(ui, &mut ctx_action, &mut state, &palette);
+            },
+        );
+        output.textures_delta.clear();
+        let shapes = text_shapes(&output, "2h06m05s");
+        assert!(!shapes.is_empty(), "duration metric was split or missing");
+        let value = shapes
+            .iter()
+            .find(|shape| shape.galley.text() == "2h06m05s")
+            .expect("whole duration must be one text run");
+        assert_eq!(
+            value.galley.rows.len(),
+            1,
+            "duration value must not wrap inside itself"
+        );
+        let right = value.pos.x + value.galley.rect.width();
+        assert!(
+            right <= 450.0 + 0.5,
+            "duration must stay inside the 450px panel after wrapping as a whole block: right={right}"
+        );
+        let label = text_shapes(&output, "耗时")
+            .into_iter()
+            .find(|shape| shape.galley.text() == "耗时")
+            .expect("耗时 label exists");
+        assert!(
+            (label.pos.x - value.pos.x).abs() < 2.0,
+            "label and value stay together as one metric block"
+        );
+    }
+
+    #[test]
+    fn thumbnail_tile_long_chinese_name_is_truncated_and_clipped_inside_its_tile() {
+        let mut state = sample_state();
+        state.view = ViewMode::Thumbnails;
+        let long_name = "12025年7月最新，【重磅】顶级NTR中文字幕完整版特别长文件名.mp4";
+        state
+            .library
+            .groups
+            .get_mut(&1)
+            .expect("sample group")
+            .members[0]
+            .entry
+            .path = PathBuf::from(r"D:\Videos").join(long_name);
+        let ctx = egui::Context::default();
+        crate::theme::install_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let palette = Palette::light();
+        let engine = crate::engine::Engine::start(Config::default());
+        state.page = Page::Duplicates;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(520.0);
+            let mut ctx_action = UiContext {
+                ctx: &ctx,
+                engine: &engine,
+                action: AppAction::None,
+            };
+            show(ui, &mut ctx_action, &mut state, &palette);
+        });
+        output.textures_delta.clear();
+        let max_text_width = components::TILE_WIDTH - 2.0 * components::TILE_PAD;
+        let shapes = text_shapes(&output, "12025年7月最新");
+        assert!(!shapes.is_empty(), "tile file name is missing");
+        let name = shapes[0];
+        assert_eq!(name.galley.rows.len(), 1, "tile name must stay on one line");
+        assert!(
+            name.galley.rect.width() <= max_text_width + 0.5,
+            "tile name measured {} px but tile text strip is only {max_text_width} px",
+            name.galley.rect.width()
+        );
+        assert!(
+            name.galley.text().ends_with('…'),
+            "long tile name should end with an ellipsis: {}",
+            name.galley.text()
+        );
+        let mut clipped_rect = None;
+        for clipped in &output.shapes {
+            let mut stack = vec![&clipped.shape];
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::epaint::Shape::Vec(shapes) => stack.extend(shapes.iter()),
+                    egui::epaint::Shape::Text(text)
+                        if text.galley.text().starts_with("12025年7月最新") =>
+                    {
+                        clipped_rect = Some(clipped.clip_rect);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let clip = clipped_rect.expect("name text is emitted");
+        assert!(
+            clip.width() <= max_text_width + 0.5,
+            "tile text clip must end inside the tile: clip width={} max={max_text_width}",
+            clip.width()
+        );
     }
 }
