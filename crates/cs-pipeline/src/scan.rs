@@ -110,22 +110,72 @@ pub fn scan_file(
         .iter()
         .map(|ms| Duration::from_millis(*ms))
         .collect();
-    let pairs = tools.extract_fused_samples(path, &durations, cancel)?;
+    let pairs = match tools.extract_fused_samples(path, &durations, cancel) {
+        Ok(pairs) => pairs,
+        Err(cs_media::MediaError::Cancelled) => return Err(PipelineError::Cancelled),
+        Err(e) => {
+            warn!(path = %path.display(), error = %e, "video sample extraction failed; recording failed file");
+            return Ok(failed_row(
+                path,
+                size,
+                mtime_ns,
+                decode_failure_summary(&e),
+                cfg,
+            ));
+        }
+    };
     let frames: Vec<Option<Gray32>> = pairs.iter().map(|(g, _)| g.clone()).collect();
     let analysis: Vec<Gray64> = pairs.into_iter().filter_map(|(_, g)| g).collect();
     let samples = build_samples(&times_ms, &frames, &analysis, &cfg.visual);
     report(Stage::Hashing, 0.15);
 
     report(Stage::Hashing, 0.15);
-    let audio = fingerprint_audio(tools, path, &info, cfg, cancel)?;
+    let audio = match fingerprint_audio(tools, path, &info, cfg, cancel) {
+        Ok(audio) => audio,
+        Err(PipelineError::Cancelled) => return Err(PipelineError::Cancelled),
+        Err(PipelineError::Media(cs_media::MediaError::Cancelled)) => {
+            return Err(PipelineError::Cancelled)
+        }
+        Err(PipelineError::Media(e)) => {
+            // Corrupt audio is a per-file problem, not a reason to abort or show a
+            // multi-kilobyte ffmpeg dump in the window. Record a normal failed row
+            // (DecodeFailed) so it is counted once and skipped by later scans.
+            warn!(path = %path.display(), error = %e, "audio decode failed; recording failed file");
+            return Ok(failed_row(
+                path,
+                size,
+                mtime_ns,
+                decode_failure_summary(&e),
+                cfg,
+            ));
+        }
+        Err(e) => return Err(e),
+    };
     report(Stage::Hashing, 0.55);
 
     let mut dense = None;
     let mut dense_interval_ms = 5000u32;
     if cfg.ai.enabled {
-        let (frames, interval) = sample_dense(tools, path, &info, cfg, cancel, |fraction| {
+        let (frames, interval) = match sample_dense(tools, path, &info, cfg, cancel, |fraction| {
             report(Stage::Hashing, 0.55 + 0.45 * fraction);
-        })?;
+        }) {
+            Ok(result) => result,
+            Err(PipelineError::Cancelled) => return Err(PipelineError::Cancelled),
+            Err(PipelineError::Media(cs_media::MediaError::Cancelled)) => {
+                return Err(PipelineError::Cancelled)
+            }
+            Err(PipelineError::Media(e)) => {
+                warn!(path = %path.display(), error = %e, "AI frame extraction failed; recording failed file");
+                return Ok(failed_row(
+                    path,
+                    size,
+                    mtime_ns,
+                    decode_failure_summary(&e),
+                    cfg,
+                ));
+            }
+            Err(e) => return Err(e),
+        };
         dense = Some(frames);
         dense_interval_ms = u32::try_from(interval).unwrap_or(5000);
     }
@@ -165,6 +215,30 @@ pub fn scan_file(
         dense,
         dense_interval_ms,
     })
+}
+
+/// One short, readable decoder line for logs. The full ffmpeg stderr can contain
+/// thousands of repeated AAC/H.264 syntax errors and is never useful in a UI banner.
+fn decode_failure_summary(error: &cs_media::MediaError) -> String {
+    let text = error.to_string();
+    let line = text
+        .lines()
+        .find(|line| {
+            line.contains("[aac @")
+                || line.contains("[h264 @")
+                || line.contains("[hevc @")
+                || line.contains("decode failed")
+                || line.contains("Invalid data")
+        })
+        .or_else(|| text.lines().next())
+        .unwrap_or("媒体解码失败")
+        .trim();
+    let shortened: String = line.chars().take(220).collect();
+    if shortened.is_empty() {
+        "媒体解码失败".to_owned()
+    } else {
+        shortened
+    }
 }
 
 fn failed_row(path: &Path, size: u64, mtime_ns: i64, detail: String, cfg: &Config) -> ScannedFile {
@@ -361,6 +435,28 @@ mod tests {
         assert_eq!(row.row.size, 100);
         assert!(row.samples.is_empty());
         assert_eq!(row.audio.state, AudioState::Failed);
+    }
+
+    #[test]
+    fn corrupt_media_error_summary_is_one_short_readable_line() {
+        let huge = format!(
+            "{}[aac @ 000001] channel element 3.0 is not allocated\n{}",
+            "junk line\n".repeat(3000),
+            "Error submitting packet to decoder: Invalid data found\n".repeat(2000)
+        );
+        let err = cs_media::MediaError::Exit {
+            program: "ffmpeg".into(),
+            code: Some(-22),
+            stderr: huge,
+        };
+        let summary = decode_failure_summary(&err);
+        assert!(summary.contains("[aac @ 000001]"), "summary: {summary}");
+        assert!(
+            summary.chars().count() <= 220,
+            "summary must stay short: {}",
+            summary.chars().count()
+        );
+        assert!(!summary.contains('\n'), "summary must be one line");
     }
 
     #[test]
