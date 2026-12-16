@@ -1168,24 +1168,18 @@ fn credibility_process(ui: &mut Ui, palette: &Palette, group: &GroupView) {
                         "声音对得很准：扣掉随机相似后，声音证据强度是 {strength:.1}%（原始音频按位一致率约 {raw:.1}%）"
                     )
                 }
-                ("音频证据", None) => {
-                    "没有可用的声音对齐证据（例如没有音轨或没对上），这项不计分也不扣分。".to_owned()
-                }
+                ("音频证据", None) => item.evidence.clone(),
                 ("画面证据", Some(strength)) if strength >= 80.0 => format!(
                     "画面抽样一致度是 {strength:.1}%，抽样的画面基本都对得上"
                 ),
                 ("画面证据", Some(strength)) => format!(
                     "画面只有 {strength:.1}% 的抽样一致，低于 80% 的重复门槛，只能当弱参考，不算独立支持证据"
                 ),
-                ("画面证据", None) => {
-                    "没有找到一致的抽样画面，这项不计分也不扣分。".to_owned()
-                }
+                ("画面证据", None) => item.evidence.clone(),
                 ("AI 嵌入", Some(strength)) => format!(
                     "AI 对关键画面的理解相似度是 {strength:.1}%，可以作为一条独立证据"
                 ),
-                ("AI 嵌入", None) => {
-                    "没有可用的 AI 画面嵌入数据，这项不计分也不扣分。".to_owned()
-                }
+                ("AI 嵌入", None) => item.evidence.clone(),
                 _ => item.evidence.clone(),
             };
             let contribution = item
@@ -2686,6 +2680,13 @@ mod tests {
                     algorithms: cs_core::AlgorithmFlags::AUDIO,
                 },
             };
+        let stat = cs_store::FingerprintStat {
+            samples: 5,
+            words: 100,
+            audio_state: Some("ok".into()),
+            dense_frames: 10,
+            dense_interval_ms: Some(5000),
+        };
         let lib = FullLibrary {
             library: cs_pipeline::Library {
                 files: vec![
@@ -2746,7 +2747,9 @@ mod tests {
                     ],
                 }],
             },
-            stats: std::collections::HashMap::new(),
+            stats: (1..=5)
+                .map(|id| (cs_core::FileId(id), stat.clone()))
+                .collect(),
         };
         state.absorb_library(&lib);
         state.roots.push(PathBuf::from(r"D:media"));
@@ -3257,7 +3260,7 @@ mod tests {
             "基本整段都对上了",
             "声音对得很准：扣掉随机相似后，声音证据强度是 90.0%（原始音频按位一致率约 95.0%）",
             "画面抽样一致度是 90.0%，抽样的画面基本都对得上",
-            "没有可用的 AI 画面嵌入数据，这项不计分也不扣分。",
+            "两份文件都已扫描 AI 数据，但这份配对没有达到门槛的 AI 画面命中（不计分，也不扣分）。",
             "这项占重要程度 15%",
             "因为 2 种独立证据互相印证，额外加 3 分。",
             "最后得到可信度 97.7%。",

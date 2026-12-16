@@ -844,6 +844,21 @@ impl PairView {
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn credibility(&self, duration_a: u64, duration_b: u64) -> Credibility {
+        self.credibility_with_stats(duration_a, duration_b, None, None)
+    }
+
+    /// Computes credibility with the files' fingerprint counters. The counters let
+    /// the explanation distinguish "scanned, but this pair had no matching AI/visual
+    /// evidence" from "this file has no usable AI/visual data at all".
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn credibility_with_stats(
+        &self,
+        duration_a: u64,
+        duration_b: u64,
+        stat_a: Option<&cs_store::FingerprintStat>,
+        stat_b: Option<&cs_store::FingerprintStat>,
+    ) -> Credibility {
         let (clip_duration, source_duration) = match self.clip_is {
             cs_core::Side::A => (duration_a, duration_b),
             cs_core::Side::B => (duration_b, duration_a),
@@ -920,9 +935,18 @@ impl PairView {
             });
             active_weight += CRED_W_AUDIO / 100.0;
         } else {
+            let both_have_audio =
+                matches!((stat_a, stat_b), (Some(a), Some(b)) if a.words > 0 && b.words > 0);
+            let evidence = if both_have_audio {
+                "两份文件都有音频指纹，但这份配对没有达到门槛的音频对齐（不计分，也不扣分）"
+            } else if stat_a.is_some() && stat_b.is_some() {
+                "至少一份文件没有可用的音频指纹（未计入）"
+            } else {
+                "没有可用的音频对齐证据（未计入）"
+            };
             items.push(CredibilityItem {
                 label: "音频证据",
-                evidence: "没有可用的音频对齐证据（未计入）".to_owned(),
+                evidence: evidence.to_owned(),
                 strength_pct: None,
                 weight_pct: CRED_W_AUDIO,
                 contribution_pct: 0.0,
@@ -956,9 +980,18 @@ impl PairView {
             });
             active_weight += CRED_W_VISUAL / 100.0;
         } else {
+            let both_sampled =
+                matches!((stat_a, stat_b), (Some(a), Some(b)) if a.samples > 0 && b.samples > 0);
+            let evidence = if both_sampled {
+                "两份文件都有抽样画面，但这份配对的抽样帧没有达到一致门槛（不计分，也不扣分）"
+            } else if stat_a.is_some() && stat_b.is_some() {
+                "至少一份文件没有可用的抽样画面（未计入）"
+            } else {
+                "未检测到抽样帧一致（未计入）"
+            };
             items.push(CredibilityItem {
                 label: "画面证据",
-                evidence: "未检测到抽样帧一致（未计入）".to_owned(),
+                evidence: evidence.to_owned(),
                 strength_pct: None,
                 weight_pct: CRED_W_VISUAL,
                 contribution_pct: 0.0,
@@ -981,9 +1014,17 @@ impl PairView {
             });
             active_weight += CRED_W_AI / 100.0;
         } else {
+            let both_embedded = matches!((stat_a, stat_b), (Some(a), Some(b)) if a.dense_frames > 0 && b.dense_frames > 0);
+            let evidence = if both_embedded {
+                "两份文件都已扫描 AI 数据，但这份配对没有达到门槛的 AI 画面命中（不计分，也不扣分）"
+            } else if stat_a.is_some() && stat_b.is_some() {
+                "至少一份文件还没有可用的 AI 嵌入数据（未计入）"
+            } else {
+                "未检测到 AI 嵌入印证（未计入）"
+            };
             items.push(CredibilityItem {
                 label: "AI 嵌入",
-                evidence: "未检测到 AI 嵌入印证（未计入）".to_owned(),
+                evidence: evidence.to_owned(),
                 strength_pct: None,
                 weight_pct: CRED_W_AI,
                 contribution_pct: 0.0,
@@ -1159,9 +1200,14 @@ impl LibraryView {
                             pair_lookup
                                 .get(&(m.file.min(g.source), m.file.max(g.source)))
                                 .and_then(|p| {
-                                    let da = files.get(&p.a)?.duration_ms;
-                                    let db = files.get(&p.b)?.duration_ms;
-                                    Some(p.credibility(da, db))
+                                    let a = files.get(&p.a)?;
+                                    let b = files.get(&p.b)?;
+                                    Some(p.credibility_with_stats(
+                                        a.duration_ms,
+                                        b.duration_ms,
+                                        Some(&a.stat),
+                                        Some(&b.stat),
+                                    ))
                                 })
                         };
                         Some(MemberView {
@@ -1895,6 +1941,66 @@ mod tests {
             assert!(item.contribution_pct.abs() < 1e-6);
             assert!(item.evidence.contains("未计入"));
         }
+    }
+
+    #[test]
+    fn credibility_explains_scanned_but_unmatched_channels_without_claiming_no_data() {
+        let mut p = pair(1, 2, RelationKind::SameContent);
+        p.clip_is = Side::A;
+        p.clip_ms = 100_000;
+        p.segments = vec![TimeRange::new(0, 100_000)];
+        p.clip_ranges = vec![TimeRange::new(0, 100_000)];
+        p.visual_score = 0.0;
+        p.audio_score = Some(0.94);
+        p.ai_score = None;
+        p.algorithms = cs_core::AlgorithmFlags::AUDIO;
+        let scanned = cs_store::FingerprintStat {
+            samples: 5,
+            words: 100,
+            audio_state: Some("ok".into()),
+            dense_frames: 126,
+            dense_interval_ms: Some(5000),
+        };
+        let c = p.credibility_with_stats(100_000, 100_000, Some(&scanned), Some(&scanned));
+        let visual = c.items.iter().find(|i| i.label == "画面证据").unwrap();
+        assert!(visual.strength_pct.is_none());
+        assert!(
+            visual.evidence.contains("两份文件都有抽样画面"),
+            "{}",
+            visual.evidence
+        );
+        assert!(
+            visual.evidence.contains("没有达到一致门槛"),
+            "{}",
+            visual.evidence
+        );
+        let ai = c.items.iter().find(|i| i.label == "AI 嵌入").unwrap();
+        assert!(ai.strength_pct.is_none());
+        assert!(ai.evidence.contains("都已扫描 AI 数据"), "{}", ai.evidence);
+        assert!(
+            ai.evidence.contains("没有达到门槛的 AI 画面命中"),
+            "{}",
+            ai.evidence
+        );
+        // Same numeric result as before: absence of corroboration is not a zero score.
+        assert!((c.score_pct - 95.0).abs() < 0.05, "score {}", c.score_pct);
+
+        let empty = cs_store::FingerprintStat::default();
+        let missing = p.credibility_with_stats(100_000, 100_000, Some(&empty), Some(&empty));
+        assert!(missing
+            .items
+            .iter()
+            .find(|i| i.label == "画面证据")
+            .unwrap()
+            .evidence
+            .contains("至少一份文件没有可用的抽样画面"));
+        assert!(missing
+            .items
+            .iter()
+            .find(|i| i.label == "AI 嵌入")
+            .unwrap()
+            .evidence
+            .contains("至少一份文件还没有可用的 AI 嵌入数据"));
     }
 
     #[test]
