@@ -379,12 +379,30 @@ pub fn nav(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
 /// The right detail panel.
 pub fn detail(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &Palette) {
     let Some(entry) = state.focused_entry() else {
-        ui.add_space(24.0);
-        ui.vertical_centered(|ui| {
-            icons::show(ui, 24.0, Icon::Info, palette.text_weak.gamma_multiply(0.6));
-            ui.add_space(6.0);
-            caption(ui, palette, "选中一个文件查看详情");
-        });
+        // Centre the hint both across the sidebar and in the middle of its available
+        // height. Previously it sat 24 px from the top, which looked like a header
+        // pinned to the corner of an otherwise empty panel.
+        let available = ui.available_size();
+        const ICON_SIZE: f32 = 24.0;
+        const ICON_GAP: f32 = 6.0;
+        const TEXT_HEIGHT: f32 = 16.0;
+        let content_height = ICON_SIZE + ICON_GAP + TEXT_HEIGHT;
+        let top = ((available.y - content_height) * 0.5).max(0.0);
+        ui.allocate_ui_with_layout(
+            vec2(available.x, available.y),
+            Layout::top_down(Align::Center),
+            |ui| {
+                ui.add_space(top);
+                icons::show(
+                    ui,
+                    ICON_SIZE,
+                    Icon::Info,
+                    palette.text_weak.gamma_multiply(0.6),
+                );
+                ui.add_space(ICON_GAP);
+                caption(ui, palette, "选中一个文件查看详情");
+            },
+        );
         return;
     };
 
@@ -795,6 +813,70 @@ mod tests {
         ] {
             assert!(toolbar.contains(kept), "{kept} stays in the toolbar");
         }
+    }
+
+    #[test]
+    fn empty_detail_sidebar_hint_is_centered_both_ways() {
+        let ctx = egui::Context::default();
+        crate::theme::install_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let palette = crate::theme::Palette::light();
+        let engine = crate::engine::Engine::start(cs_core::Config::default());
+        let mut state = crate::state::AppState::new(cs_core::Config::default());
+        state.focus = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(320.0, 600.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    let mut action = crate::app::UiContext {
+                        ctx: &ctx,
+                        engine: &engine,
+                        action: crate::app::AppAction::None,
+                    };
+                    super::detail(ui, &mut action, &mut state, &palette);
+                },
+            );
+        });
+        output.textures_delta.clear();
+        let mut hint_rect: Option<egui::Rect> = None;
+        let mut icon_rect: Option<egui::Rect> = None;
+        for clipped in &output.shapes {
+            let mut stack = vec![&clipped.shape];
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::epaint::Shape::Vec(shapes) => stack.extend(shapes.iter()),
+                    egui::epaint::Shape::Text(text)
+                        if text.galley.text() == "选中一个文件查看详情" =>
+                    {
+                        hint_rect = Some(text.galley.rect.translate(text.pos.to_vec2()));
+                    }
+                    egui::epaint::Shape::Circle(circle) => {
+                        let rect = egui::Rect::from_center_size(
+                            circle.center,
+                            egui::vec2(circle.radius * 2.0, circle.radius * 2.0),
+                        );
+                        icon_rect = Some(match icon_rect {
+                            Some(old) => old.union(rect),
+                            None => rect,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let hint = hint_rect.expect("empty detail hint text is drawn");
+        let icon = icon_rect.expect("empty detail hint icon is drawn");
+        assert!(
+            (hint.center().x - 160.0).abs() < 2.0,
+            "hint should be horizontally centred in the sidebar, got x={}",
+            hint.center().x
+        );
+        let content = icon.union(hint);
+        assert!(
+            (content.center().y - 300.0).abs() < 4.0,
+            "hint block should sit in the vertical middle of the sidebar, got {content:?}"
+        );
     }
 
     #[test]
