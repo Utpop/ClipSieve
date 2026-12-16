@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use cs_core::{MemberRole, RelationKind};
 use cs_pipeline::ComponentKind;
-use egui::{vec2, Align, Layout, RichText, Stroke, Ui};
+use egui::{vec2, Align, Color32, Layout, RichText, Stroke, Ui};
 
 use crate::app::{AppAction, UiContext};
 use crate::components::{
@@ -36,30 +36,43 @@ pub fn show(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette:
 }
 
 /// Width reserved for the action button column on scan-directory rows.
-const DIRECTORY_ACTION_WIDTH: f32 = 124.0;
+const DIRECTORY_ACTION_WIDTH: f32 = 140.0;
 /// Height of one scan-directory row.
-const DIRECTORY_ROW_HEIGHT: f32 = 34.0;
+const DIRECTORY_ROW_HEIGHT: f32 = 40.0;
 
-/// One directory row shared by scan roots and excluded folders.
-///
-/// The path occupies a fixed-width left column (truncated with an ellipsis when
-/// long) and the action button starts in a fixed-width column to its right. Every
-/// root and exclude row uses the same columns, so all buttons line up vertically
-/// even though their paths and labels have different lengths.
+/// What the user did on one directory-tree row.
+#[derive(Default)]
+struct DirectoryRowResult {
+    /// The checkbox was clicked (enable/disable the directory).
+    checkbox_clicked: bool,
+    /// The branch chevron was clicked (expand/collapse nested exclusions).
+    branch_clicked: bool,
+    /// The trailing filled action button was clicked.
+    action_clicked: bool,
+}
+
+/// One row of the directory tree: branch guide, real checkbox, folder glyph, path and
+/// a fixed-column action button. Checked roots take part in the next scan; checked
+/// exclusions are applied; unchecked ones stay visible but are skipped until ticked.
+#[allow(clippy::too_many_arguments)]
 fn directory_row(
     ui: &mut Ui,
     palette: &Palette,
     path: &str,
+    checked: bool,
+    has_children: bool,
+    expanded: bool,
     action_label: &str,
     action_icon: Icon,
     action_tint: egui::Color32,
     action_hover: &str,
-) -> bool {
+) -> DirectoryRowResult {
     let spacing = ui.spacing().item_spacing.x;
     let row_width = ui.available_width();
-    let action_width = DIRECTORY_ACTION_WIDTH.min((row_width * 0.45).max(84.0));
-    let path_width = (row_width - action_width - spacing).max(60.0);
-    let mut clicked = false;
+    let action_width = DIRECTORY_ACTION_WIDTH.min((row_width * 0.45).max(96.0));
+    let path_width = (row_width - action_width - spacing).max(100.0);
+    let dimmed = !checked;
+    let mut result = DirectoryRowResult::default();
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
             vec2(path_width, DIRECTORY_ROW_HEIGHT),
@@ -67,15 +80,116 @@ fn directory_row(
             |ui| {
                 ui.set_min_width(path_width);
                 ui.set_max_width(path_width);
-                icons::show(ui, 16.0, Icon::Folder, palette.text_weak);
+                ui.spacing_mut().item_spacing.x = 10.0;
+
+                // Branch control: a real expand/collapse button for roots with nested
+                // exclusions, and a faint tree guide for leaf rows.
+                let branch_sense = if has_children {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                };
+                let (branch_rect, branch_response) =
+                    ui.allocate_exact_size(vec2(20.0, DIRECTORY_ROW_HEIGHT), branch_sense);
+                if has_children {
+                    if branch_response.hovered() {
+                        ui.painter().rect_filled(
+                            branch_rect,
+                            egui::CornerRadius::same(6),
+                            palette.hover,
+                        );
+                    }
+                    let glyph = if expanded {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    };
+                    icons::paint(
+                        ui.painter(),
+                        egui::Rect::from_center_size(branch_rect.center(), vec2(15.0, 15.0)),
+                        glyph,
+                        palette.text_weak,
+                    );
+                    if branch_response.clicked() {
+                        result.branch_clicked = true;
+                    }
+                } else {
+                    let y = branch_rect.center().y;
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(branch_rect.center().x - 4.5, y),
+                            egui::pos2(branch_rect.center().x + 4.5, y),
+                        ],
+                        Stroke::new(1.4, palette.text_weak.gamma_multiply(0.75)),
+                    );
+                }
+
+                // Custom checkbox matching the rounded-square design of the reference.
+                let (checkbox_slot, checkbox_response) =
+                    ui.allocate_exact_size(vec2(22.0, DIRECTORY_ROW_HEIGHT), egui::Sense::click());
+                if checkbox_response.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let box_rect =
+                    egui::Rect::from_center_size(checkbox_slot.center(), vec2(19.0, 19.0));
+                let radius = egui::CornerRadius::same(5);
+                if checked {
+                    ui.painter().rect_filled(box_rect, radius, palette.accent);
+                    let tick = Stroke::new(2.0, Color32::WHITE);
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(box_rect.left() + 4.2, box_rect.center().y + 0.2),
+                            egui::pos2(box_rect.center().x - 0.6, box_rect.bottom() - 4.8),
+                        ],
+                        tick,
+                    );
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(box_rect.center().x - 0.6, box_rect.bottom() - 4.8),
+                            egui::pos2(box_rect.right() - 3.8, box_rect.top() + 4.6),
+                        ],
+                        tick,
+                    );
+                } else {
+                    let fill = if palette.dark {
+                        palette.surface_raised
+                    } else {
+                        Color32::WHITE
+                    };
+                    ui.painter().rect_filled(box_rect, radius, fill);
+                    let border = if checkbox_response.hovered() {
+                        palette.accent
+                    } else {
+                        palette.border
+                    };
+                    ui.painter().rect_stroke(
+                        box_rect,
+                        radius,
+                        Stroke::new(1.4, border),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if checkbox_response.clicked() {
+                    result.checkbox_clicked = true;
+                }
+
+                let icon_color = if dimmed {
+                    palette.text_weak.gamma_multiply(0.8)
+                } else {
+                    palette.text_weak
+                };
+                icons::show(ui, 17.0, Icon::Folder, icon_color);
                 ui.add(
-                    egui::Label::new(
-                        RichText::new(path)
-                            .text_style(egui::TextStyle::Body)
-                            .color(palette.text),
-                    )
+                    egui::Label::new(RichText::new(path).text_style(egui::TextStyle::Body).color(
+                        if dimmed {
+                            palette.text_weak
+                        } else {
+                            palette.text
+                        },
+                    ))
                     .truncate(),
-                );
+                )
+                .on_hover_text(path);
             },
         );
         ui.allocate_ui_with_layout(
@@ -86,12 +200,33 @@ fn directory_row(
                     .on_hover_text(action_hover)
                     .clicked()
                 {
-                    clicked = true;
+                    result.action_clicked = true;
                 }
             },
         );
     });
-    clicked
+    result
+}
+
+/// Lower-cased Windows-style form used only to decide whether an excluded folder is
+/// displayed beneath a scan root. Trailing separators are ignored except on a drive root.
+fn normalized_directory(path: &std::path::Path) -> String {
+    let mut text = path
+        .display()
+        .to_string()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    while text.len() > 3 && text.ends_with('\\') {
+        text.pop();
+    }
+    text
+}
+
+/// True when an excluded folder is the root itself or lives anywhere beneath it.
+fn exclude_belongs_to_root(exclude: &std::path::Path, root: &std::path::Path) -> bool {
+    let child = normalized_directory(exclude);
+    let parent = normalized_directory(root);
+    child == parent || child.starts_with(&format!("{parent}\\"))
 }
 
 /// Card heading with a leading accent glyph, matching the rounded white cards.
@@ -113,14 +248,23 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
     );
 
     card(ui, palette, |ui| {
-        let can_scan = !state.roots.is_empty() && !state.is_busy();
+        let can_scan = state.enabled_root_count() > 0 && !state.is_busy();
         ui.horizontal(|ui| {
             icons::show(ui, 19.0, Icon::FolderSolid, palette.accent);
             ui.add_space(3.0);
             section_title(ui, palette, "扫描目录");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icons::labeled_button(ui, Icon::Play, "开始扫描", palette.accent, true, can_scan)
-                    .clicked()
+                // The primary action stays visually primary even while a run is in
+                // progress; clicking it reports "已有任务在运行" instead of doing nothing.
+                if icons::labeled_button(
+                    ui,
+                    Icon::Play,
+                    "开始扫描",
+                    palette.accent,
+                    true,
+                    !state.roots.is_empty(),
+                )
+                .clicked()
                 {
                     ctx.action = AppAction::StartScan;
                 }
@@ -134,53 +278,137 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
                 "尚未添加目录。点「添加目录」，或直接把文件夹拖进窗口。",
             );
         } else {
-            let mut remove: Option<usize> = None;
-            for (index, root) in state.roots.iter().enumerate() {
+            let roots = state.roots.clone();
+            let excludes = state.excludes.clone();
+            let mut child_shown = vec![false; excludes.len()];
+            let mut toggle_root: Option<PathBuf> = None;
+            let mut toggle_collapse: Option<PathBuf> = None;
+            let mut toggle_exclude: Option<PathBuf> = None;
+            let mut remove_root: Option<usize> = None;
+            let mut remove_exclude: Option<usize> = None;
+
+            for (index, root) in roots.iter().enumerate() {
+                let enabled = !state.disabled_roots.contains(root);
+                let children: Vec<usize> = excludes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, dir)| exclude_belongs_to_root(dir, root))
+                    .map(|(idx, _)| idx)
+                    .collect();
+                for idx in &children {
+                    child_shown[*idx] = true;
+                }
+                let has_children = !children.is_empty();
+                let expanded = !state.collapsed_roots.contains(root);
                 let path = root.display().to_string();
-                if directory_row(
+                let row = directory_row(
                     ui,
                     palette,
                     &path,
+                    enabled,
+                    has_children,
+                    expanded,
                     "移除",
                     Icon::Trash,
                     theme::DANGER,
                     "从扫描目录中移除（不会删除磁盘文件）",
-                ) {
-                    remove = Some(index);
+                );
+                if row.checkbox_clicked {
+                    toggle_root = Some(root.clone());
+                }
+                if row.branch_clicked {
+                    toggle_collapse = Some(root.clone());
+                }
+                if row.action_clicked {
+                    remove_root = Some(index);
+                }
+                if expanded {
+                    for child_index in children {
+                        let dir = &excludes[child_index];
+                        let active = !state.disabled_excludes.contains(dir);
+                        let child_path = dir.display().to_string();
+                        let child_row = directory_row(
+                            ui,
+                            palette,
+                            &child_path,
+                            active,
+                            false,
+                            false,
+                            "取消排除",
+                            Icon::Close,
+                            theme::WARN,
+                            "取消排除，让该目录重新纳入扫描范围",
+                        );
+                        if child_row.checkbox_clicked {
+                            toggle_exclude = Some(dir.clone());
+                        }
+                        if child_row.action_clicked {
+                            remove_exclude = Some(child_index);
+                        }
+                    }
                 }
             }
-            if let Some(index) = remove {
-                state.roots.remove(index);
-                ctx.action = AppAction::SaveSession;
-            }
-        }
-        ui.add_space(10.0);
-        caption(ui, palette, "排除目录（不扫描其中的文件和子目录）");
-        ui.add_space(2.0);
-        if state.excludes.is_empty() {
-            caption(ui, palette, "尚未排除任何目录。");
-        } else {
-            let mut remove: Option<usize> = None;
-            for (index, dir) in state.excludes.iter().enumerate() {
+
+            // Exclusions outside every scan root still belong to the tree as top-level
+            // rows, so they remain visible, toggleable and removable.
+            for (index, dir) in excludes.iter().enumerate() {
+                if child_shown[index] {
+                    continue;
+                }
+                let active = !state.disabled_excludes.contains(dir);
                 let path = dir.display().to_string();
-                if directory_row(
+                let row = directory_row(
                     ui,
                     palette,
                     &path,
+                    active,
+                    false,
+                    false,
                     "取消排除",
                     Icon::Close,
                     theme::WARN,
                     "取消排除，让该目录重新纳入扫描范围",
-                ) {
-                    remove = Some(index);
+                );
+                if row.checkbox_clicked {
+                    toggle_exclude = Some(dir.clone());
+                }
+                if row.action_clicked {
+                    remove_exclude = Some(index);
                 }
             }
-            if let Some(index) = remove {
-                state.excludes.remove(index);
-                ctx.action = AppAction::SaveSession;
+
+            if let Some(root) = toggle_root {
+                if !state.disabled_roots.remove(&root) {
+                    state.disabled_roots.insert(root);
+                }
+            }
+            if let Some(root) = toggle_collapse {
+                if !state.collapsed_roots.remove(&root) {
+                    state.collapsed_roots.insert(root);
+                }
+            }
+            if let Some(dir) = toggle_exclude {
+                if !state.disabled_excludes.remove(&dir) {
+                    state.disabled_excludes.insert(dir);
+                }
+            }
+            if let Some(index) = remove_root {
+                if index < state.roots.len() {
+                    let removed = state.roots.remove(index);
+                    state.disabled_roots.remove(&removed);
+                    state.collapsed_roots.remove(&removed);
+                    ctx.action = AppAction::SaveSession;
+                }
+            }
+            if let Some(index) = remove_exclude {
+                if index < state.excludes.len() {
+                    let removed = state.excludes.remove(index);
+                    state.disabled_excludes.remove(&removed);
+                    ctx.action = AppAction::SaveSession;
+                }
             }
         }
-        ui.add_space(10.0);
+        ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
             if icons::labeled_button(
                 ui,
@@ -202,10 +430,15 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
                 false,
                 !state.roots.is_empty(),
             )
-            .on_hover_text("选中的目录及其子目录不会进入扫描")
+            .on_hover_text("选中的目录及其子目录不会进入扫描；嵌套在扫描目录下的排除项显示为子行")
             .clicked()
             {
                 ctx.action = AppAction::PickExcludes;
+            }
+            if icons::labeled_button(ui, Icon::Play, "开始扫描", palette.accent, false, can_scan)
+                .clicked()
+            {
+                ctx.action = AppAction::StartScan;
             }
             if icons::labeled_button(
                 ui,
@@ -239,6 +472,17 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
                         "需要先在设置页下载 ONNX Runtime 和 DINOv2 模型"
                     });
             });
+            let (help_rect, help_response) =
+                ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
+            icons::paint(
+                ui.painter(),
+                egui::Rect::from_center_size(help_rect.center(), vec2(16.0, 16.0)),
+                Icon::Info,
+                palette.text_weak,
+            );
+            help_response.on_hover_text(
+                "扫描目录：勾选后参与下一次扫描，取消勾选只是暂时跳过；\n排除目录：勾选后其子目录不扫描，取消勾选暂时恢复；\n根目录左侧箭头可折叠它下面的排除项目。移除扫描目录不会删除磁盘文件。",
+            );
         });
     });
 
@@ -248,15 +492,11 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
         Some(task) => {
             card(ui, palette, |ui| {
                 ui.horizontal(|ui| {
-                    let title = format!(
-                        "{} {}",
-                        task.kind.label(),
-                        if task.paused {
-                            "已暂停"
-                        } else {
-                            "进行中"
-                        }
-                    );
+                    let title = if task.paused {
+                        format!("{} 已暂停", task.kind.label())
+                    } else {
+                        format!("{}进行中", task.kind.label())
+                    };
                     accent_heading(ui, palette, Icon::Pulse, &title);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icons::labeled_button(
@@ -428,9 +668,8 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
 fn metric(ui: &mut Ui, palette: &Palette, label: &str, value: &str) {
     ui.label(
         RichText::new(value)
-            .font(egui::FontId::new(22.0, egui::FontFamily::Proportional))
-            .color(palette.text)
-            .strong(),
+            .font(theme::bold_font(22.0))
+            .color(palette.text),
     );
     ui.add_space(1.0);
     ui.label(
@@ -710,9 +949,8 @@ fn group_card(
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(degree_label)
-                        .text_style(egui::TextStyle::Body)
-                        .color(palette.text)
-                        .strong(),
+                        .font(theme::bold_font(13.8))
+                        .color(palette.text),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
@@ -2735,7 +2973,7 @@ mod tests {
         let text = render_page(Page::Tasks, &mut state);
         for expected in [
             "选择要扫描的目录，开始查找重复或相似的视频",
-            "扫描 进行中",
+            "扫描进行中",
             "总计视频",
             "已扫描",
             "已发现",
@@ -2763,6 +3001,134 @@ mod tests {
         assert!(
             !text.contains("已计划"),
             "old compact task labels should be gone: {text}"
+        );
+    }
+
+    #[test]
+    fn directory_tree_nests_exclusions_and_respects_enabled_toggles() {
+        let root = PathBuf::from(r"D:\Videos");
+        assert!(exclude_belongs_to_root(
+            std::path::Path::new(r"D:\Videos\BANGUMI"),
+            &root
+        ));
+        assert!(exclude_belongs_to_root(
+            std::path::Path::new(r"d:/videos/cg/"),
+            &root
+        ));
+        assert!(exclude_belongs_to_root(
+            std::path::Path::new(r"D:\Videos\"),
+            &root
+        ));
+        assert!(!exclude_belongs_to_root(
+            std::path::Path::new(r"D:\Videos2\BANGUMI"),
+            &root
+        ));
+        assert!(!exclude_belongs_to_root(
+            std::path::Path::new(r"E:\Videos\AV"),
+            &root
+        ));
+
+        let mut state = sample_state();
+        state.roots = vec![root.clone(), PathBuf::from(r"E:\Films")];
+        state.excludes = vec![
+            PathBuf::from(r"D:\Videos\BANGUMI"),
+            PathBuf::from(r"D:\Videos\CG"),
+            PathBuf::from(r"E:\Films\Extras"),
+        ];
+        state.disabled_roots.insert(root.clone());
+        state
+            .disabled_excludes
+            .insert(PathBuf::from(r"D:\Videos\CG"));
+        assert_eq!(state.enabled_root_count(), 1);
+        assert_eq!(state.enabled_roots(), vec![PathBuf::from(r"E:\Films")]);
+        assert_eq!(
+            state.active_excludes(),
+            vec![
+                PathBuf::from(r"D:\Videos\BANGUMI"),
+                PathBuf::from(r"E:\Films\Extras")
+            ]
+        );
+
+        state.page = Page::Tasks;
+        let expanded_text = render_page(Page::Tasks, &mut state);
+        assert!(
+            expanded_text.contains(r"D:\Videos\BANGUMI"),
+            "expanded root must list its excluded child: {expanded_text}"
+        );
+        assert!(
+            expanded_text.contains(r"E:\Films\Extras"),
+            "expanded second root must list its nested exclusion: {expanded_text}"
+        );
+        assert!(
+            expanded_text.contains("取消排除"),
+            "excluded rows keep the cancel action"
+        );
+
+        state.collapsed_roots.insert(root);
+        let collapsed_text = render_page(Page::Tasks, &mut state);
+        assert!(
+            !collapsed_text.contains(r"D:\Videos\BANGUMI"),
+            "collapsed root must hide the exclusions nested beneath it: {collapsed_text}"
+        );
+        assert!(
+            collapsed_text.contains(r"E:\Films\Extras"),
+            "collapsing one root must not hide another root's children: {collapsed_text}"
+        );
+    }
+
+    #[test]
+    fn directory_tree_draws_real_rounded_checkboxes_for_roots_and_exclusions() {
+        let mut state = sample_state();
+        state.roots = vec![PathBuf::from(r"D:\Videos")];
+        state.excludes = vec![
+            PathBuf::from(r"D:\Videos\BANGUMI"),
+            PathBuf::from(r"D:\Videos\CG"),
+            PathBuf::from(r"E:\Outside"),
+        ];
+        state.page = Page::Tasks;
+        let ctx = egui::Context::default();
+        crate::theme::install_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let engine = crate::engine::Engine::start(Config::default());
+        let palette = Palette::light();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(900.0);
+            let mut ctx_action = UiContext {
+                ctx: &ctx,
+                engine: &engine,
+                action: AppAction::None,
+            };
+            show(ui, &mut ctx_action, &mut state, &palette);
+        });
+        output.textures_delta.clear();
+        let mut checked_boxes = 0usize;
+        let mut branch_guides = 0usize;
+        for clipped in &output.shapes {
+            let mut stack = vec![&clipped.shape];
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::epaint::Shape::Vec(shapes) => stack.extend(shapes.iter()),
+                    egui::epaint::Shape::Rect(rect) => {
+                        if rect.fill == palette.accent
+                            && (rect.rect.width() - 19.0).abs() < 0.6
+                            && (rect.rect.height() - 19.0).abs() < 0.6
+                        {
+                            checked_boxes += 1;
+                        }
+                    }
+                    egui::epaint::Shape::LineSegment { .. } => branch_guides += 1,
+                    _ => {}
+                }
+            }
+        }
+        // One root + three exclusions (two nested under the root and one outside it).
+        assert_eq!(
+            checked_boxes, 4,
+            "every directory row must draw its enabled checkbox"
+        );
+        assert!(
+            branch_guides >= 3,
+            "leaf rows need tree guides and checked boxes need ticks"
         );
     }
 

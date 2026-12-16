@@ -297,6 +297,12 @@ pub struct AppState {
     pub roots: Vec<PathBuf>,
     /// Folders whose subtrees are skipped by the next scan.
     pub excludes: Vec<PathBuf>,
+    /// Scan roots whose checkbox is currently unchecked (temporarily disabled).
+    pub disabled_roots: HashSet<PathBuf>,
+    /// Excluded folders whose checkbox is currently unchecked (exclusion paused).
+    pub disabled_excludes: HashSet<PathBuf>,
+    /// Roots whose nested excluded-folder rows are collapsed in the directory tree.
+    pub collapsed_roots: HashSet<PathBuf>,
     /// Theme choice.
     pub theme: ThemeChoice,
     /// Open dialog.
@@ -382,6 +388,9 @@ impl AppState {
             history: Vec::new(),
             roots: Vec::new(),
             excludes: Vec::new(),
+            disabled_roots: HashSet::new(),
+            disabled_excludes: HashSet::new(),
+            collapsed_roots: HashSet::new(),
             theme: ThemeChoice::default(),
             dialog: Dialog::None,
             toast: None,
@@ -447,6 +456,35 @@ impl AppState {
     pub fn focused_entry(&self) -> Option<crate::model::FileEntry> {
         self.focus
             .and_then(|id| self.library.files.get(&id).cloned())
+    }
+
+    /// Scan roots that are checked for the next run, in list order.
+    #[must_use]
+    pub fn enabled_roots(&self) -> Vec<PathBuf> {
+        self.roots
+            .iter()
+            .filter(|root| !self.disabled_roots.contains(*root))
+            .cloned()
+            .collect()
+    }
+
+    /// Exclusions whose checkbox is checked and therefore apply to the next run.
+    #[must_use]
+    pub fn active_excludes(&self) -> Vec<PathBuf> {
+        self.excludes
+            .iter()
+            .filter(|dir| !self.disabled_excludes.contains(*dir))
+            .cloned()
+            .collect()
+    }
+
+    /// Number of roots currently enabled for scanning.
+    #[must_use]
+    pub fn enabled_root_count(&self) -> usize {
+        self.roots
+            .iter()
+            .filter(|root| !self.disabled_roots.contains(*root))
+            .count()
     }
 
     /// True when a task is running.

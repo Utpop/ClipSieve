@@ -144,8 +144,8 @@ impl ClipSieveApp {
     /// Builds the application and starts the engine.
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>, cfg: Config) -> Self {
-        theme::install_fonts(&cc.egui_ctx);
         theme::install_style(&cc.egui_ctx);
+        theme::install_fonts(&cc.egui_ctx);
         cc.egui_ctx.set_theme(egui::ThemePreference::System);
         let engine = Engine::start(cfg.clone());
         let saved_cfg = cfg.clone();
@@ -628,15 +628,16 @@ impl ClipSieveApp {
                     self.state.error = Some("请先添加扫描目录".into());
                 } else if self.state.is_busy() {
                     self.state.error = Some("已有任务在运行".into());
+                } else if self.state.enabled_root_count() == 0 {
+                    self.state.error = Some("请至少勾选一个要扫描的目录".into());
                 } else {
+                    let roots = self.state.enabled_roots();
+                    let excludes = self.state.active_excludes();
                     let mut task = TaskState::new(TaskKind::Scan);
                     task.ai_enabled = self.state.cfg.ai.enabled;
                     self.state.task = Some(task);
                     self.state.error = None;
-                    self.engine.send(Command::Scan {
-                        roots: self.state.roots.clone(),
-                        excludes: self.state.excludes.clone(),
-                    });
+                    self.engine.send(Command::Scan { roots, excludes });
                     self.state.page = Page::Tasks;
                 }
             }

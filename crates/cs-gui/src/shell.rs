@@ -274,12 +274,12 @@ fn nav_item(
         egui::pos2(rect.left() + 44.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         page.label(),
-        egui::FontId::new(NAV_LABEL_SIZE, egui::FontFamily::Proportional),
+        crate::theme::bold_font(NAV_LABEL_SIZE),
         if active { palette.accent } else { palette.text },
     );
     if let Some(count) = count {
         let text = count.to_string();
-        let font = egui::FontId::new(12.0, egui::FontFamily::Proportional);
+        let font = crate::theme::bold_font(12.0);
         let galley = ui
             .painter()
             .layout_no_wrap(text.clone(), font.clone(), Color32::PLACEHOLDER);
@@ -337,9 +337,8 @@ pub fn nav(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
                 ui.add_space(2.0);
                 ui.label(
                     RichText::new("ClipSieve")
-                        .font(egui::FontId::new(22.0, egui::FontFamily::Proportional))
-                        .color(palette.text)
-                        .strong(),
+                        .font(crate::theme::bold_font(22.0))
+                        .color(palette.text),
                 );
             });
             ui.add_space(22.0);

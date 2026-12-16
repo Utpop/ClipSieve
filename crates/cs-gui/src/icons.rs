@@ -419,15 +419,19 @@ pub fn labeled_button(
     // 13.5 rather than 13: the label is rasterised by Microsoft YaHei without hinting,
     // and at 13 px a dense Chinese character (历, 描) loses its thin inner strokes. The
     // half point brings them back without changing any layout metric that matters.
-    let font = FontId::new(13.5, egui::FontFamily::Proportional);
+    let font = crate::theme::bold_font(13.8);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER);
-    let icon_side = 16.0;
-    let padding = egui::vec2(13.0, 7.0);
+    let icon_side = 17.0;
+    let (padding, min_height) = if emphasised {
+        (egui::vec2(24.0, 10.0), 40.0)
+    } else {
+        (egui::vec2(14.0, 8.0), 36.0)
+    };
     let size = Vec2::new(
         galley.size().x + icon_side + 8.0 + padding.x * 2.0,
-        (galley.size().y + padding.y * 2.0).max(34.0),
+        (galley.size().y + padding.y * 2.0).max(min_height),
     );
     let sense = if enabled {
         Sense::click()

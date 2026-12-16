@@ -217,9 +217,8 @@ pub fn page_header_with(
             ui.add_space(1.0);
             ui.label(
                 RichText::new(title)
-                    .text_style(icons::TextStyleName::PageTitle.font())
-                    .color(palette.text)
-                    .strong(),
+                    .font(theme::bold_font(28.0))
+                    .color(palette.text),
             );
             if !subtitle.is_empty() {
                 ui.label(
@@ -238,9 +237,8 @@ pub fn page_header_with(
 pub fn section_title(ui: &mut Ui, palette: &Palette, text: &str) {
     ui.label(
         RichText::new(text)
-            .text_style(icons::TextStyleName::SectionTitle.font())
-            .color(palette.text)
-            .strong(),
+            .font(theme::bold_font(15.5))
+            .color(palette.text),
     );
 }
 

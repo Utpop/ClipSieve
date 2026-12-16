@@ -12,6 +12,19 @@ pub const ACCENT: Color32 = Color32::from_rgb(0x17, 0x6F, 0xE8);
 /// Accent used for hover and selection in the dark theme, where the light one is
 /// too dark against the surface.
 pub const ACCENT_DARK: Color32 = Color32::from_rgb(0x6B, 0xB8, 0xFF);
+/// Name of the bundled-weight family used for titles, buttons and navigation labels.
+#[must_use]
+pub fn bold_family() -> FontFamily {
+    FontFamily::Name("bold".into())
+}
+
+/// Font id in the bold weight family, falling back to the regular proportional family
+/// only if a test context has not installed any fonts at all.
+#[must_use]
+pub fn bold_font(size: f32) -> FontId {
+    FontId::new(size, bold_family())
+}
+
 /// Soft blue tint used behind header glyphs and empty-state icons in the light theme.
 pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0xE4, 0xEF, 0xFF);
 /// Red used for destructive actions and for the "failed" state.
@@ -221,6 +234,20 @@ pub fn install_fonts(ctx: &egui::Context) {
             list.insert(0, name.clone());
         }
     }
+    // A dedicated bold family for page titles, section headings, primary buttons and
+    // numeric metrics. Regular body text stays in the normal family for readability.
+    let mut bold_names: Vec<String> = Vec::new();
+    for name in ["segoe-ui-semibold", "yahei-bold", "segoe-ui", "yahei"] {
+        if installed
+            .iter()
+            .any(|installed_name| installed_name == name)
+        {
+            bold_names.push(name.to_owned());
+        }
+    }
+    if !bold_names.is_empty() {
+        fonts.families.insert(bold_family(), bold_names);
+    }
     ctx.set_fonts(fonts);
 }
 
@@ -229,6 +256,17 @@ pub fn install_fonts(ctx: &egui::Context) {
 /// The sizes are deliberately compact: this is a file manager, not a landing page,
 /// and a row that is four pixels too tall costs a whole extra file per screen.
 pub fn install_style(ctx: &egui::Context) {
+    // Test and headless contexts install the style without reading Windows fonts.
+    // Bind the bold family to the bundled default fonts so layouts using it still
+    // resolve; the real application replaces these with Segoe UI Semibold and
+    // Microsoft YaHei Bold right after installing the style.
+    {
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(default_bold) = fonts.families.get(&FontFamily::Proportional).cloned() {
+            fonts.families.insert(bold_family(), default_bold);
+        }
+        ctx.set_fonts(fonts);
+    }
     for theme in [Theme::Light, Theme::Dark] {
         let palette = Palette::of(theme);
         ctx.style_mut_of(theme, |style| {
