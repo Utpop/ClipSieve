@@ -36,9 +36,9 @@ pub fn show(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette:
 }
 
 /// Width reserved for the action button column on scan-directory rows.
-const DIRECTORY_ACTION_WIDTH: f32 = 112.0;
+const DIRECTORY_ACTION_WIDTH: f32 = 124.0;
 /// Height of one scan-directory row.
-const DIRECTORY_ROW_HEIGHT: f32 = 28.0;
+const DIRECTORY_ROW_HEIGHT: f32 = 34.0;
 
 /// One directory row shared by scan roots and excluded folders.
 ///
@@ -67,7 +67,7 @@ fn directory_row(
             |ui| {
                 ui.set_min_width(path_width);
                 ui.set_max_width(path_width);
-                icons::show(ui, 14.0, Icon::Folder, palette.text_weak);
+                icons::show(ui, 16.0, Icon::Folder, palette.text_weak);
                 ui.add(
                     egui::Label::new(
                         RichText::new(path)
@@ -94,22 +94,39 @@ fn directory_row(
     clicked
 }
 
+/// Card heading with a leading accent glyph, matching the rounded white cards.
+fn accent_heading(ui: &mut Ui, palette: &Palette, icon: Icon, title: &str) {
+    ui.horizontal(|ui| {
+        icons::show(ui, 19.0, icon, palette.accent);
+        ui.add_space(3.0);
+        section_title(ui, palette, title);
+    });
+}
+
 /// The scan task page: roots, progress and counters.
 fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &Palette) {
     page_header(
         ui,
         palette,
         "扫描任务",
-        &format!(
-            "{} 个文件已入库 · 可释放 {}",
-            state.library.total_files,
-            format_bytes(state.library.reclaimable_bytes)
-        ),
+        "选择要扫描的目录，开始查找重复或相似的视频",
     );
 
     card(ui, palette, |ui| {
-        section_title(ui, palette, "扫描目录");
-        ui.add_space(4.0);
+        let can_scan = !state.roots.is_empty() && !state.is_busy();
+        ui.horizontal(|ui| {
+            icons::show(ui, 19.0, Icon::FolderSolid, palette.accent);
+            ui.add_space(3.0);
+            section_title(ui, palette, "扫描目录");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icons::labeled_button(ui, Icon::Play, "开始扫描", palette.accent, true, can_scan)
+                    .clicked()
+                {
+                    ctx.action = AppAction::StartScan;
+                }
+            });
+        });
+        ui.add_space(8.0);
         if state.roots.is_empty() {
             caption(
                 ui,
@@ -134,13 +151,12 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
             }
             if let Some(index) = remove {
                 state.roots.remove(index);
-                // Removing a folder is a session change like adding one; without this
-                // the folder would come back at the next start up.
                 ctx.action = AppAction::SaveSession;
             }
         }
-        ui.add_space(6.0);
+        ui.add_space(10.0);
         caption(ui, palette, "排除目录（不扫描其中的文件和子目录）");
+        ui.add_space(2.0);
         if state.excludes.is_empty() {
             caption(ui, palette, "尚未排除任何目录。");
         } else {
@@ -164,8 +180,8 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
                 ctx.action = AppAction::SaveSession;
             }
         }
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
             if icons::labeled_button(
                 ui,
                 Icon::FolderPlus,
@@ -191,26 +207,6 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
             {
                 ctx.action = AppAction::PickExcludes;
             }
-            let can_scan = !state.roots.is_empty() && !state.is_busy();
-            if icons::labeled_button(ui, Icon::Play, "开始扫描", palette.accent, true, can_scan)
-                .clicked()
-            {
-                ctx.action = AppAction::StartScan;
-            }
-            // The AI switch is drawn next to the action it modifies, so a scan can be
-            // started with or without embeddings without visiting the settings page.
-            let ai_ready = state
-                .cfg
-                .ai
-                .model_path
-                .as_ref()
-                .is_some_and(|p| p.is_file())
-                && state
-                    .cfg
-                    .ai
-                    .runtime_path
-                    .as_ref()
-                    .is_some_and(|p| p.is_file());
             if icons::labeled_button(
                 ui,
                 Icon::Copy,
@@ -223,8 +219,18 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
             {
                 ctx.action = AppAction::StartCompare;
             }
-            // The AI switch sits after the compare button, matching the order of the
-            // workflow buttons rather than splitting 开始扫描 from 开始比对.
+            let ai_ready = state
+                .cfg
+                .ai
+                .model_path
+                .as_ref()
+                .is_some_and(|p| p.is_file())
+                && state
+                    .cfg
+                    .ai
+                    .runtime_path
+                    .as_ref()
+                    .is_some_and(|p| p.is_file());
             ui.add_enabled_ui(ai_ready, |ui| {
                 ui.checkbox(&mut state.cfg.ai.enabled, "启用 AI 扫描（嵌入通道）")
                     .on_hover_text(if ai_ready {
@@ -236,26 +242,35 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
         });
     });
 
-    ui.add_space(10.0);
+    ui.add_space(14.0);
 
     match &state.task {
         Some(task) => {
             card(ui, palette, |ui| {
                 ui.horizontal(|ui| {
-                    section_title(
-                        ui,
-                        palette,
-                        &format!(
-                            "{} {}",
-                            task.kind.label(),
-                            if task.paused {
-                                "已暂停"
-                            } else {
-                                "进行中"
-                            }
-                        ),
+                    let title = format!(
+                        "{} {}",
+                        task.kind.label(),
+                        if task.paused {
+                            "已暂停"
+                        } else {
+                            "进行中"
+                        }
                     );
+                    accent_heading(ui, palette, Icon::Pulse, &title);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icons::labeled_button(
+                            ui,
+                            Icon::Stop,
+                            "停止",
+                            palette.text_weak,
+                            false,
+                            !task.stopping,
+                        )
+                        .clicked()
+                        {
+                            ctx.action = AppAction::Stop;
+                        }
                         if task.paused {
                             if icons::labeled_button(
                                 ui,
@@ -281,14 +296,9 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
                         {
                             ctx.action = AppAction::Pause;
                         }
-                        if icons::labeled_button(ui, Icon::Stop, "停止", theme::DANGER, false, true)
-                            .clicked()
-                        {
-                            ctx.action = AppAction::Stop;
-                        }
                     });
                 });
-                ui.add_space(6.0);
+                ui.add_space(10.0);
                 progress_bar(
                     ui,
                     task.ratio(),
@@ -299,46 +309,73 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
                         palette.accent
                     },
                 );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    caption(ui, palette, task.stage_label());
-                    caption(
-                        ui,
-                        palette,
-                        &format!(
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(task.stage_label())
+                            .text_style(egui::TextStyle::Body)
+                            .color(palette.text)
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(format!(
                             "{} / {} · {}",
                             task.done,
                             task.total.max(task.done),
                             format_percent(task.ratio())
-                        ),
+                        ))
+                        .text_style(egui::TextStyle::Body)
+                        .color(palette.text_weak),
                     );
                     if task.paused {
-                        caption(ui, palette, "已暂停 · 继续后重新估算");
+                        ui.label(
+                            RichText::new("已暂停 · 继续后重新估算")
+                                .text_style(egui::TextStyle::Body)
+                                .color(theme::WARN),
+                        );
                     } else if let Some(eta) = task.eta() {
-                        caption(ui, palette, &format!("剩余 {}", short_duration(eta)));
+                        ui.label(
+                            RichText::new(format!("剩余 {}", short_duration(eta)))
+                                .text_style(egui::TextStyle::Body)
+                                .color(palette.text_weak),
+                        );
                     }
                 });
                 if let Some(path) = &task.current {
-                    caption(ui, palette, &shorten_path(path, 90));
+                    ui.add_space(2.0);
+                    caption(ui, palette, &shorten_path(path, 100));
                 }
-                ui.add_space(8.0);
+                ui.add_space(12.0);
                 ui.separator();
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    metric(ui, palette, "已计划", &task.total.to_string());
-                    metric(ui, palette, "已入库", &task.stored.to_string());
-                    metric(ui, palette, "已发现", &task.found.to_string());
-                    metric(ui, palette, "缓存复用", &task.cached.to_string());
-                    metric(ui, palette, "线程", &task.workers.to_string());
-                    metric(ui, palette, "失败", &task.failures.to_string());
-                    metric(ui, palette, "耗时", &short_duration(task.elapsed()));
-                });
+                ui.add_space(10.0);
+                let elapsed = short_duration(task.elapsed());
+                let metrics: [(&str, String); 7] = match task.kind {
+                    TaskKind::Scan => [
+                        ("总计视频", task.total.to_string()),
+                        ("已扫描", task.done.to_string()),
+                        ("已发现", task.found.to_string()),
+                        ("缓存复用", task.cached.to_string()),
+                        ("线程", task.workers.to_string()),
+                        ("失败", task.failures.to_string()),
+                        ("耗时", elapsed),
+                    ],
+                    TaskKind::Compare => [
+                        ("总计", task.total.to_string()),
+                        ("已完成", task.done.to_string()),
+                        ("已发现", task.found.to_string()),
+                        ("缓存复用", task.cached.to_string()),
+                        ("线程", task.workers.to_string()),
+                        ("失败", task.failures.to_string()),
+                        ("耗时", elapsed),
+                    ],
+                };
+                metric_strip(ui, palette, &metrics);
             });
         }
         None => {
             card(ui, palette, |ui| {
-                section_title(ui, palette, "空闲");
-                ui.add_space(4.0);
+                accent_heading(ui, palette, Icon::Scan, "等待开始扫描");
+                ui.add_space(6.0);
                 caption(
                     ui,
                     palette,
@@ -349,57 +386,82 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
     }
 
     if let Some(report) = &state.last_scan {
-        ui.add_space(10.0);
+        ui.add_space(14.0);
         card(ui, palette, |ui| {
-            section_title(ui, palette, "上次扫描");
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                metric(ui, palette, "新增", &report.scanned.to_string());
-                metric(ui, palette, "复用", &report.cached.to_string());
-                metric(ui, palette, "失败", &report.failed.to_string());
-                metric(ui, palette, "目录", &report.roots.len().to_string());
-                metric(ui, palette, "耗时", &short_duration(report.elapsed));
-            });
+            accent_heading(ui, palette, Icon::Stats, "上次扫描");
+            ui.add_space(10.0);
+            metric_strip(
+                ui,
+                palette,
+                &[
+                    ("新增", report.scanned.to_string()),
+                    ("复用", report.cached.to_string()),
+                    ("失败", report.failed.to_string()),
+                    ("目录", report.roots.len().to_string()),
+                    ("耗时", short_duration(report.elapsed)),
+                ],
+            );
         });
     }
 
     if let Some(report) = &state.compare {
-        ui.add_space(10.0);
+        ui.add_space(14.0);
         card(ui, palette, |ui| {
-            section_title(ui, palette, "上次比对");
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                metric(ui, palette, "文件", &report.files.to_string());
-                metric(ui, palette, "配对", &report.pairs.to_string());
-                metric(ui, palette, "分组", &report.groups.to_string());
-                metric(
-                    ui,
-                    palette,
-                    "可释放",
-                    &format_bytes(report.reclaimable_bytes),
-                );
-                metric(ui, palette, "耗时", &short_duration(report.elapsed));
-            });
+            accent_heading(ui, palette, Icon::Stats, "上次比对");
+            ui.add_space(10.0);
+            metric_strip(
+                ui,
+                palette,
+                &[
+                    ("文件", report.files.to_string()),
+                    ("配对", report.pairs.to_string()),
+                    ("分组", report.groups.to_string()),
+                    ("可释放", format_bytes(report.reclaimable_bytes)),
+                    ("耗时", short_duration(report.elapsed)),
+                ],
+            );
         });
     }
 }
 
-/// One labelled number in the task metric strip.
+/// One labelled number in a task metric strip.
 fn metric(ui: &mut Ui, palette: &Palette, label: &str, value: &str) {
-    ui.vertical(|ui| {
-        ui.label(
-            RichText::new(value)
-                .text_style(egui::TextStyle::Body)
-                .color(palette.text)
-                .strong(),
-        );
-        ui.label(
-            RichText::new(label)
-                .text_style(icons::TextStyleName::Caption.font())
-                .color(palette.text_weak),
-        );
+    ui.label(
+        RichText::new(value)
+            .font(egui::FontId::new(22.0, egui::FontFamily::Proportional))
+            .color(palette.text)
+            .strong(),
+    );
+    ui.add_space(1.0);
+    ui.label(
+        RichText::new(label)
+            .text_style(icons::TextStyleName::Caption.font())
+            .color(palette.text_weak),
+    );
+}
+
+/// Row of large numbers separated by faint vertical rules, as on the task overview.
+fn metric_strip(ui: &mut Ui, palette: &Palette, items: &[(&str, String)]) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
+        for (index, (label, value)) in items.iter().enumerate() {
+            ui.allocate_ui_with_layout(vec2(84.0, 48.0), Layout::top_down(Align::Min), |ui| {
+                metric(ui, palette, label, value);
+            });
+            if index + 1 < items.len() {
+                ui.allocate_ui_with_layout(
+                    vec2(1.0, 48.0),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                        ui.add_space(6.0);
+                        let (rect, _) =
+                            ui.allocate_exact_size(vec2(1.0, 36.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 0, palette.border);
+                    },
+                );
+            }
+        }
     });
-    ui.add_space(14.0);
 }
 
 fn short_duration(d: std::time::Duration) -> String {
@@ -616,7 +678,8 @@ fn group_card(
         .fill(palette.canvas)
         .stroke(Stroke::new(1.0, palette.border))
         .corner_radius(egui::CornerRadius::same(RADIUS))
-        .inner_margin(egui::Margin::same(10))
+        .inner_margin(egui::Margin::same(16))
+        .shadow(theme::card_shadow(palette))
         .show(ui, |ui| {
             let header = ui.horizontal(|ui| {
                 let icon = if expanded {
@@ -1055,7 +1118,8 @@ fn pair_card(
         .fill(palette.canvas)
         .stroke(Stroke::new(1.0, palette.border))
         .corner_radius(egui::CornerRadius::same(RADIUS))
-        .inner_margin(egui::Margin::same(10))
+        .inner_margin(egui::Margin::same(16))
+        .shadow(theme::card_shadow(palette))
         .show(ui, |ui| {
             title_row(ui, palette, pair, contained);
             ui.add_space(6.0);
@@ -2246,9 +2310,10 @@ mod tests {
 
     #[test]
     fn the_clip_card_keeps_equal_left_and_right_margins() {
-        // The row of source and clip tokens used to add an explicit 8 px gap on top of
-        // the layout's own item spacing, so it was wider than the card. The frame grew
-        // around the overflow and the right margin came out 8 px wider than the left.
+        // The row of source and clip tokens used to add an explicit gap on top of the
+        // layout's own item spacing, so the frame grew wider than the card and the right
+        // margin differed from the left. Shadowed frames emit their border/background as a
+        // nested vector of shapes, so walk into Shape::Vec as well as the top level.
         let mut state = sample_state();
         state.page = Page::Clips;
         let ctx = egui::Context::default();
@@ -2269,19 +2334,26 @@ mod tests {
         let mut card: Option<egui::Rect> = None;
         let mut timeline: Option<egui::Rect> = None;
         for clipped in &output.shapes {
-            if let egui::epaint::Shape::Rect(rect) = &clipped.shape {
-                if rect.stroke.width > 0.0 && rect.stroke.color == palette.border {
-                    // The outermost bordered rectangle on the page is the card.
-                    card = Some(match card {
-                        Some(old) if old.width() >= rect.rect.width() => old,
-                        _ => rect.rect,
-                    });
-                }
-                if rect.fill == palette.surface_raised && rect.stroke.width == 0.0 {
-                    // The timeline background is the widest raised, borderless rect.
-                    if timeline.is_none_or(|old| old.width() < rect.rect.width()) {
-                        timeline = Some(rect.rect);
+            let mut stack = vec![&clipped.shape];
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::epaint::Shape::Vec(shapes) => stack.extend(shapes.iter()),
+                    egui::epaint::Shape::Rect(rect) => {
+                        if rect.stroke.width > 0.0 && rect.stroke.color == palette.border {
+                            // The outermost bordered rectangle on the page is the card.
+                            card = Some(match card {
+                                Some(old) if old.width() >= rect.rect.width() => old,
+                                _ => rect.rect,
+                            });
+                        }
+                        if rect.fill == palette.surface_raised && rect.stroke.width == 0.0 {
+                            // The timeline background is the widest raised, borderless rect.
+                            if timeline.is_none_or(|old| old.width() < rect.rect.width()) {
+                                timeline = Some(rect.rect);
+                            }
+                        }
                     }
+                    _ => {}
                 }
             }
         }
@@ -2636,6 +2708,103 @@ mod tests {
             text.contains("添加排除目录"),
             "exclude control missing: {text}"
         );
+    }
+
+    #[test]
+    fn task_page_matches_overview_layout_and_labels() {
+        let mut state = sample_state();
+        let mut task = crate::state::TaskState::new(TaskKind::Scan);
+        task.stage = cs_core::Stage::Hashing;
+        task.done = 199;
+        task.total = 1078;
+        task.found = 1078;
+        task.workers = 6;
+        task.started = std::time::Instant::now();
+        state.task = Some(task);
+        state.last_scan = Some(cs_pipeline::ScanReport {
+            roots: vec![PathBuf::from(r"D:\Videos")],
+            found: 1078,
+            cached: 0,
+            scanned: 199,
+            failed: 0,
+            unreadable: 0,
+            groups: 0,
+            workers: 6,
+            elapsed: std::time::Duration::from_secs(649),
+        });
+        let text = render_page(Page::Tasks, &mut state);
+        for expected in [
+            "选择要扫描的目录，开始查找重复或相似的视频",
+            "扫描 进行中",
+            "总计视频",
+            "已扫描",
+            "已发现",
+            "缓存复用",
+            "线程",
+            "失败",
+            "耗时",
+            "1078",
+            "199",
+            "上次扫描",
+            "新增",
+            "复用",
+            "目录",
+            "开始扫描",
+            "添加目录",
+            "添加排除目录",
+            "开始比对",
+            "启用 AI 扫描",
+        ] {
+            assert!(
+                text.contains(expected),
+                "task overview missing {expected}: {text}"
+            );
+        }
+        assert!(
+            !text.contains("已计划"),
+            "old compact task labels should be gone: {text}"
+        );
+    }
+
+    #[test]
+    fn every_page_uses_rounded_soft_blue_header_tiles() {
+        for page in Page::ALL {
+            let mut state = sample_state();
+            state.page = page;
+            let ctx = egui::Context::default();
+            crate::theme::install_style(&ctx);
+            ctx.set_theme(egui::ThemePreference::Light);
+            let engine = crate::engine::Engine::start(Config::default());
+            let palette = Palette::light();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(900.0);
+                let mut ctx_action = UiContext {
+                    ctx: &ctx,
+                    engine: &engine,
+                    action: AppAction::None,
+                };
+                show(ui, &mut ctx_action, &mut state, &palette);
+            });
+            output.textures_delta.clear();
+            let mut tile = false;
+            for clipped in &output.shapes {
+                let mut stack = vec![&clipped.shape];
+                while let Some(shape) = stack.pop() {
+                    match shape {
+                        egui::epaint::Shape::Vec(shapes) => stack.extend(shapes.iter()),
+                        egui::epaint::Shape::Rect(rect)
+                            if rect.fill == theme::ACCENT_SOFT
+                                && (rect.rect.width() - 48.0).abs() < 0.5
+                                && (rect.rect.height() - 48.0).abs() < 0.5 =>
+                        {
+                            tile = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert!(tile, "{page:?} header must use the soft-blue glyph tile");
+        }
     }
 
     #[test]

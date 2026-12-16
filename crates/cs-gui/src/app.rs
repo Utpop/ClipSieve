@@ -863,42 +863,14 @@ impl eframe::App for ClipSieveApp {
         let mut ctx_action = UiContext::new(&ctx, &self.engine);
         let palette = Self::palette(&ctx);
 
-        egui::Panel::top("toolbar")
-            .exact_size(theme::TOOLBAR_HEIGHT)
-            .frame(
-                egui::Frame::new()
-                    .fill(palette.surface)
-                    .inner_margin(egui::Margin::symmetric(theme::PANE_PAD_X, 6)),
-            )
-            .show(ui, |ui| {
-                shell::toolbar(ui, &mut ctx_action, &mut self.state, &palette);
-            });
-
-        // The shortcut sheet sits directly under the toolbar, only while it is open. It is
-        // a panel rather than a modal: nothing in it needs an answer, and a modal would
-        // cover the scanning that keeps running behind it.
-        if self.state.flags.help_open {
-            egui::Panel::top("help-sheet")
-                .frame(
-                    egui::Frame::new()
-                        .fill(palette.surface)
-                        .inner_margin(egui::Margin::symmetric(theme::PANE_PAD_X, 4)),
-                )
-                .show(ui, |ui| {
-                    shell::help_sheet(ui, &mut self.state, &palette);
-                });
-        }
-
-        // The filter panel is no longer a top strip between the toolbar and the page:
-        // it was rendered above the navigation rail and the page header, which reads as
-        // window chrome rather than as part of the library view. The library pages draw
-        // it themselves, directly under the search row that owns the button.
-
+        // The bottom status strip and the navigation panel are declared before the top
+        // toolbar so the sidebar runs the full height of the window, like a modern
+        // dashboard shell, while the toolbar only spans the content column.
         egui::Panel::bottom("status")
             .exact_size(theme::STATUS_HEIGHT)
             .frame(
                 egui::Frame::new()
-                    .fill(palette.surface)
+                    .fill(palette.backdrop)
                     .inner_margin(egui::Margin::symmetric(theme::PANE_PAD_X, 3)),
             )
             .show(ui, |ui| {
@@ -909,7 +881,7 @@ impl eframe::App for ClipSieveApp {
             egui::Panel::bottom("error")
                 .frame(
                     egui::Frame::new()
-                        .fill(palette.surface)
+                        .fill(palette.backdrop)
                         .inner_margin(egui::Margin::symmetric(theme::PANE_PAD_X, 4)),
                 )
                 .show(ui, |ui| {
@@ -922,37 +894,56 @@ impl eframe::App for ClipSieveApp {
             .exact_size(theme::NAV_WIDTH)
             .frame(
                 egui::Frame::new()
-                    .fill(palette.surface_raised)
-                    .inner_margin(egui::Margin::symmetric(6, 4)),
+                    .fill(palette.backdrop)
+                    .inner_margin(egui::Margin::symmetric(12, 12)),
             )
             .show(ui, |ui| {
                 shell::nav(ui, &mut self.state, &palette);
             });
 
+        egui::Panel::top("toolbar")
+            .exact_size(theme::TOOLBAR_HEIGHT)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.backdrop)
+                    .inner_margin(egui::Margin::symmetric(theme::PANE_PAD_X, 5)),
+            )
+            .show(ui, |ui| {
+                shell::toolbar(ui, &mut ctx_action, &mut self.state, &palette);
+            });
+
+        // The shortcut sheet sits directly under the toolbar, only while it is open. It is
+        // a panel rather than a modal: nothing in it needs an answer, and a modal would
+        // cover the scanning that keeps running behind it.
+        if self.state.flags.help_open {
+            egui::Panel::top("help-sheet")
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.backdrop)
+                        .inner_margin(egui::Margin::symmetric(theme::PANE_PAD_X, 4)),
+                )
+                .show(ui, |ui| {
+                    shell::help_sheet(ui, &mut self.state, &palette);
+                });
+        }
+
+        // The filter panel is drawn by each library page under the search row that owns
+        // its button, never as a strip above the navigation rail.
+
         // The side panels are declared before the central one and in the order they
-        // should consume width. Declaring the detail panel inside the central panel
-        // looked correct in the state but reserved nothing: a child Ui keeps the parent
-        // width unless a panel claims it, so the page drew across the whole window and
-        // the detail column ended up past the right edge.
-        // The detail panel belongs to the library pages only. It used to stay open
-        // whenever a file had been focused, which meant that after clicking one video the
-        // panel followed the user into 设置 and 扫描历史 and never went away again.
+        // should consume width. The detail column belongs to the library pages only.
         let show_detail = self.state.page.shows_detail();
         if show_detail {
             let panel = egui::Panel::right("detail")
                 .resizable(true)
                 .default_size(self.detail_width)
-                // min_size is load bearing, not decoration: the panel remembers the
-                // width it was given last frame, and a frame drawn while the window was
-                // briefly narrow stores a width of a few pixels. Without a floor that
-                // stored value wins and the detail text is clipped for the rest of the
-                // session.
+                // A stored width from a temporarily narrow frame must not stick.
                 .min_size(theme::DETAIL_MIN_WIDTH)
                 .size_range(theme::DETAIL_MIN_WIDTH..=theme::DETAIL_MAX_WIDTH)
                 .frame(
                     egui::Frame::new()
                         .fill(palette.surface)
-                        .inner_margin(egui::Margin::symmetric(theme::PANE_PAD_X, 8)),
+                        .inner_margin(egui::Margin::symmetric(theme::PANE_PAD_X, 12)),
                 )
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
@@ -962,11 +953,6 @@ impl eframe::App for ClipSieveApp {
                             shell::detail(ui, &mut ctx_action, &mut self.state, &palette);
                         });
                 });
-            // The panel remembers its width internally, but the session file needs the
-            // number as well: without copying it back, a width the user dragged would be
-            // forgotten at the next start up and the panel would snap to the default.
-            // The response rect is the outer panel rect, which is exactly the value the
-            // panel will restore next frame.
             let width = panel.response.rect.width();
             if (width - self.detail_width).abs() > 0.5 && width >= theme::DETAIL_MIN_WIDTH {
                 self.detail_width = width;
@@ -977,8 +963,8 @@ impl eframe::App for ClipSieveApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(palette.canvas)
-                    .inner_margin(egui::Margin::symmetric(theme::PANE_PAD_X, 10)),
+                    .fill(palette.backdrop)
+                    .inner_margin(egui::Margin::symmetric(theme::PANE_PAD_X, 12)),
             )
             .show(ui, |ui| {
                 pages::show(ui, &mut ctx_action, &mut self.state, &palette);

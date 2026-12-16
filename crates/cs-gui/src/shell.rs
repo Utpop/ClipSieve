@@ -212,168 +212,168 @@ pub fn filter_popup(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
         });
 }
 
-/// Centre of the icon column in the navigation rail.
-const NAV_ICON_X: f32 = 20.0;
-/// Left edge of the label column in the navigation rail.
-const NAV_LABEL_X: f32 = 36.0;
-
 /// Point size of a navigation label.
 ///
 /// Chinese labels are rendered by Microsoft YaHei without hinting, and at 13 px a dense
 /// character such as 历 loses the thin strokes inside 力 to the pixel grid. 14 px is the
 /// smallest size at which every navigation entry stays readable.
-const NAV_LABEL_SIZE: f32 = 14.0;
+const NAV_LABEL_SIZE: f32 = 15.0;
 
-/// The left navigation rail.
-pub fn nav(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
-    ui.add_space(6.0);
-    for page in Page::ALL {
-        let count = match page {
-            Page::History | Page::Settings => None,
-            other => Some(state.library.count_for(other)),
-        };
-        let active = state.page == page;
-        let height = 30.0;
-        let width = ui.available_width();
-        let (rect, response) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
-        let bg = if active {
-            palette.selected
-        } else if response.hovered() {
-            palette.hover
-        } else {
-            Color32::TRANSPARENT
-        };
-        if bg != Color32::TRANSPARENT {
-            ui.painter()
-                .rect_filled(rect, egui::CornerRadius::same(theme::RADIUS_SMALL), bg);
-        }
-        if active {
-            // A left accent bar is what tells the user which page is current without
-            // relying on colour alone.
-            let bar = egui::Rect::from_min_size(
-                egui::pos2(rect.left() + 1.0, rect.top() + 5.0),
-                vec2(2.0, rect.height() - 10.0),
-            );
-            ui.painter()
-                .rect_filled(bar, egui::CornerRadius::same(1), palette.accent);
-        }
-        let icon_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + 20.0, rect.center().y),
-            vec2(icons::NAV_SIZE, icons::NAV_SIZE),
-        );
-        icons::paint(
-            ui.painter(),
-            icon_rect,
-            page.icon(),
-            if active {
-                palette.accent
-            } else {
-                palette.text_weak
-            },
-        );
-        ui.painter().text(
-            egui::pos2(rect.left() + 36.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            page.label(),
-            // 14 rather than 13: Chinese labels are rendered by Microsoft YaHei without
-            // hinting, and at 13 px a dense character such as 历 loses the two diagonal
-            // strokes of its inner 力 to the pixel grid. The label column has room for it
-            // and the extra point is what makes every nav entry readable.
-            egui::FontId::new(NAV_LABEL_SIZE, egui::FontFamily::Proportional),
-            if active {
-                palette.text
-            } else {
-                palette.text_weak
-            },
-        );
-        if let Some(count) = count {
-            ui.painter().text(
-                egui::pos2(rect.right() - 8.0, rect.center().y),
-                egui::Align2::RIGHT_CENTER,
-                count.to_string(),
-                egui::FontId::new(11.0, egui::FontFamily::Proportional),
-                palette.text_weak,
-            );
-        }
-        if response.clicked() {
-            state.page = page;
-        }
+/// The embedded brand mark, decoded once and cached in egui's texture memory.
+fn brand_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let id = egui::Id::unique("clipsieve-brand-texture");
+    if let Some(texture) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
+        return Some(texture);
     }
+    let decoded = image::load_from_memory_with_format(
+        include_bytes!("../assets/clipsieve.png"),
+        image::ImageFormat::Png,
+    )
+    .ok()?;
+    let rgba = decoded.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let pixels =
+        egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba.as_raw());
+    let texture = ctx.load_texture("clipsieve-brand", pixels, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
+    Some(texture)
+}
 
-    ui.add_space(10.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 0, palette.border);
-    ui.add_space(6.0);
-
-    // The folder list is drawn in the same two columns as the page entries above it:
-    // the icon under the page icons, the name under the page labels. Drawn flush with
-    // the rail edge it read as an unrelated block hanging off the navigation.
-    // The heading is one painted row in the same two columns as the page entries above
-    // it: folder icon under the page icons, label under the page labels. Built from a
-    // horizontal layout instead, the item spacing pushed the label eight pixels past the
-    // column and the block read as text floating next to the rail.
-    let (heading, _) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 18.0), egui::Sense::hover());
+/// One navigation entry: rounded selection pill, icon, label and optional count badge.
+fn nav_item(
+    ui: &mut Ui,
+    palette: &Palette,
+    page: Page,
+    active: bool,
+    count: Option<usize>,
+) -> bool {
+    let height = 42.0;
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
+    let radius = egui::CornerRadius::same(10);
+    if active {
+        ui.painter().rect_filled(rect, radius, palette.selected);
+    } else if response.hovered() {
+        ui.painter().rect_filled(rect, radius, palette.hover);
+    }
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 23.0, rect.center().y),
+        vec2(18.0, 18.0),
+    );
     icons::paint(
         ui.painter(),
-        egui::Rect::from_center_size(
-            egui::pos2(heading.left() + NAV_ICON_X, heading.center().y),
-            vec2(11.0, 11.0),
-        ),
-        Icon::Folder,
-        palette.text_weak,
+        icon_rect,
+        page.icon(),
+        if active {
+            palette.accent
+        } else {
+            palette.text_weak
+        },
     );
     ui.painter().text(
-        egui::pos2(heading.left() + NAV_LABEL_X, heading.center().y),
+        egui::pos2(rect.left() + 44.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        "扫描目录",
-        icons::TextStyleName::Caption
-            .font()
-            .resolve(ui.style())
-            .clone(),
-        palette.text_weak,
+        page.label(),
+        egui::FontId::new(NAV_LABEL_SIZE, egui::FontFamily::Proportional),
+        if active { palette.accent } else { palette.text },
     );
-    ui.add_space(2.0);
-    egui::ScrollArea::vertical()
-        .id_salt("nav-roots")
-        .auto_shrink([false, true])
+    if let Some(count) = count {
+        let text = count.to_string();
+        let font = egui::FontId::new(12.0, egui::FontFamily::Proportional);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text.clone(), font.clone(), Color32::PLACEHOLDER);
+        let badge_width = (galley.size().x + 16.0).max(27.0);
+        let badge_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 9.0 - badge_width * 0.5, rect.center().y),
+            vec2(badge_width, 21.0),
+        );
+        let (fill, fg) = if active {
+            (palette.accent, Color32::WHITE)
+        } else {
+            (palette.surface_raised, palette.text_weak)
+        };
+        ui.painter()
+            .rect_filled(badge_rect, egui::CornerRadius::same(10), fill);
+        ui.painter().text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            font,
+            fg,
+        );
+    }
+    response.clicked()
+}
+
+/// The left navigation rail: a floating white card with brand, grouped pages and version.
+pub fn nav(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
+    let outer_height = ui.available_height();
+    egui::Frame::new()
+        .fill(palette.surface)
+        .stroke(Stroke::new(1.0, palette.border))
+        .corner_radius(egui::CornerRadius::same(18))
+        .inner_margin(12)
+        .shadow(theme::card_shadow(palette))
         .show(ui, |ui| {
-            if state.roots.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.add_space(NAV_LABEL_X);
-                    caption(ui, palette, "未添加");
-                });
+            ui.set_min_height((outer_height - 26.0).max(0.0));
+            ui.horizontal(|ui| {
+                if let Some(texture) = brand_texture(ui.ctx()) {
+                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                        texture.id(),
+                        vec2(36.0, 36.0),
+                    )));
+                } else {
+                    let (rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, egui::CornerRadius::same(10), palette.accent);
+                    icons::paint(
+                        ui.painter(),
+                        egui::Rect::from_center_size(rect.center(), vec2(20.0, 20.0)),
+                        Icon::Play,
+                        Color32::WHITE,
+                    );
+                }
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("ClipSieve")
+                        .font(egui::FontId::new(22.0, egui::FontFamily::Proportional))
+                        .color(palette.text)
+                        .strong(),
+                );
+            });
+            ui.add_space(22.0);
+
+            for page in Page::ALL {
+                if page == Page::History {
+                    ui.add_space(8.0);
+                    let (rect, _) = ui
+                        .allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 0, palette.border);
+                    ui.add_space(8.0);
+                }
+                let count = match page {
+                    Page::History | Page::Settings => None,
+                    other => Some(state.library.count_for(other)),
+                };
+                let active = state.page == page;
+                if nav_item(ui, palette, page, active, count) {
+                    state.page = page;
+                }
+                ui.add_space(2.0);
             }
-            for root in &state.roots {
-                let (rect, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 20.0), egui::Sense::hover());
-                let icon_rect = egui::Rect::from_center_size(
-                    egui::pos2(rect.left() + NAV_ICON_X, rect.center().y),
-                    vec2(12.0, 12.0),
-                );
-                icons::paint(ui.painter(), icon_rect, Icon::Folder, palette.text_weak);
-                let mut row = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(egui::Rect::from_min_max(
-                            egui::pos2(rect.left() + NAV_LABEL_X, rect.top()),
-                            egui::pos2(rect.right() - 4.0, rect.bottom()),
-                        ))
-                        .layout(Layout::left_to_right(Align::Center)),
-                );
-                row.add(
-                    egui::Label::new(
-                        RichText::new(
-                            root.file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| root.display().to_string()),
-                        )
+
+            // Bottom-anchored version line; the remaining space belongs to the rail.
+            let remaining = (ui.available_height() - 38.0).max(0.0);
+            ui.add_space(remaining);
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("ClipSieve  v{}", env!("CARGO_PKG_VERSION")))
                         .text_style(icons::TextStyleName::Caption.font())
                         .color(palette.text_weak),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(root.display().to_string());
-            }
+                );
+            });
         });
 }
 
@@ -796,6 +796,67 @@ mod tests {
         ] {
             assert!(toolbar.contains(kept), "{kept} stays in the toolbar");
         }
+    }
+
+    #[test]
+    fn nav_is_a_branded_floating_card_with_pills_and_badges() {
+        let ctx = egui::Context::default();
+        crate::theme::install_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let palette = crate::theme::Palette::light();
+        let mut state = crate::state::AppState::new(cs_core::Config::default());
+        state.page = crate::model::Page::Duplicates;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(208.0, 720.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| super::nav(ui, &mut state, &palette),
+            );
+        });
+        output.textures_delta.clear();
+        let mut text = String::new();
+        let mut selected_pill = false;
+        let mut accent_badge = false;
+        let mut shadow = false;
+        for clipped in &output.shapes {
+            let mut stack = vec![&clipped.shape];
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::epaint::Shape::Vec(shapes) => stack.extend(shapes.iter()),
+                    egui::epaint::Shape::Rect(rect) => {
+                        if rect.fill == palette.selected && rect.rect.width() > 140.0 {
+                            selected_pill = true;
+                        }
+                        if rect.fill == palette.accent
+                            && rect.rect.width() >= 26.0
+                            && rect.rect.width() <= 48.0
+                        {
+                            accent_badge = true;
+                        }
+                        if rect.fill == crate::theme::card_shadow(&palette).color {
+                            shadow = true;
+                        }
+                    }
+                    egui::epaint::Shape::Text(shape) => text.push_str(shape.galley.text()),
+                    _ => {}
+                }
+            }
+        }
+        assert!(text.contains("ClipSieve"), "brand wordmark missing: {text}");
+        assert!(
+            text.contains(env!("CARGO_PKG_VERSION")),
+            "version footer missing: {text}"
+        );
+        for page in crate::model::Page::ALL {
+            assert!(
+                text.contains(page.label()),
+                "nav entry missing {}: {text}",
+                page.label()
+            );
+        }
+        assert!(selected_pill, "active page needs a rounded selection pill");
+        assert!(accent_badge, "active page needs a highlighted count badge");
+        assert!(shadow, "navigation card needs soft elevation");
     }
 
     #[test]

@@ -56,6 +56,14 @@ pub enum Icon {
     Alert,
     /// Downward arrow into a tray, used for component downloads.
     Download,
+    /// Radar target used by the scan task page and its navigation entry.
+    Scan,
+    /// Pulse wave used by the running task card.
+    Pulse,
+    /// Bar chart used by the last-run summary card.
+    Stats,
+    /// Solid folder silhouette used for card headings.
+    FolderSolid,
 }
 
 /// Rotates a 2D vector by `(cos, sin)`.
@@ -77,7 +85,7 @@ pub const ROW_SIZE: f32 = 14.0;
 /// rectangle, so the same geometry stays crisp at any size.
 pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let s = rect.width().min(rect.height());
-    let stroke = Stroke::new((s * 0.085).clamp(1.1, 1.8), color);
+    let stroke = Stroke::new((s * 0.095).clamp(1.3, 2.1), color);
     let p = |x: f32, y: f32| pos2(rect.left() + x * s, rect.top() + y * s);
     let line = |a: Pos2, b: Pos2| painter.line_segment([a, b], stroke);
     let circle = |c: Pos2, r: f32| painter.circle_stroke(c, r * s, stroke);
@@ -110,11 +118,23 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             ));
         }
         Icon::Pause => {
-            line(p(0.36, 0.20), p(0.36, 0.80));
-            line(p(0.64, 0.20), p(0.64, 0.80));
+            painter.rect_filled(
+                Rect::from_two_pos(p(0.30, 0.20), p(0.43, 0.80)),
+                egui::CornerRadius::same(1),
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_two_pos(p(0.57, 0.20), p(0.70, 0.80)),
+                egui::CornerRadius::same(1),
+                color,
+            );
         }
         Icon::Stop => {
-            rrect(p(0.24, 0.24), p(0.76, 0.76), 0.06);
+            painter.rect_filled(
+                Rect::from_two_pos(p(0.24, 0.24), p(0.76, 0.76)),
+                egui::CornerRadius::same(2),
+                color,
+            );
         }
         Icon::Search => {
             circle(p(0.44, 0.44), 0.26);
@@ -272,6 +292,56 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(p(0.16, 0.86), p(0.84, 0.86));
             line(p(0.84, 0.86), p(0.84, 0.72));
         }
+        Icon::Scan => {
+            circle(p(0.50, 0.50), 0.32);
+            circle(p(0.50, 0.50), 0.16);
+            for (x, y) in [
+                (0.50_f32, 0.06_f32),
+                (0.50, 0.94),
+                (0.06, 0.50),
+                (0.94, 0.50),
+            ] {
+                let dx = (x - 0.50) * 0.62;
+                let dy = (y - 0.50) * 0.62;
+                line(p(0.50 + dx, 0.50 + dy), p(x, y));
+            }
+            painter.circle_filled(p(0.50, 0.50), (0.055 * s).max(1.4), color);
+        }
+        Icon::Pulse => {
+            let points = [
+                (0.08_f32, 0.52_f32),
+                (0.24, 0.52),
+                (0.34, 0.22),
+                (0.47, 0.82),
+                (0.59, 0.38),
+                (0.68, 0.52),
+                (0.92, 0.52),
+            ];
+            for pair in points.windows(2) {
+                line(p(pair[0].0, pair[0].1), p(pair[1].0, pair[1].1));
+            }
+        }
+        Icon::Stats => {
+            for (x0, y0) in [(0.16_f32, 0.56_f32), (0.42, 0.22), (0.68, 0.40)] {
+                painter.rect_filled(
+                    Rect::from_two_pos(p(x0, y0), p(x0 + 0.18, 0.86)),
+                    egui::CornerRadius::same(2),
+                    color,
+                );
+            }
+        }
+        Icon::FolderSolid => {
+            painter.rect_filled(
+                Rect::from_two_pos(p(0.10, 0.34), p(0.90, 0.82)),
+                egui::CornerRadius::same(2),
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_two_pos(p(0.10, 0.22), p(0.48, 0.44)),
+                egui::CornerRadius::same(2),
+                color,
+            );
+        }
     }
 }
 
@@ -354,10 +424,10 @@ pub fn labeled_button(
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER);
     let icon_side = 16.0;
-    let padding = egui::vec2(10.0, 5.0);
+    let padding = egui::vec2(13.0, 7.0);
     let size = Vec2::new(
-        galley.size().x + icon_side + 7.0 + padding.x * 2.0,
-        (galley.size().y + padding.y * 2.0).max(28.0),
+        galley.size().x + icon_side + 8.0 + padding.x * 2.0,
+        (galley.size().y + padding.y * 2.0).max(34.0),
     );
     let sense = if enabled {
         Sense::click()
@@ -366,40 +436,28 @@ pub fn labeled_button(
     };
     let (rect, response) = ui.allocate_exact_size(size, sense);
     let visuals = ui.visuals();
-    // A disabled action is drawn flat and greyed rather than merely unclickable: the
-    // toolbar has six buttons and the user has to be able to tell at a glance which of
-    // them can do something right now.
+    let palette = crate::theme::Palette::of(if visuals.dark_mode {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    });
+    // A soft filled primary or a quiet outlined secondary: the reference uses rounded
+    // ten-pixel controls with generous horizontal padding. Disabled actions sit on the
+    // neutral raised surface with muted text instead of looking like active buttons.
     let (bg, border, fg) = if !enabled {
-        (
-            visuals.widgets.noninteractive.weak_bg_fill,
-            visuals.widgets.noninteractive.bg_stroke.color,
-            visuals
-                .widgets
-                .noninteractive
-                .fg_stroke
-                .color
-                .gamma_multiply(0.45),
-        )
+        (palette.surface_raised, palette.border, palette.text_weak)
     } else if emphasised {
         let base = tint;
         let hovered = if response.hovered() {
-            base.gamma_multiply(1.15)
+            base.gamma_multiply(1.12)
         } else {
             base
         };
         (hovered, hovered, Color32::WHITE)
     } else if response.hovered() {
-        (
-            visuals.widgets.hovered.weak_bg_fill,
-            visuals.widgets.hovered.bg_stroke.color,
-            visuals.widgets.hovered.fg_stroke.color,
-        )
+        (palette.hover, palette.accent, palette.accent)
     } else {
-        (
-            visuals.widgets.inactive.weak_bg_fill,
-            visuals.widgets.inactive.bg_stroke.color,
-            visuals.widgets.inactive.fg_stroke.color,
-        )
+        (palette.surface_raised, palette.border, palette.text)
     };
     let radius = egui::CornerRadius::same(crate::theme::RADIUS_SMALL);
     ui.painter().rect_filled(rect, radius, bg);
@@ -419,7 +477,7 @@ pub fn labeled_button(
     let ink = ink_bounds(&galley);
     ui.painter().galley(
         pos2(
-            icon_rect.right() + 7.0 - ink.left(),
+            icon_rect.right() + 8.0 - ink.left(),
             rect.center().y - ink.center().y,
         ),
         galley,

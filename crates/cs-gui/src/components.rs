@@ -114,7 +114,7 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32, filled: bool) {
         ink.height() + BADGE_PAD_Y * 2.0,
     );
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let radius = CornerRadius::same(3);
+    let radius = CornerRadius::same(((size.y * 0.5).round() as u8).clamp(4, 12));
     let origin = pos2(
         rect.left() + BADGE_PAD_X - ink.left(),
         rect.center().y - ink.center().y,
@@ -155,6 +155,7 @@ pub fn card<R>(ui: &mut Ui, palette: &Palette, add: impl FnOnce(&mut Ui) -> R) -
         .stroke(Stroke::new(1.0, palette.border))
         .corner_radius(CornerRadius::same(theme::RADIUS))
         .inner_margin(theme::CARD_PADDING)
+        .shadow(theme::card_shadow(palette))
         .show(ui, |ui| {
             // A frame shrinks to its content, so a settings card would be as wide as
             // its longest row and the page would look ragged. Pinning the minimum
@@ -170,11 +171,23 @@ pub fn page_header(ui: &mut Ui, palette: &Palette, title: &str, subtitle: &str) 
     page_header_with(ui, palette, title, subtitle, |_ui| {});
 }
 
+/// Large page glyph shown in the soft blue tile next to the title.
+fn header_icon(title: &str) -> Icon {
+    match title {
+        "扫描任务" => Icon::Scan,
+        "重复视频" => Icon::Layers,
+        "相似视频" => Icon::Copy,
+        "重复片段" => Icon::Scissors,
+        "扫描历史" => Icon::History,
+        _ => Icon::Settings,
+    }
+}
+
 /// Page heading with a trailing action drawn on the right of the same row.
 ///
-/// The action is part of the heading row rather than a separate line because the heading
-/// is the one strip a page cannot scroll past: a destructive or global action placed
-/// below the fold is a button nobody finds.
+/// The reference layout pairs a rounded soft-blue glyph tile with a large title and
+/// a muted subtitle underneath. Trailing actions stay vertically centred against the
+/// whole title block, so settings keeps its reset button on every page that needs one.
 pub fn page_header_with(
     ui: &mut Ui,
     palette: &Palette,
@@ -183,29 +196,42 @@ pub fn page_header_with(
     trailing: impl FnOnce(&mut Ui),
 ) {
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(title)
-                .text_style(icons::TextStyleName::PageTitle.font())
-                .color(palette.text),
+        let (tile, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
+        ui.painter().rect_filled(
+            tile,
+            CornerRadius::same(12),
+            if palette.dark {
+                palette.selected
+            } else {
+                theme::ACCENT_SOFT
+            },
         );
-        if !subtitle.is_empty() {
-            ui.add_space(8.0);
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(tile.center(), Vec2::splat(27.0)),
+            header_icon(title),
+            palette.accent,
+        );
+        ui.add_space(6.0);
+        ui.vertical(|ui| {
+            ui.add_space(1.0);
             ui.label(
-                RichText::new(subtitle)
-                    .text_style(icons::TextStyleName::Caption.font())
-                    .color(palette.text_weak),
+                RichText::new(title)
+                    .text_style(icons::TextStyleName::PageTitle.font())
+                    .color(palette.text)
+                    .strong(),
             );
-        }
+            if !subtitle.is_empty() {
+                ui.label(
+                    RichText::new(subtitle)
+                        .text_style(icons::TextStyleName::Caption.font())
+                        .color(palette.text_weak),
+                );
+            }
+        });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| trailing(ui));
     });
-    ui.add_space(2.0);
-    let rect = ui.available_rect_before_wrap();
-    let y = rect.top();
-    ui.painter().line_segment(
-        [pos2(rect.left(), y), pos2(rect.right(), y)],
-        Stroke::new(1.0, palette.border),
-    );
-    ui.add_space(8.0);
+    ui.add_space(14.0);
 }
 
 /// Section heading inside a page or a panel.
@@ -213,7 +239,8 @@ pub fn section_title(ui: &mut Ui, palette: &Palette, text: &str) {
     ui.label(
         RichText::new(text)
             .text_style(icons::TextStyleName::SectionTitle.font())
-            .color(palette.text),
+            .color(palette.text)
+            .strong(),
     );
 }
 
@@ -672,8 +699,8 @@ pub fn dual_timeline(
 /// Thin progress bar used by the task page and the status bar.
 pub fn progress_bar(ui: &mut Ui, ratio: f32, palette: &Palette, tint: Color32) {
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
-    let radius = CornerRadius::same(3);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 10.0), Sense::hover());
+    let radius = CornerRadius::same(5);
     ui.painter()
         .rect_filled(rect, radius, palette.surface_raised);
     let filled = Rect::from_min_max(
@@ -718,15 +745,24 @@ pub fn degree_bar(ui: &mut Ui, ratio: f32, palette: &Palette, tint: Color32) {
 pub fn empty_state(ui: &mut Ui, palette: &Palette, icon: Icon, title: &str, hint: &str) {
     ui.add_space(48.0);
     ui.vertical_centered(|ui| {
-        let size = 36.0;
+        let size = 56.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(14),
+            if palette.dark {
+                palette.selected
+            } else {
+                theme::ACCENT_SOFT
+            },
+        );
         icons::paint(
             ui.painter(),
             Rect::from_center_size(rect.center(), Vec2::splat(28.0)),
             icon,
-            palette.text_weak.gamma_multiply(0.8),
+            palette.accent,
         );
-        ui.add_space(10.0);
+        ui.add_space(12.0);
         ui.label(
             RichText::new(title)
                 .text_style(icons::TextStyleName::SectionTitle.font())

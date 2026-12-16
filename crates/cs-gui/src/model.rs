@@ -58,7 +58,7 @@ impl Page {
     pub fn icon(self) -> crate::icons::Icon {
         use crate::icons::Icon;
         match self {
-            Self::Tasks => Icon::Play,
+            Self::Tasks => Icon::Scan,
             Self::Duplicates => Icon::Layers,
             Self::Similar => Icon::Copy,
             Self::Clips => Icon::Scissors,

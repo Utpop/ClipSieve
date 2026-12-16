@@ -115,7 +115,7 @@ clipsieve init-config [PATH]          # 写默认配置
 | 缩略图卡片 | 可用 | 整卡画一次底色，缩略图裁进内边距，文字截断在 `text_rect` 内；行尾分数按实测宽度预留 |
 | 双轨时间轴 | 可用 | v0.2.9：两排共用一种高亮色；图例写明「蓝色 = 对上的部分 · 空白 = 对不上的部分（两排各按自己的时长画）」，行标签 源文件/片段文件 且行尾标各自总时长；绘制前先 `merge_ranges` 合并相邻区间（避免接缝被看成断档），片段轨道的区间由 `PairView::clip_segments` 优先读取 schema v5 存储的 `clip_ranges` 并夹到 `[0, clip_ms]`（旧行无该列时回退到 `offset..offset+clip_ms` 平移；超出短片长度、不参与覆盖率的区间不再画出来）；刻度右端留 18 px，首末刻度标签 LEFT/RIGHT 对齐 |
 | 重复片段分类 | 可用 | v0.2.9：片段页按「完全包含（主视频完整包含片段，可以放心删除）」与「不完全包含（片段有部分内容对不上，需要人工审查）」两类分屏；片段轨道覆盖 = 合并后的片段侧共享区间（schema v5 的 `clip_ranges`，旧行回退到源区间按 `offset_ms` 投影）与 `[0, clip_ms]` 的交集占比；`PairView::is_fully_contained` 要求覆盖率 ≥ 98% 且未对上时长 ≤ 5 秒（两个条件同时成立才可放心删除），否则进人工审查；`LibraryView::clip_counts` 在构建投影时缓存两类计数，`state.clip_tab` 随 session.json 持久化；片上时间轴与覆盖率读取 schema v5 的 `clip_segments`（无该列的旧行回退到按 `offset_ms` 平移）；卡片首行直接写「完全包含 · 可放心删除」或「不完全包含 · 需人工审查」，下方一句给出百分比与未对上秒数 |
-| 全窗边距统一 | 可用 | `theme::PANE_PAD_X = 12` 用于工具栏/状态栏/错误条/详情栏/中央区；卡片两栏用 `(available - item_spacing.x)/2`，不叠加 `add_space` |
+| 全窗边距统一 | 可用 | v0.3.7：`theme::PANE_PAD_X = 18` 用于工具栏/状态栏/错误条/详情栏/中央区；卡片两栏用 `(available - item_spacing.x)/2`，不叠加 `add_space` |
 | 刷新图标 | 可用 | 300° 圆弧 + 由终点切向算出的箭头两臂（`icons::rotate`） |
 | 筛选面板位置 | 可用 | `filter_popup` 由库页面在 `library_toolbar` 下方绘制，工具栏与 `app.rs` 不再有 top 筛选面板；筛选按钮只在页面搜索框旁 |
 | 设置重置 | 可用 | 设置页表头「恢复默认值」：`Config::default()` 覆盖全部参数，保留仍存在的组件路径；失效路径丢弃后走 `adopt_downloaded` |
@@ -143,16 +143,17 @@ clipsieve init-config [PATH]          # 写默认配置
 | 三类审查分级与降误报 | 可用 | v0.3.2：整段重复要求片段侧与源侧覆盖率都 ≥95% 且时长比 ≥95%（音频与 AI 共用 classify_overlap；修复 AI 把 10 分钟子片段当整段的旧 bug）；不满足整段、短片明显更短且有包含证据 → SubClip（GUI 再按覆盖率分完全/不完全）；其余已确认重叠/弱画面一致 → Similar。画面重复需 usable ≥3 且 share ≥ max(min_matching_samples, duplicate_min_matching_samples=0.8)，默认 5 张至少 4 张；3/5 只报 Similar、2/5 不报。dedup 按关系强度合并，弱 Similar 不得抬高已确认重复的证据分或算法标记。可视判定规范化 a<b。相似组不算可回收空间且无批量删除。settings_key 升至 clipsieve-settings-v4（含视觉匹配阈值、similar_min_share、similar_min_secs） |
 | 暂停语义 | 可用 | worker 循环开头检查 `PauseToken`，暂停立即生效，不再等有界通道填满 |
 | 暂停计时与 ETA | 可用 | v0.3.4：`TaskState::pause()` 记录暂停起点，`elapsed()` 扣除已完成暂停和当前暂停，耗时不再增长；`eta()` 在暂停时返回 None，任务卡标题显示「扫描/比对 已暂停」，状态行显示「已暂停 · 继续后重新估算」而不是跳动倒计时；`resume()` 累计暂停时长，恢复后 ETA 不把暂停时间算进去。AppAction::Pause/Resume 必须调用这两个方法，不能只改 bool |
-| 扫描目录移除按钮与列对齐 | 可用 | v0.3.4/v0.3.6：扫描根目录与排除目录共用 `directory_row`：左侧路径在固定宽度列中显示，过长用 `Label::truncate()` 省略；右侧预留固定 112 px 操作列（窄窗按可用宽度收缩，最小84px），红底「移除」/琥珀色「取消排除」按钮在同一列左对齐，不再因路径长度不同而左右错位；悬停说明移除根目录不会删除磁盘文件。回归测试用无头 egui 采集 DANGER/WARN 实心按钮矩形，断言两个根目录与三个长短不一排除项的按钮 left 坐标相同 |
+| 扫描目录移除按钮与列对齐 | 可用 | v0.3.4/v0.3.6/v0.3.7：扫描根目录与排除目录共用 `directory_row`：左侧路径在固定宽度列中显示，过长用 `Label::truncate()` 省略；右侧预留固定 124 px 操作列（窄窗按可用宽度收缩，最小84px），红底「移除」/琥珀色「取消排除」圆角按钮在同一列左对齐，行高34px，不再因路径长度不同而左右错位；悬停说明移除根目录不会删除磁盘文件。回归测试用无头 egui 采集 DANGER/WARN 实心按钮矩形，断言两个根目录与三个长短不一排除项的按钮 left 坐标相同 |
+| 统一界面风格（v0.3.7） | 可用 | 参考浅色看板风格统一全部页面：`theme::Palette` 新增 `backdrop`（浅蓝灰 #F2F6FC），中央画布与工具栏/状态栏/导航外底用 backdrop，卡片/导航卡用白色 `surface`/`canvas`；`RADIUS=14`、`RADIUS_SMALL=10`、`CARD_PADDING=16`、`NAV_WIDTH=232`；`theme::ACCENT_SOFT=#E4EFFF` 用于页面标题和空状态图标底块；`theme::card_shadow` 为卡片/导航提供柔和阴影。`components::card`、分组卡、片段比较卡统一白底圆角+阴影；`page_header_with` 输出 48px 柔蓝圆角图标块 + PageTitle 28px 标题 + 下方弱化副标题，图标按标题映射 Tasks→Scan/Layers/Copy/Scissors/History/Settings；`labeled_button` 最小高度34px、圆角RADIUS_SMALL、主按钮实心强调色、次按钮浅色底、禁用灰文字；`badge` 为全圆角胶囊；`progress_bar` 高10px。`app` 面板顺序：底部状态栏→左侧全高导航→工具栏（只在右侧内容区上方，backdrop 底）→详情栏→中央 backdrop；`shell::nav` 是内嵌12px边距的白色悬浮圆角卡片：顶部解码缓存品牌图标+ClipSieve，条目为42px圆角胶囊，激活项 `selected` 浅蓝底+accent文字/图标+右侧accent数量徽标，未激活项浅色徽标；Clips与History之间有分隔线，底部显示 `ClipSieve v<pkg version>`（移除旧侧栏扫描目录列表，目录只在扫描任务页展示）。扫描任务页：标题副标题改用「选择要扫描的目录，开始查找重复或相似的视频」；扫描目录卡片头部 FolderSolid+标题，右上角主按钮「开始扫描」，底部保留添加/排除/开始比对/AI开关；运行卡 Pulse+标题与中性圆角暂停/停止；指标条为大号22px数值+小标签+36px竖分隔线（扫描显示总计视频/已扫描/已发现/缓存复用/线程/失败/耗时）；上次扫描/上次比对用 Stats 图标+同一指标条。其他页面复用页头/卡片/按钮自动统一。测试：theme背板/阴影、nav品牌胶囊徽标、所有页面48px标题图标块、任务页目标标签、既有形状测试兼容阴影Shape::Vec嵌套。 |
 | 工具栏内容 | 可用 | 工具栏只放别处没有的：运行状态/文件计数、数据目录（点击打开）、快捷键表、刷新/导出/设置 |
 | 文字不可选中 | 可用 | `style.interaction.selectable_labels = false`；否则从文件名开始的拖动只会选中标签而不是整行 |
 | 停止按钮 | 可用 | 扫描/比对跑在独立线程（`spawn_job`），命令循环始终在 `recv_timeout`，`Cancel`/`SetPaused` 立即生效；停止走 `ScanCancelled`/`CompareCancelled` 提示而非错误条 |
 | 启动提升权限 | 可用 | `cs-elevate` 用 runas 重启自身（`CS_ELEVATE_CHECK=1` 可静默自检）；不放 manifest 是因为 manifest 覆盖全部 target，测试二进制会被 UAC 挡住（os error 740）|
-| CJK 标签字号 | 可用 | 导航 14 px、按钮 13.5 px；13 px 下无 hinting 的雅黑会把「历」内部细笔画并进相邻像素 |
+| CJK 标签字号 | 可用 | v0.3.7：导航 15 px、按钮 13.5 px；13 px 下无 hinting 的雅黑会把「历」内部细笔画并进相邻像素 |
 | 应用图标 | 可用 | v0.3.1：`crates/cs-gui/assets/clipsieve-source.png`（透明 PNG）经 `scripts/make_icon.py` 裁掉透明边并居中，生成 512×512 `clipsieve.png` 与 16/20/24/32/40/48/64/128/256 多尺寸 `clipsieve.ico`；`build.rs`（winresource）嵌入 exe 资源，`main.rs` 用 PNG 设置窗口/任务栏/Alt+Tab 图标 |
 | 发布包 | 可用 | `scripts/package.sh` → `EXE/ClipSieve-<version>.zip`（单个 exe + 使用说明，不内置 ffmpeg/模型） |
 
-## 8. 十八个必踩的坑（都已修，别改回去）
+## 8. 十九个必踩的坑（都已修，别改回去）
 
 1. **PDQ 质量分必须是标准差，不是梯度。**
    32×32 是面积加权降采样，邻域差极小，梯度度量会把所有真实帧判为低质（<50），
@@ -238,6 +239,9 @@ clipsieve init-config [PATH]          # 写默认配置
 
 18. **可信度不是改个标签，也不能把不可用通道算 0 分。**
     旧的「重复程度」只是各通道原始相似分的均值，没有纳入时长一致和双侧覆盖，也不是重复概率。现在 `Credibility` 必须保留五项依据：时长 15% + 覆盖 25% + 音频 25% + 画面 20% + AI 15%；音频原始位一致率要按 50% 随机基线归一；缺失/无证据的通道 `strength_pct=None`、贡献 0 并重新归一化有效权重，不能当 0 分拉低；贡献分之和必须等于加权得分。支持通道只数 AUDIO、画面≥80%、AI：2 个 +3、3 个 +5；单通道最高 95%，防止只有音频时虚报 100%。每组可展开计算过程，改权重/阈值时必须同步更新分母、贡献分、加成、封顶与测试；Similar 页继续用 degree，不能把相似当成重复概率。
+
+19. **页面背景和卡片不能用同一个颜色，侧栏保持全高悬浮卡片。**
+    v0.3.7 起浅色主题 `backdrop`(#F2F6FC) 只用于中央页底/工具栏/状态栏/导航外侧，卡片必须填白色 `canvas`/`surface`，否则白卡与浅蓝背景的层次消失、又变回旧版一整片纯白。`Frame::shadow` 后卡片边框/阴影会作为嵌套 `Shape::Vec` 发出，无头测试检查卡片矩形要递归进 Vec；只看顶层会误把标签页的小边框当成卡片。导航条不要加回顶部工具栏或旧左侧目录列表；品牌纹理通过 `ctx.data` 缓存，测试必须清空 `textures_delta`。高对比目录按钮仍用原色（红/琥珀），不要为了配色改成低对比灰色；按钮必须保持文字、真实可点、同列对齐。改主题令牌要同时检查深色主题、可读字号下限（导航≥14、按钮13.5、标题28）和上述样式回归测试。
 
 ## 8.5 AI 通道的四个必知约束
 

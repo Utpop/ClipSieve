@@ -8,16 +8,18 @@
 use egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Theme, Visuals};
 
 /// Fluent blue, the single accent of the application.
-pub const ACCENT: Color32 = Color32::from_rgb(0x0F, 0x6C, 0xBD);
+pub const ACCENT: Color32 = Color32::from_rgb(0x17, 0x6F, 0xE8);
 /// Accent used for hover and selection in the dark theme, where the light one is
 /// too dark against the surface.
-pub const ACCENT_DARK: Color32 = Color32::from_rgb(0x4C, 0xC2, 0xFF);
+pub const ACCENT_DARK: Color32 = Color32::from_rgb(0x6B, 0xB8, 0xFF);
+/// Soft blue tint used behind header glyphs and empty-state icons in the light theme.
+pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0xE4, 0xEF, 0xFF);
 /// Red used for destructive actions and for the "failed" state.
 pub const DANGER: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
 /// Amber used for warnings and for paused runs.
 pub const WARN: Color32 = Color32::from_rgb(0x9D, 0x5D, 0x00);
 /// Green used for a completed run.
-pub const SUCCESS: Color32 = Color32::from_rgb(0x0F, 0x7B, 0x0F);
+pub const SUCCESS: Color32 = Color32::from_rgb(0x0E, 0x80, 0x54);
 
 /// Role colours of the three roles a file can have inside a group.
 pub const ROLE_SOURCE: Color32 = Color32::from_rgb(0x0F, 0x6C, 0xBD);
@@ -27,7 +29,7 @@ pub const ROLE_COPY: Color32 = Color32::from_rgb(0x77, 0x6E, 0x00);
 pub const ROLE_CLIP: Color32 = Color32::from_rgb(0x87, 0x4E, 0x00);
 
 /// Height of the top toolbar.
-pub const TOOLBAR_HEIGHT: f32 = 44.0;
+pub const TOOLBAR_HEIGHT: f32 = 48.0;
 /// Height of the bottom status bar.
 pub const STATUS_HEIGHT: f32 = 26.0;
 /// Default width of the navigation rail.
@@ -35,7 +37,7 @@ pub const STATUS_HEIGHT: f32 = 26.0;
 /// Sized for the longest page label plus its count, not for the folder list at the
 /// bottom: the rail is chrome, and every pixel it takes is a pixel the library cannot
 /// use.
-pub const NAV_WIDTH: f32 = 176.0;
+pub const NAV_WIDTH: f32 = 232.0;
 /// Default width of the detail panel.
 pub const DETAIL_WIDTH: f32 = 300.0;
 /// Height of one row of the file list.
@@ -59,16 +61,16 @@ pub const DETAIL_MAX_WIDTH: f32 = 520.0;
 /// Height of one group header row.
 pub const GROUP_HEADER_HEIGHT: f32 = 34.0;
 /// Radius of panels and cards.
-pub const RADIUS: u8 = 6;
+pub const RADIUS: u8 = 14;
 /// Radius of buttons and inputs, slightly tighter than a card.
-pub const RADIUS_SMALL: u8 = 4;
+pub const RADIUS_SMALL: u8 = 10;
 /// Padding inside a card.
-pub const CARD_PADDING: f32 = 12.0;
+pub const CARD_PADDING: f32 = 16.0;
 /// Horizontal padding of every pane: toolbar, status bar, detail panel and central area.
 ///
 /// One constant for all of them, because two panes with 10 and 12 px respectably make
 /// the page's content edge and the detail panel's content edge visibly disagree.
-pub const PANE_PAD_X: i8 = 12;
+pub const PANE_PAD_X: i8 = 18;
 
 /// Palette of one theme.
 #[derive(Clone, Copy, Debug)]
@@ -79,8 +81,11 @@ pub struct Palette {
     pub surface: Color32,
     /// Slightly raised surface: cards, headers, the navigation rail.
     pub surface_raised: Color32,
-    /// Background of the central content area.
+    /// Background of the central content area. Cards and popup surfaces are white
+    /// in the light theme, so the page itself sits on a soft blue-grey backdrop.
     pub canvas: Color32,
+    /// Window backdrop behind the floating navigation card and the content cards.
+    pub backdrop: Color32,
     /// Low contrast divider lines.
     pub border: Color32,
     /// Primary text.
@@ -101,15 +106,16 @@ impl Palette {
     pub const fn light() -> Self {
         Self {
             dark: false,
-            surface: Color32::from_rgb(0xFA, 0xFA, 0xFA),
-            surface_raised: Color32::from_rgb(0xF3, 0xF3, 0xF3),
+            surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            surface_raised: Color32::from_rgb(0xF2, 0xF5, 0xFA),
             canvas: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            border: Color32::from_rgb(0xE1, 0xE1, 0xE1),
-            text: Color32::from_rgb(0x1B, 0x1B, 0x1B),
-            text_weak: Color32::from_rgb(0x6B, 0x6B, 0x6B),
+            backdrop: Color32::from_rgb(0xF2, 0xF6, 0xFC),
+            border: Color32::from_rgb(0xDC, 0xE6, 0xF2),
+            text: Color32::from_rgb(0x17, 0x20, 0x33),
+            text_weak: Color32::from_rgb(0x68, 0x77, 0x8E),
             accent: ACCENT,
-            hover: Color32::from_rgb(0xEE, 0xF3, 0xF9),
-            selected: Color32::from_rgb(0xDD, 0xEB, 0xF7),
+            hover: Color32::from_rgb(0xED, 0xF4, 0xFF),
+            selected: Color32::from_rgb(0xDB, 0xE9, 0xFF),
         }
     }
 
@@ -118,15 +124,16 @@ impl Palette {
     pub const fn dark() -> Self {
         Self {
             dark: true,
-            surface: Color32::from_rgb(0x20, 0x20, 0x20),
-            surface_raised: Color32::from_rgb(0x2B, 0x2B, 0x2B),
-            canvas: Color32::from_rgb(0x1A, 0x1A, 0x1A),
-            border: Color32::from_rgb(0x3A, 0x3A, 0x3A),
-            text: Color32::from_rgb(0xF2, 0xF2, 0xF2),
-            text_weak: Color32::from_rgb(0xA8, 0xA8, 0xA8),
+            surface: Color32::from_rgb(0x17, 0x1E, 0x2B),
+            surface_raised: Color32::from_rgb(0x21, 0x2B, 0x3B),
+            canvas: Color32::from_rgb(0x1B, 0x24, 0x33),
+            backdrop: Color32::from_rgb(0x10, 0x15, 0x1F),
+            border: Color32::from_rgb(0x2E, 0x3B, 0x4F),
+            text: Color32::from_rgb(0xF1, 0xF5, 0xFB),
+            text_weak: Color32::from_rgb(0x9D, 0xAC, 0xC2),
             accent: ACCENT_DARK,
-            hover: Color32::from_rgb(0x33, 0x37, 0x3B),
-            selected: Color32::from_rgb(0x2D, 0x40, 0x51),
+            hover: Color32::from_rgb(0x24, 0x32, 0x47),
+            selected: Color32::from_rgb(0x23, 0x3C, 0x60),
         }
     }
 
@@ -227,11 +234,11 @@ pub fn install_style(ctx: &egui::Context) {
         ctx.style_mut_of(theme, |style| {
             style.text_styles = type_scale();
             style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-            style.spacing.button_padding = egui::vec2(10.0, 4.0);
+            style.spacing.button_padding = egui::vec2(14.0, 6.0);
             style.spacing.menu_margin = egui::Margin::same(6);
             style.spacing.window_margin = egui::Margin::same(8);
             style.spacing.indent = 16.0;
-            style.spacing.interact_size = egui::vec2(40.0, 24.0);
+            style.spacing.interact_size = egui::vec2(44.0, 30.0);
             style.spacing.icon_width = 14.0;
             style.spacing.icon_width_inner = 8.0;
             style.spacing.icon_spacing = 6.0;
@@ -249,22 +256,42 @@ pub fn install_style(ctx: &egui::Context) {
     }
 }
 
+/// Soft elevation shared by cards, the navigation panel and popups.
+#[must_use]
+pub fn card_shadow(palette: &Palette) -> egui::epaint::Shadow {
+    if palette.dark {
+        egui::epaint::Shadow {
+            offset: [0, 4],
+            blur: 14,
+            spread: 0,
+            color: Color32::from_black_alpha(72),
+        }
+    } else {
+        egui::epaint::Shadow {
+            offset: [0, 4],
+            blur: 16,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0x35, 0x57, 0x8A, 24),
+        }
+    }
+}
+
 /// The type scale, from a caption to a page title.
 #[must_use]
 pub fn type_scale() -> std::collections::BTreeMap<TextStyle, FontId> {
     let mut styles = std::collections::BTreeMap::new();
     styles.insert(
         TextStyle::Small,
-        FontId::new(11.0, FontFamily::Proportional),
+        FontId::new(11.5, FontFamily::Proportional),
     );
-    styles.insert(TextStyle::Body, FontId::new(13.0, FontFamily::Proportional));
+    styles.insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
     styles.insert(
         TextStyle::Button,
-        FontId::new(13.0, FontFamily::Proportional),
+        FontId::new(13.5, FontFamily::Proportional),
     );
     styles.insert(
         TextStyle::Heading,
-        FontId::new(16.0, FontFamily::Proportional),
+        FontId::new(19.0, FontFamily::Proportional),
     );
     styles.insert(
         TextStyle::Monospace,
@@ -272,15 +299,15 @@ pub fn type_scale() -> std::collections::BTreeMap<TextStyle, FontId> {
     );
     styles.insert(
         TextStyle::Name("PageTitle".into()),
-        FontId::new(20.0, FontFamily::Proportional),
+        FontId::new(28.0, FontFamily::Proportional),
     );
     styles.insert(
         TextStyle::Name("SectionTitle".into()),
-        FontId::new(13.5, FontFamily::Proportional),
+        FontId::new(15.5, FontFamily::Proportional),
     );
     styles.insert(
         TextStyle::Name("Caption".into()),
-        FontId::new(11.0, FontFamily::Proportional),
+        FontId::new(12.0, FontFamily::Proportional),
     );
     styles
 }
@@ -321,7 +348,7 @@ pub fn visuals_of(palette: &Palette) -> Visuals {
 
     let radius = CornerRadius::same(RADIUS_SMALL);
     visuals.widgets.noninteractive.bg_fill = palette.surface;
-    visuals.widgets.noninteractive.weak_bg_fill = palette.surface;
+    visuals.widgets.noninteractive.weak_bg_fill = palette.surface_raised;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.border);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.text);
     visuals.widgets.noninteractive.corner_radius = radius;
@@ -334,7 +361,7 @@ pub fn visuals_of(palette: &Palette) -> Visuals {
 
     visuals.widgets.hovered.bg_fill = palette.hover;
     visuals.widgets.hovered.weak_bg_fill = palette.hover;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.border);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.accent);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, palette.text);
     visuals.widgets.hovered.corner_radius = radius;
 
@@ -370,6 +397,22 @@ mod tests {
         assert_ne!(light.text, dark.text);
         assert!(light.selected != light.canvas, "selection must be visible");
         assert!(dark.selected != dark.canvas, "selection must be visible");
+        assert_ne!(
+            light.backdrop, light.canvas,
+            "cards must stand out from the page backdrop"
+        );
+        assert_ne!(
+            dark.backdrop, dark.canvas,
+            "dark cards must stand out from the backdrop"
+        );
+        assert!(
+            card_shadow(&light).color.a() > 0,
+            "cards need a soft elevation"
+        );
+        assert!(
+            card_shadow(&dark).color.a() > 0,
+            "dark cards need a soft elevation"
+        );
     }
 
     #[test]
