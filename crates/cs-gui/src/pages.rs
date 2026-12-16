@@ -35,6 +35,65 @@ pub fn show(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette:
     }
 }
 
+/// Width reserved for the action button column on scan-directory rows.
+const DIRECTORY_ACTION_WIDTH: f32 = 112.0;
+/// Height of one scan-directory row.
+const DIRECTORY_ROW_HEIGHT: f32 = 28.0;
+
+/// One directory row shared by scan roots and excluded folders.
+///
+/// The path occupies a fixed-width left column (truncated with an ellipsis when
+/// long) and the action button starts in a fixed-width column to its right. Every
+/// root and exclude row uses the same columns, so all buttons line up vertically
+/// even though their paths and labels have different lengths.
+fn directory_row(
+    ui: &mut Ui,
+    palette: &Palette,
+    path: &str,
+    action_label: &str,
+    action_icon: Icon,
+    action_tint: egui::Color32,
+    action_hover: &str,
+) -> bool {
+    let spacing = ui.spacing().item_spacing.x;
+    let row_width = ui.available_width();
+    let action_width = DIRECTORY_ACTION_WIDTH.min((row_width * 0.45).max(84.0));
+    let path_width = (row_width - action_width - spacing).max(60.0);
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            vec2(path_width, DIRECTORY_ROW_HEIGHT),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_width(path_width);
+                ui.set_max_width(path_width);
+                icons::show(ui, 14.0, Icon::Folder, palette.text_weak);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(path)
+                            .text_style(egui::TextStyle::Body)
+                            .color(palette.text),
+                    )
+                    .truncate(),
+                );
+            },
+        );
+        ui.allocate_ui_with_layout(
+            vec2(action_width, DIRECTORY_ROW_HEIGHT),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                if icons::labeled_button(ui, action_icon, action_label, action_tint, true, true)
+                    .on_hover_text(action_hover)
+                    .clicked()
+                {
+                    clicked = true;
+                }
+            },
+        );
+    });
+    clicked
+}
+
 /// The scan task page: roots, progress and counters.
 fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &Palette) {
     page_header(
@@ -60,23 +119,18 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
         } else {
             let mut remove: Option<usize> = None;
             for (index, root) in state.roots.iter().enumerate() {
-                // The action sits beside the path instead of as a faint x at the far
-                // right edge of the window: a filled, labelled button is impossible
-                // to miss, and horizontal_wrapped keeps it visible for long paths.
-                ui.horizontal_wrapped(|ui| {
-                    icons::show(ui, 14.0, Icon::Folder, palette.text_weak);
-                    ui.label(
-                        RichText::new(root.display().to_string())
-                            .text_style(egui::TextStyle::Body)
-                            .color(palette.text),
-                    );
-                    if icons::labeled_button(ui, Icon::Trash, "移除", theme::DANGER, true, true)
-                        .on_hover_text("从扫描目录中移除（不会删除磁盘文件）")
-                        .clicked()
-                    {
-                        remove = Some(index);
-                    }
-                });
+                let path = root.display().to_string();
+                if directory_row(
+                    ui,
+                    palette,
+                    &path,
+                    "移除",
+                    Icon::Trash,
+                    theme::DANGER,
+                    "从扫描目录中移除（不会删除磁盘文件）",
+                ) {
+                    remove = Some(index);
+                }
             }
             if let Some(index) = remove {
                 state.roots.remove(index);
@@ -92,20 +146,18 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
         } else {
             let mut remove: Option<usize> = None;
             for (index, dir) in state.excludes.iter().enumerate() {
-                ui.horizontal_wrapped(|ui| {
-                    icons::show(ui, 14.0, Icon::Folder, palette.text_weak);
-                    ui.label(
-                        RichText::new(dir.display().to_string())
-                            .text_style(egui::TextStyle::Body)
-                            .color(palette.text),
-                    );
-                    if icons::labeled_button(ui, Icon::Close, "取消排除", theme::WARN, true, true)
-                        .on_hover_text("取消排除，让该目录重新纳入扫描范围")
-                        .clicked()
-                    {
-                        remove = Some(index);
-                    }
-                });
+                let path = dir.display().to_string();
+                if directory_row(
+                    ui,
+                    palette,
+                    &path,
+                    "取消排除",
+                    Icon::Close,
+                    theme::WARN,
+                    "取消排除，让该目录重新纳入扫描范围",
+                ) {
+                    remove = Some(index);
+                }
             }
             if let Some(index) = remove {
                 state.excludes.remove(index);
@@ -2521,6 +2573,58 @@ mod tests {
         }
         assert!(danger >= 1, "移除 must be drawn as a filled danger button");
         assert!(warn >= 1, "取消排除 must be drawn as a filled warn button");
+    }
+
+    #[test]
+    fn directory_action_buttons_share_one_column_regardless_of_path_length() {
+        let mut state = sample_state();
+        state.roots = vec![
+            PathBuf::from(r"D:\Videos"),
+            PathBuf::from(r"D:\Videos\another-root-with-a-much-longer-name"),
+        ];
+        state.excludes = vec![
+            PathBuf::from(r"D:\Videos\BANGUMI"),
+            PathBuf::from(r"D:\Videos\AV"),
+            PathBuf::from(r"D:\Videos\a-much-longer-excluded-directory-name\nested"),
+        ];
+        state.page = Page::Tasks;
+        let ctx = egui::Context::default();
+        crate::theme::install_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let engine = crate::engine::Engine::start(Config::default());
+        let palette = Palette::light();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(900.0);
+            let mut ctx_action = UiContext {
+                ctx: &ctx,
+                engine: &engine,
+                action: AppAction::None,
+            };
+            show(ui, &mut ctx_action, &mut state, &palette);
+        });
+        output.textures_delta.clear();
+        let mut remove_lefts: Vec<f32> = Vec::new();
+        let mut exclude_lefts: Vec<f32> = Vec::new();
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Rect(rect) = &clipped.shape {
+                if rect.rect.width() > 40.0 {
+                    if rect.fill == theme::DANGER {
+                        remove_lefts.push(rect.rect.left());
+                    } else if rect.fill == theme::WARN {
+                        exclude_lefts.push(rect.rect.left());
+                    }
+                }
+            }
+        }
+        assert_eq!(remove_lefts.len(), 2, "one 移除 button per root");
+        assert_eq!(exclude_lefts.len(), 3, "one 取消排除 button per exclude");
+        let reference = remove_lefts[0];
+        for x in remove_lefts.iter().chain(exclude_lefts.iter()) {
+            assert!(
+                (x - reference).abs() < 0.5,
+                "all directory actions must start in the same column: 移除 at {remove_lefts:?}, 取消排除 at {exclude_lefts:?}"
+            );
+        }
     }
 
     #[test]
