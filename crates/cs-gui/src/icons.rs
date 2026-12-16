@@ -64,6 +64,8 @@ pub enum Icon {
     Stats,
     /// Solid folder silhouette used for card headings.
     FolderSolid,
+    /// Outlined circle with a question mark, used by help hints.
+    HelpCircle,
 }
 
 /// Rotates a 2D vector by `(cos, sin)`.
@@ -342,6 +344,16 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 color,
             );
         }
+        Icon::HelpCircle => {
+            circle(p(0.50, 0.50), 0.38);
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "?",
+                FontId::new((s * 0.66).max(8.0), egui::FontFamily::Proportional),
+                color,
+            );
+        }
     }
 }
 
@@ -382,6 +394,63 @@ pub fn button(ui: &mut Ui, icon: Icon, size: f32, tint: Color32) -> Response {
     response
 }
 
+/// Neutral filled action used for the right-hand folder buttons in the reference
+/// layout: a quiet blue-grey surface, soft border, dark muted text and a generous
+/// rounded hit area. Unlike [labeled_button] it stays neutral in every state.
+pub fn soft_button(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> Response {
+    let font = FontId::new(13.5, egui::FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER);
+    let icon_side = 17.0;
+    let padding = egui::vec2(22.0, 9.0);
+    let size = Vec2::new(
+        galley.size().x + icon_side + 8.0 + padding.x * 2.0,
+        (galley.size().y + padding.y * 2.0).max(42.0),
+    );
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let palette = crate::theme::Palette::of(if ui.visuals().dark_mode {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    });
+    let (bg, border, fg) = if !enabled {
+        (palette.surface_raised, palette.border, palette.text_weak)
+    } else if response.hovered() {
+        (palette.hover, palette.accent, palette.accent)
+    } else {
+        (palette.surface_raised, palette.border, palette.text_weak)
+    };
+    let radius = egui::CornerRadius::same(crate::theme::RADIUS_SMALL);
+    ui.painter().rect_filled(rect, radius, bg);
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.left() + padding.x + icon_side * 0.5, rect.center().y),
+        Vec2::splat(icon_side),
+    );
+    paint(ui.painter(), icon_rect, icon, fg);
+    let ink = ink_bounds(&galley);
+    ui.painter().galley(
+        pos2(
+            icon_rect.right() + 8.0 - ink.left(),
+            rect.center().y - ink.center().y,
+        ),
+        galley,
+        fg,
+    );
+    response
+}
+
 /// Bounding box of the glyphs that will actually be painted inside a laid out text.
 ///
 /// A galley's size is its line box: ascent, descent and any leading. Centring on that
@@ -419,7 +488,9 @@ pub fn labeled_button(
     // 13.5 rather than 13: the label is rasterised by Microsoft YaHei without hinting,
     // and at 13 px a dense Chinese character (历, 描) loses its thin inner strokes. The
     // half point brings them back without changing any layout metric that matters.
-    let font = crate::theme::bold_font(13.8);
+    // Small labels stay in the regular proportional face: the bold CJK face at
+    // button sizes rasterizes with visible jagged stems in egui's grayscale atlas.
+    let font = FontId::new(13.5, egui::FontFamily::Proportional);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER);
@@ -427,7 +498,7 @@ pub fn labeled_button(
     let (padding, min_height) = if emphasised {
         (egui::vec2(24.0, 10.0), 40.0)
     } else {
-        (egui::vec2(14.0, 8.0), 36.0)
+        (egui::vec2(14.0, 9.0), 38.0)
     };
     let size = Vec2::new(
         galley.size().x + icon_side + 8.0 + padding.x * 2.0,

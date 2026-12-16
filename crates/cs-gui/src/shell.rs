@@ -274,12 +274,12 @@ fn nav_item(
         egui::pos2(rect.left() + 44.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         page.label(),
-        crate::theme::bold_font(NAV_LABEL_SIZE),
+        egui::FontId::new(NAV_LABEL_SIZE, egui::FontFamily::Proportional),
         if active { palette.accent } else { palette.text },
     );
     if let Some(count) = count {
         let text = count.to_string();
-        let font = crate::theme::bold_font(12.0);
+        let font = egui::FontId::new(12.0, egui::FontFamily::Proportional);
         let galley = ui
             .painter()
             .layout_no_wrap(text.clone(), font.clone(), Color32::PLACEHOLDER);

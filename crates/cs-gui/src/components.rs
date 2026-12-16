@@ -237,7 +237,7 @@ pub fn page_header_with(
 pub fn section_title(ui: &mut Ui, palette: &Palette, text: &str) {
     ui.label(
         RichText::new(text)
-            .font(theme::bold_font(15.5))
+            .font(theme::bold_font(16.0))
             .color(palette.text),
     );
 }
