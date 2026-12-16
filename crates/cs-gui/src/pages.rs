@@ -39,6 +39,9 @@ pub fn show(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette:
 const DIRECTORY_ACTION_WIDTH: f32 = 140.0;
 /// Height of one scan-directory row.
 const DIRECTORY_ROW_HEIGHT: f32 = 44.0;
+/// Vertical breathing room between adjacent directory rows. Without this the 42px
+/// action buttons sit only 2px apart and read as one dense block.
+const DIRECTORY_ROW_GAP: f32 = 10.0;
 
 /// What the user did on one directory-tree row.
 #[derive(Default)]
@@ -299,10 +302,10 @@ fn tasks(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, palette: &P
             ui.allocate_exact_size(vec2(divider_width, 1.0), egui::Sense::hover());
         ui.painter().rect_filled(divider_rect, 0, palette.border);
         ui.add_space(8.0);
-        // Tree rows touch vertically (the 44 px row itself carries the height); the
-        // reference has no gaps between branches.
+        // Keep a clear vertical gap between rows so the right-hand buttons do not
+        // read as one dense stack.
         ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.spacing_mut().item_spacing.y = DIRECTORY_ROW_GAP;
             if state.roots.is_empty() {
                 caption(
                     ui,
@@ -3024,6 +3027,7 @@ mod tests {
         });
         output.textures_delta.clear();
         let mut exclude_rights: Vec<f32> = Vec::new();
+        let mut exclude_rects: Vec<egui::Rect> = Vec::new();
         let mut primary_right: Option<f32> = None;
         for clipped in &output.shapes {
             let mut stack = vec![&clipped.shape];
@@ -3036,6 +3040,7 @@ mod tests {
                             && rect.rect.width() > 90.0
                         {
                             exclude_rights.push(rect.rect.right());
+                            exclude_rects.push(rect.rect);
                         }
                         if rect.fill == palette.accent
                             && rect.rect.width() > 90.0
@@ -3052,6 +3057,19 @@ mod tests {
             exclude_rights.len(),
             3,
             "one soft cancel button per visible exclusion"
+        );
+        exclude_rects.sort_by(|left, right| left.top().total_cmp(&right.top()));
+        for pair in exclude_rects.windows(2) {
+            let gap = pair[1].top() - pair[0].bottom();
+            assert!(
+                gap >= DIRECTORY_ROW_GAP - 2.5,
+                "adjacent cancel buttons need visible breathing room, got {gap}px: {exclude_rects:?}"
+            );
+        }
+        let center_step = exclude_rects[1].center().y - exclude_rects[0].center().y;
+        assert!(
+            (center_step - (DIRECTORY_ROW_HEIGHT + DIRECTORY_ROW_GAP)).abs() < 0.6,
+            "row pitch must include the requested gap: step {center_step}"
         );
         let reference = exclude_rights[0];
         for right in &exclude_rights {
