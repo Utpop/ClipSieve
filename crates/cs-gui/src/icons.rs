@@ -66,6 +66,8 @@ pub enum Icon {
     FolderSolid,
     /// Outlined circle with a question mark, used by help hints.
     HelpCircle,
+    /// Pencil outline used to rename a group.
+    Edit,
 }
 
 /// Rotates a 2D vector by `(cos, sin)`.
@@ -353,6 +355,21 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 FontId::new((s * 0.66).max(8.0), egui::FontFamily::Proportional),
                 color,
             );
+        }
+        Icon::Edit => {
+            // Pencil outline tilted from bottom-left eraser tip to top-right body.
+            let pts = [
+                (0.18_f32, 0.82_f32),
+                (0.25, 0.59),
+                (0.68, 0.16),
+                (0.84, 0.32),
+                (0.41, 0.75),
+                (0.18, 0.82),
+            ];
+            for pair in pts.windows(2) {
+                line(p(pair[0].0, pair[0].1), p(pair[1].0, pair[1].1));
+            }
+            line(p(0.60, 0.24), p(0.76, 0.40));
         }
     }
 }

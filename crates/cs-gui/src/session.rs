@@ -56,6 +56,8 @@ pub struct Session {
     /// the session rather than in the database because it describes what this window
     /// did, not what the library contains.
     pub history: Vec<crate::state::HistoryEntry>,
+    /// User-assigned names for groups, keyed by stable sorted member ids.
+    pub group_names: std::collections::HashMap<String, String>,
 }
 
 impl Default for Session {
@@ -72,6 +74,7 @@ impl Default for Session {
             theme: ThemeChoice::System,
             detail_width: crate::theme::DETAIL_WIDTH,
             history: Vec::new(),
+            group_names: std::collections::HashMap::new(),
         }
     }
 }
@@ -130,6 +133,14 @@ impl Session {
     /// Clamps values that came from disk so a hand-edited file cannot break the
     /// layout.
     fn sanitize(&mut self) {
+        self.group_names.retain(|key, value| {
+            let clean: String = value.trim().chars().take(32).collect();
+            if clean.is_empty() {
+                return false;
+            }
+            *value = clean;
+            !key.is_empty()
+        });
         self.version = FORMAT_VERSION;
         if !self.detail_width.is_finite() {
             self.detail_width = crate::theme::DETAIL_WIDTH;
@@ -271,6 +282,9 @@ mod tests {
         session.clip_tab = crate::model::ClipTab::Partial;
         session.theme = ThemeChoice::Dark;
         session.filter.query = "clip".into();
+        session
+            .group_names
+            .insert("1-3-9".into(), "家庭录像".into());
         session.history.push(crate::state::HistoryEntry {
             finished: std::time::SystemTime::UNIX_EPOCH,
             kind: crate::state::TaskKind::Scan,
@@ -294,6 +308,11 @@ mod tests {
         assert_eq!(back.filter.query, "clip");
         assert_eq!(back.history.len(), 1, "the run history survives a restart");
         assert_eq!(back.history[0].scanned, 8);
+        assert_eq!(
+            back.group_names.get("1-3-9").map(String::as_str),
+            Some("家庭录像"),
+            "custom group names survive a restart"
+        );
     }
 
     #[test]

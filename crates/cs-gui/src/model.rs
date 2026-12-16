@@ -401,6 +401,21 @@ impl GroupView {
         self.display_kind == RelationKind::Similar
     }
 
+    /// Stable key for a user-assigned group name: the sorted member file ids.
+    /// It survives reloads and re-comparisons as long as the same files stay grouped.
+    #[must_use]
+    pub fn name_key(&self) -> String {
+        let mut ids: Vec<u64> = self.members.iter().map(|m| m.entry.id.0).collect();
+        ids.sort_unstable();
+        ids.iter().map(u64::to_string).collect::<Vec<_>>().join("-")
+    }
+
+    /// Default name shown before the user renames the group.
+    #[must_use]
+    pub fn default_name(&self) -> String {
+        format!("组{}", self.id)
+    }
+
     /// Highest evidence score inside the group.
     #[must_use]
     pub fn best_score(&self) -> f32 {

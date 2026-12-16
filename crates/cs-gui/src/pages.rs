@@ -21,7 +21,7 @@ use crate::model::{
     format_bytes, format_clock, format_percent, shorten_path, ClipTab, GroupView, Page, PairView,
     SortKey, ViewMode,
 };
-use crate::state::{AppState, TaskKind};
+use crate::state::{AppState, GroupRename, TaskKind};
 use crate::theme::{self, Palette, RADIUS};
 
 /// Draws the current page.
@@ -841,7 +841,17 @@ fn duplicate_review_message(kind: RelationKind, count: usize) -> String {
 /// value, the converted strength, the original weight and the contribution.
 fn credibility_process(ui: &mut Ui, palette: &Palette, group: &GroupView) {
     ui.add_space(6.0);
-    caption(ui, palette, "可信度计算过程（每个副本相对源文件）");
+    ui.label(
+        RichText::new("可信度是怎么算出来的")
+            .font(egui::FontId::new(13.5, egui::FontFamily::Proportional))
+            .color(palette.text)
+            .strong(),
+    );
+    caption(
+        ui,
+        palette,
+        "用大白话说：把能对上的证据按重要程度合在一起；没有的数据不算分，也不扣分。",
+    );
     let mut shown = false;
     for member in &group.members {
         if member.role == MemberRole::Source {
@@ -851,62 +861,125 @@ fn credibility_process(ui: &mut Ui, palette: &Palette, group: &GroupView) {
             continue;
         };
         shown = true;
-        ui.add_space(4.0);
-        caption(
-            ui,
-            palette,
-            &format!("{} · 可信度 {:.1}%", member.entry.name(), cred.score_pct),
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!(
+                "{} · 可信度 {:.1}%",
+                member.entry.name(),
+                cred.score_pct
+            ))
+            .font(egui::FontId::new(13.5, egui::FontFamily::Proportional))
+            .color(palette.text)
+            .strong(),
         );
-        egui::Grid::new(format!("cred-{}-{}", group.id, member.entry.id.0))
-            .num_columns(4)
-            .spacing([10.0, 3.0])
-            .show(ui, |ui| {
-                caption(ui, palette, "依据");
-                caption(ui, palette, "实测与换算");
-                caption(ui, palette, "权重");
-                caption(ui, palette, "贡献分");
-                ui.end_row();
-                for item in &cred.items {
-                    caption(ui, palette, item.label);
-                    caption(ui, palette, &item.evidence);
-                    let weight = if item.strength_pct.is_some() {
-                        format!("{:.0}%", item.weight_pct)
+        for item in &cred.items {
+            let weight = item.weight_pct.round();
+            let sentence = match (item.label, item.strength_pct) {
+                ("时长一致", Some(strength)) => format!(
+                    "两个视频的时长一致度是 {strength:.1}%{}",
+                    if strength >= 99.0 {
+                        "，几乎一样长"
+                    } else if strength >= 95.0 {
+                        "，长度很接近"
                     } else {
-                        format!("{:.0}%（未计入）", item.weight_pct)
-                    };
-                    caption(ui, palette, &weight);
-                    let contribution = if item.strength_pct.is_some() {
-                        format!("+{:.1}", item.contribution_pct)
+                        "，长度有明显差别"
+                    }
+                ),
+                ("时长一致", None) => "缺少时长数据，这项不计分。".to_owned(),
+                ("双侧覆盖", Some(strength)) => format!(
+                    "两边对上的内容取更少的一边，覆盖了全片的 {strength:.1}%{}",
+                    if strength >= 95.0 {
+                        "，基本整段都对上了"
                     } else {
-                        "0".to_owned()
-                    };
-                    caption(ui, palette, &contribution);
-                    ui.end_row();
+                        "，还有一部分内容没对上"
+                    }
+                ),
+                ("双侧覆盖", None) => {
+                    "只做了画面抽样，没有整段时间对齐数据，这项不计分。".to_owned()
                 }
-            });
-        let mut formula = format!(
-            "加权得分 = 各有效项贡献之和 = {:.1} 分（有效权重合计 {:.0}%）",
-            cred.base_pct, cred.active_weight_pct
+                ("音频证据", Some(strength)) => {
+                    let raw = (50.0 + strength * 0.5).clamp(0.0, 100.0);
+                    format!(
+                        "声音对得很准：扣掉随机相似后，声音证据强度是 {strength:.1}%（原始音频按位一致率约 {raw:.1}%）"
+                    )
+                }
+                ("音频证据", None) => {
+                    "没有可用的声音对齐证据（例如没有音轨或没对上），这项不计分也不扣分。".to_owned()
+                }
+                ("画面证据", Some(strength)) if strength >= 80.0 => format!(
+                    "画面抽样一致度是 {strength:.1}%，抽样的画面基本都对得上"
+                ),
+                ("画面证据", Some(strength)) => format!(
+                    "画面只有 {strength:.1}% 的抽样一致，低于 80% 的重复门槛，只能当弱参考，不算独立支持证据"
+                ),
+                ("画面证据", None) => {
+                    "没有找到一致的抽样画面，这项不计分也不扣分。".to_owned()
+                }
+                ("AI 嵌入", Some(strength)) => format!(
+                    "AI 对关键画面的理解相似度是 {strength:.1}%，可以作为一条独立证据"
+                ),
+                ("AI 嵌入", None) => {
+                    "没有可用的 AI 画面嵌入数据，这项不计分也不扣分。".to_owned()
+                }
+                _ => item.evidence.clone(),
+            };
+            let contribution = item
+                .strength_pct
+                .map(|_| format!("；在基础分里约占 {:.1} 分", item.contribution_pct))
+                .unwrap_or_default();
+            caption(
+                ui,
+                palette,
+                &format!("• {sentence}。这项占重要程度 {weight:.0}%{contribution}。"),
+            );
+        }
+        let raw_total = cred.base_pct + cred.bonus_pct;
+        let mut summary = format!(
+            "把有数据的项目按重要程度合并（这些项目原本占 {}% 的重要程度），基础得分是 {:.1} 分。",
+            cred.active_weight_pct.round(),
+            cred.base_pct
         );
         if cred.bonus_pct > 0.0 {
-            formula.push_str(&format!(
-                "；{} 个独立通道印证，加成 +{:.0} 分",
+            summary.push_str(&format!(
+                "因为 {} 种独立证据互相印证，额外加 {:.0} 分。",
                 cred.support_channels, cred.bonus_pct
             ));
         } else {
-            formula.push_str("；支持通道不足 2 个，无印证加成");
+            summary.push_str("目前只有一种独立证据支持，所以不额外加分。");
         }
         if cred.was_capped() {
-            formula.push_str(&format!(
-                "；按当前通道数的上限 {:.0}% 封顶",
-                cred.ceiling_pct
+            summary.push_str(&format!(
+                "只有一种独立证据时可信度最高只算 {:.0}%；原本合计 {:.1} 分，封顶后是 {:.1}%。",
+                cred.ceiling_pct, raw_total, cred.score_pct
             ));
+        } else if raw_total > 100.0 {
+            summary.push_str(&format!(
+                "原本合计 {:.1} 分，超过 100 分按 100% 计，最后可信度是 {:.1}%。",
+                raw_total, cred.score_pct
+            ));
+        } else {
+            summary.push_str(&format!("最后得到可信度 {:.1}%。", cred.score_pct));
         }
-        formula.push_str(&format!("；最终可信度 {:.1}%", cred.score_pct));
-        caption(ui, palette, &formula);
+        caption(ui, palette, &summary);
     }
     if !shown {
         caption(ui, palette, "缺少直接配对数据，暂时无法展示计算过程。");
+    }
+}
+
+/// Applies a rename draft: trimmed, limited to 32 characters, empty or the default
+/// name clears the custom override so the group falls back to 组N.
+fn commit_group_rename(
+    names: &mut std::collections::HashMap<String, String>,
+    key: &str,
+    default_name: &str,
+    draft: &str,
+) {
+    let trimmed: String = draft.trim().chars().take(32).collect();
+    if trimmed.is_empty() || trimmed == default_name {
+        names.remove(key);
+    } else {
+        names.insert(key.to_owned(), trimmed);
     }
 }
 
@@ -951,6 +1024,15 @@ fn group_card(
             format_bytes(group.reclaimable_bytes)
         )
     };
+    let name_key = group.name_key();
+    let default_name = group.default_name();
+    let display_name = state
+        .group_names
+        .get(&name_key)
+        .cloned()
+        .unwrap_or_else(|| default_name.clone());
+    let mut rename = state.group_rename.take();
+    let mut names_changed = false;
 
     egui::Frame::new()
         .fill(palette.canvas)
@@ -976,14 +1058,83 @@ fn group_card(
                     kind_color(group.display_kind, palette),
                     true,
                 );
+                ui.add_space(2.0);
+                let editing_this = rename.as_ref().is_some_and(|edit| edit.key == name_key);
+                if editing_this {
+                    if let Some(edit) = rename.as_mut() {
+                        let field_id = ui.make_persistent_id(("group-rename", name_key.as_str()));
+                        let response = ui.add(
+                            egui::TextEdit::singleline(&mut edit.draft)
+                                .id(field_id)
+                                .desired_width(156.0)
+                                .font(theme::bold_font(15.0))
+                                .hint_text("输入组名")
+                                .margin(egui::Margin::symmetric(8, 4)),
+                        );
+                        if edit.needs_focus {
+                            response.request_focus();
+                            edit.needs_focus = false;
+                        }
+                        let escaped = ui.input(|input| input.key_pressed(egui::Key::Escape));
+                        if escaped {
+                            rename = None;
+                        } else if response.lost_focus()
+                            || ui.input(|input| {
+                                input.key_pressed(egui::Key::Enter) && response.has_focus()
+                            })
+                        {
+                            if let Some(done) = rename.take() {
+                                commit_group_rename(
+                                    &mut state.group_names,
+                                    &name_key,
+                                    &default_name,
+                                    &done.draft,
+                                );
+                                names_changed = true;
+                            }
+                        }
+                    }
+                } else {
+                    let name_button = egui::Button::new(
+                        RichText::new(&display_name)
+                            .font(theme::bold_font(15.0))
+                            .color(palette.text),
+                    )
+                    .frame(false);
+                    if ui
+                        .add(name_button)
+                        .on_hover_text("点击组名重命名（回车保存，Esc 取消）")
+                        .clicked()
+                    {
+                        rename = Some(GroupRename {
+                            key: name_key.clone(),
+                            draft: display_name.clone(),
+                            needs_focus: true,
+                        });
+                    }
+                    if icons::button(ui, Icon::Edit, 13.0, palette.text_weak)
+                        .on_hover_text("重命名分组")
+                        .clicked()
+                    {
+                        rename = Some(GroupRename {
+                            key: name_key.clone(),
+                            draft: display_name.clone(),
+                            needs_focus: true,
+                        });
+                    }
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     caption(ui, palette, &summary);
                 });
             });
-            header.response.on_hover_text("点击箭头展开或折叠视频列表");
+            header.response.on_hover_text("点击箭头展开或折叠卡片详情");
 
-            // The degree is always visible, collapsed or not: it is the first thing
-            // a reviewer needs, before any file name or technical score.
+            // A collapsed card keeps only its title row: chevron, relation badge and
+            // count/reclaimable summary. The credibility/similarity block, verdict,
+            // explanation toggle and members are all part of the expandable body.
+            if !expanded {
+                return;
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.label(
@@ -993,6 +1144,29 @@ fn group_card(
                         .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !similar_group {
+                        let open = state.credibility_open.contains(&group.id);
+                        let tint = if open {
+                            palette.accent
+                        } else {
+                            palette.text_weak
+                        };
+                        if icons::button(ui, Icon::Info, 18.0, tint)
+                            .on_hover_text(if open {
+                                "收起可信度计算过程"
+                            } else {
+                                "查看可信度计算过程"
+                            })
+                            .clicked()
+                        {
+                            if open {
+                                state.credibility_open.remove(&group.id);
+                            } else {
+                                state.credibility_open.insert(group.id);
+                            }
+                        }
+                        ui.add_space(1.0);
+                    }
                     ui.label(
                         RichText::new(format_percent(degree))
                             .font(egui::FontId::new(20.0, egui::FontFamily::Proportional))
@@ -1018,31 +1192,12 @@ fn group_card(
                         );
                     }
                 }
-                ui.add_space(6.0);
-                let open = state.credibility_open.contains(&group.id);
-                let toggle = if open {
-                    "收起可信度计算过程"
-                } else {
-                    "查看可信度计算过程"
-                };
-                if icons::labeled_button(ui, Icon::Info, toggle, palette.accent, false, true)
-                    .on_hover_text("展开时长、覆盖率、音频、画面和 AI 证据如何合成可信度")
-                    .clicked()
-                {
-                    if open {
-                        state.credibility_open.remove(&group.id);
-                    } else {
-                        state.credibility_open.insert(group.id);
-                    }
-                }
-                if open {
+                if state.credibility_open.contains(&group.id) {
+                    ui.add_space(6.0);
                     credibility_process(ui, palette, group);
                 }
             }
 
-            if !expanded {
-                return;
-            }
             ui.add_space(8.0);
             if view == ViewMode::Thumbnails {
                 let members = group.members.clone();
@@ -1202,6 +1357,10 @@ fn group_card(
                 });
             }
         });
+    state.group_rename = rename;
+    if names_changed {
+        ctx.action = AppAction::SaveSession;
+    }
 }
 
 /// The sub-clip page: a pair list plus a two track comparison.
@@ -2680,6 +2839,73 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_cards_keep_only_the_title_row() {
+        let mut state = sample_state();
+        state
+            .library
+            .groups
+            .get_mut(&1)
+            .expect("sample group")
+            .expanded = false;
+        // Even when the explanation was opened before collapsing, the whole body
+        // must disappear while collapsed and come back on expand.
+        state.credibility_open.insert(1);
+        let text = render_page(Page::Duplicates, &mut state);
+        for header in ["整段重复", "3 个视频 · 可释放"] {
+            assert!(
+                text.contains(header),
+                "collapsed header missing {header}: {text}"
+            );
+        }
+        assert!(
+            !text.lines().any(|line| line.trim() == "可信度"),
+            "collapsed card must not draw the credibility metric label: {text}"
+        );
+        for hidden in [
+            "77.1%",
+            "综合时长、画面和音频证据",
+            "查看可信度计算过程",
+            "收起可信度计算过程",
+            "可信度计算过程",
+            "source.mp4",
+            "删除全部副本",
+        ] {
+            assert!(
+                !text.contains(hidden),
+                "collapsed card must hide {hidden}: {text}"
+            );
+        }
+
+        let mut similar = similar_only_state();
+        similar
+            .library
+            .groups
+            .get_mut(&9)
+            .expect("similar group")
+            .expanded = false;
+        let text = render_page(Page::Similar, &mut similar);
+        assert!(
+            text.contains("相似"),
+            "collapsed similar header missing: {text}"
+        );
+        assert!(
+            text.contains("内容相似，未判定为重复"),
+            "collapsed similar header summary missing: {text}"
+        );
+        for hidden in [
+            "相似程度",
+            "只有部分内容对得上",
+            "逐个人工审查",
+            "similar-a.mp4",
+        ] {
+            assert!(
+                !text.contains(hidden),
+                "collapsed similar card must hide {hidden}: {text}"
+            );
+        }
+    }
+
+    #[test]
     fn duplicate_cards_lead_with_credibility_and_plain_verdict() {
         let mut state = sample_state();
         let text = render_page(Page::Duplicates, &mut state);
@@ -2709,9 +2935,10 @@ mod tests {
             "a weak member must be called out instead of hidden by the average: {text}"
         );
         assert!(
-            text.contains("查看可信度计算过程"),
-            "the calculation must be reachable from the card: {text}"
+            !text.contains("查看可信度计算过程"),
+            "the old text button is gone; the explanation toggle is icon-only: {text}"
         );
+        assert!(text.contains("组1"), "default group name missing: {text}");
         assert!(
             text.contains("3 个视频 · 可释放"),
             "member count and reclaimable size belong in the summary: {text}"
@@ -2726,47 +2953,105 @@ mod tests {
         );
         assert!(
             !text.contains("组 1"),
-            "group numeral should be gone: {text}"
+            "old numbered header wording should be gone: {text}"
         );
     }
 
     #[test]
-    fn credibility_panel_shows_every_dimension_weight_and_formula() {
+    fn credibility_panel_explains_the_score_in_plain_language() {
         let mut state = sample_state();
         state.credibility_open.insert(1);
         let text = render_page(Page::Duplicates, &mut state);
         assert!(
-            text.contains("收起可信度计算过程"),
-            "open toggle should offer collapse: {text}"
+            !text.contains("查看可信度计算过程") && !text.contains("收起可信度计算过程"),
+            "the toggle is icon-only; those captions only exist as hover tooltips: {text}"
         );
         for expected in [
-            "可信度计算过程（每个副本相对源文件）",
-            "时长一致",
-            "双侧覆盖",
-            "音频证据",
-            "画面证据",
-            "AI 嵌入",
-            "实测与换算",
-            "权重",
-            "贡献分",
-            "位一致率 95.0%",
-            "加权得分",
-            "有效权重合计",
-            "最终可信度 97.7%",
-            "最终可信度 56.5%",
+            "可信度是怎么算出来的",
+            "用大白话说",
+            "两个视频的时长一致度是 100.0%，几乎一样长",
+            "长度有明显差别",
+            "两边对上的内容取更少的一边",
+            "基本整段都对上了",
+            "声音对得很准：扣掉随机相似后，声音证据强度是 90.0%（原始音频按位一致率约 95.0%）",
+            "画面抽样一致度是 90.0%，抽样的画面基本都对得上",
+            "没有可用的 AI 画面嵌入数据，这项不计分也不扣分。",
+            "这项占重要程度 15%",
+            "因为 2 种独立证据互相印证，额外加 3 分。",
+            "最后得到可信度 97.7%。",
+            "最后得到可信度 56.5%。",
         ] {
             assert!(
                 text.contains(expected),
-                "breakdown missing {expected}: {text}"
+                "plain-language explanation missing {expected}: {text}"
             );
         }
+        for jargon in [
+            "实测与换算",
+            "贡献分",
+            "加权得分",
+            "有效权重合计",
+            "随机基线换算强度",
+        ] {
+            assert!(
+                !text.contains(jargon),
+                "technical jargon {jargon} should be replaced by plain language: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn group_names_default_to_numbered_and_accept_custom_rename() {
+        let mut state = sample_state();
+        let text = render_page(Page::Duplicates, &mut state);
         assert!(
-            text.contains("按 50% 随机基线换算强度"),
-            "audio normalization must be explained: {text}"
+            text.contains("组1"),
+            "default group name must be 组1: {text}"
         );
         assert!(
-            text.contains("2 个独立通道印证，加成 +3 分"),
-            "corroboration bonus must be explained: {text}"
+            text.contains("整段重复"),
+            "relation badge must stay beside the name: {text}"
+        );
+
+        let key = state
+            .library
+            .groups
+            .get(&1)
+            .expect("sample group")
+            .name_key();
+        let mut names = std::collections::HashMap::new();
+        commit_group_rename(&mut names, &key, "组1", "  家庭录像  ");
+        assert_eq!(names.get(&key).map(String::as_str), Some("家庭录像"));
+        let long = "很".repeat(40);
+        commit_group_rename(&mut names, &key, "组1", &long);
+        assert_eq!(names.get(&key).unwrap().chars().count(), 32);
+        commit_group_rename(&mut names, &key, "组1", "组1");
+        assert!(
+            !names.contains_key(&key),
+            "default name clears the custom override"
+        );
+        commit_group_rename(&mut names, &key, "组1", "自定义组名");
+        state.group_names.clone_from(&names);
+        let text = render_page(Page::Duplicates, &mut state);
+        assert!(
+            text.contains("自定义组名"),
+            "custom name missing from card: {text}"
+        );
+        assert!(
+            !text.contains("组1"),
+            "custom name must replace default: {text}"
+        );
+
+        // The inline editor shows the draft inside the header while renaming.
+        state.group_rename = Some(GroupRename {
+            key,
+            draft: "正在改的名字".into(),
+            needs_focus: false,
+        });
+        let text = render_page(Page::Duplicates, &mut state);
+        assert!(
+            text.contains("正在改的名字"),
+            "inline rename editor missing: {text}"
         );
     }
 

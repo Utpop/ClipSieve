@@ -329,6 +329,10 @@ pub struct AppState {
     pub pair_list: VirtualList,
     /// Duplicate groups whose credibility calculation is expanded.
     pub credibility_open: HashSet<u32>,
+    /// User-assigned group names keyed by the stable sorted-member key.
+    pub group_names: HashMap<String, String>,
+    /// Inline group rename currently open in the group card header.
+    pub group_rename: Option<GroupRename>,
     /// True while the first library load is outstanding.
     pub loading: bool,
     /// Whether ffmpeg and ffprobe were found, and which ones.
@@ -337,6 +341,17 @@ pub struct AppState {
     pub download: Option<DownloadState>,
     /// True once the tool check answered, so the page can say "checking" first.
     pub tools_checked: bool,
+}
+
+/// Inline rename state for one group card header.
+#[derive(Clone, Debug)]
+pub struct GroupRename {
+    /// Stable group key from [crate::model::GroupView::name_key].
+    pub key: String,
+    /// Current text in the rename field.
+    pub draft: String,
+    /// Request keyboard focus on the first frame the field is drawn.
+    pub needs_focus: bool,
 }
 
 /// Small interface flags that belong to one frame or one interaction.
@@ -404,6 +419,8 @@ impl AppState {
             group_list: VirtualList::new(180.0),
             pair_list: VirtualList::new(260.0),
             credibility_open: HashSet::new(),
+            group_names: HashMap::new(),
+            group_rename: None,
             loading: true,
             tools: cs_pipeline::ToolStatus::default(),
             tools_checked: false,

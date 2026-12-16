@@ -165,6 +165,7 @@ impl ClipSieveApp {
         state.search.clone_from(&session.filter.query);
         state.theme = session.theme;
         state.restore_history(session.history.clone());
+        state.group_names.clone_from(&session.group_names);
         let saved_history_len = state.history.len();
         state.error = session_error;
         cc.egui_ctx.set_theme(session.theme.preference());
@@ -322,6 +323,7 @@ impl ClipSieveApp {
             theme: self.state.theme,
             detail_width: self.detail_width,
             history: self.state.history.clone(),
+            group_names: self.state.group_names.clone(),
         }
     }
 
