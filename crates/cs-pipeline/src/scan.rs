@@ -30,6 +30,8 @@ pub struct ScannedFile {
     pub dense: Option<Vec<Option<QuantEmbedding>>>,
     /// Sampling interval of that timeline, in milliseconds.
     pub dense_interval_ms: u32,
+    /// Real timestamp of each dense slot; empty when AI did not run.
+    pub dense_timestamps: Vec<u64>,
 }
 
 /// Dense embedding timeline produced by an AI-only backfill pass.
@@ -39,6 +41,57 @@ pub struct DenseBackfill {
     pub dense: Vec<Option<QuantEmbedding>>,
     /// Grid interval recorded alongside the timeline.
     pub dense_interval_ms: u32,
+    /// Real timestamp of each dense slot.
+    pub dense_timestamps: Vec<u64>,
+}
+
+/// Real timestamps rebuilt for an existing dense timeline without re-embedding.
+#[derive(Clone, Debug)]
+pub struct DenseTimestampBackfill {
+    /// Real timestamp per dense slot, in milliseconds.
+    pub timestamps: Vec<u64>,
+}
+
+/// Rebuilds only the real timestamps of an existing dense timeline from the
+/// container's keyframe packet list. Embeddings and file rows stay untouched.
+pub fn backfill_dense_timestamps_file(
+    tools: &MediaTools,
+    path: &Path,
+    interval_ms: u32,
+    frame_count: usize,
+    sink: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<DenseTimestampBackfill, PipelineError> {
+    cancel.check().map_err(|_| PipelineError::Cancelled)?;
+    let report = |partial: f32| {
+        let mut p = cs_core::Progress::new(Stage::Embedding, 0, 1);
+        p.partial = partial;
+        sink.report(p);
+    };
+    report(0.05);
+    let keyframes = tools.keyframe_timestamps(path, cancel)?;
+    let timestamps = map_grid_to_keyframes(interval_ms, frame_count, &keyframes);
+    report(1.0);
+    Ok(DenseTimestampBackfill { timestamps })
+}
+
+/// Maps each nominal dense slot to the real keyframe timestamp whose frame the
+/// fps filter placed on that slot. The filter selects the nearest keyframe, with
+/// ties going to the earlier one; when no keyframe is known the nominal grid is
+/// retained so old data remains usable.
+#[must_use]
+pub fn map_grid_to_keyframes(interval_ms: u32, frame_count: usize, keyframes: &[u64]) -> Vec<u64> {
+    let interval = u64::from(interval_ms.max(1));
+    (0..frame_count)
+        .map(|idx| {
+            let grid = (idx as u64).saturating_mul(interval);
+            keyframes
+                .iter()
+                .copied()
+                .min_by_key(|ts| (ts.abs_diff(grid), *ts))
+                .unwrap_or(grid)
+        })
+        .collect()
 }
 
 /// Visual samples rebuilt with the current geometric views.
@@ -111,13 +164,15 @@ pub fn backfill_dense_file(
     report(0.03);
     let info = tools.probe_with(path, cancel)?;
     report(0.08);
-    let (dense, interval) = sample_dense(tools, path, &info, cfg, cancel, |fraction| {
-        report(0.08 + 0.92 * fraction);
-    })?;
+    let (dense, interval, timestamps) =
+        sample_dense(tools, path, &info, cfg, cancel, |fraction| {
+            report(0.08 + 0.92 * fraction);
+        })?;
     report(1.0);
     Ok(DenseBackfill {
         dense,
         dense_interval_ms: u32::try_from(interval).unwrap_or(5000),
+        dense_timestamps: timestamps,
     })
 }
 
@@ -209,10 +264,18 @@ pub fn scan_file(
 
     let mut dense = None;
     let mut dense_interval_ms = 5000u32;
+    let mut dense_timestamps = Vec::new();
     if cfg.ai.enabled {
-        let (frames, interval) = match sample_dense(tools, path, &info, cfg, cancel, |fraction| {
-            report(Stage::Hashing, 0.55 + 0.45 * fraction);
-        }) {
+        let (frames, interval, timestamps) = match sample_dense(
+            tools,
+            path,
+            &info,
+            cfg,
+            cancel,
+            |fraction| {
+                report(Stage::Hashing, 0.55 + 0.45 * fraction);
+            },
+        ) {
             Ok(result) => result,
             Err(PipelineError::Cancelled) => return Err(PipelineError::Cancelled),
             Err(PipelineError::Media(cs_media::MediaError::Cancelled)) => {
@@ -232,6 +295,7 @@ pub fn scan_file(
         };
         dense = Some(frames);
         dense_interval_ms = u32::try_from(interval).unwrap_or(5000);
+        dense_timestamps = timestamps;
     }
     report(Stage::Hashing, 1.0);
 
@@ -268,6 +332,7 @@ pub fn scan_file(
         audio,
         dense,
         dense_interval_ms,
+        dense_timestamps,
     })
 }
 
@@ -324,6 +389,7 @@ fn failed_row(path: &Path, size: u64, mtime_ns: i64, detail: String, cfg: &Confi
         },
         dense: None,
         dense_interval_ms: 5000,
+        dense_timestamps: Vec::new(),
     }
 }
 
@@ -374,6 +440,8 @@ fn fingerprint_audio(
     })
 }
 
+type DenseSample = (Vec<Option<QuantEmbedding>>, u64, Vec<u64>);
+
 /// Samples the dense embedding grid used by the sub-clip matcher.
 fn sample_dense(
     tools: &MediaTools,
@@ -382,7 +450,7 @@ fn sample_dense(
     cfg: &Config,
     cancel: &CancelToken,
     mut progress: impl FnMut(f32),
-) -> Result<(Vec<Option<QuantEmbedding>>, u64), PipelineError> {
+) -> Result<DenseSample, PipelineError> {
     let duration_ms = cs_core::time::to_ms(info.duration);
     let (source_interval, _clip_interval) = cs_ai::grid_intervals(
         duration_ms,
@@ -439,8 +507,14 @@ fn sample_dense(
         return Err(e);
     }
     embed_pending(&model, cfg, &mut pending, &mut timeline, source_interval)?;
+    let keyframes = tools.keyframe_timestamps(path, cancel)?;
+    let timestamps = map_grid_to_keyframes(
+        u32::try_from(source_interval).unwrap_or(5000),
+        timeline.len(),
+        &keyframes,
+    );
     progress(1.0);
-    Ok((timeline, source_interval))
+    Ok((timeline, source_interval, timestamps))
 }
 
 /// Embeds whatever has accumulated and writes it into the timeline.
@@ -518,5 +592,15 @@ mod tests {
         let fp = AudioFingerprint::no_audio(8.077);
         assert_eq!(fp.state, AudioState::NoAudio);
         assert!(fp.is_empty());
+    }
+
+    #[test]
+    fn dense_slots_map_to_nearest_keyframe_with_earlier_tie_break() {
+        let keyframes = vec![
+            0, 2000, 4000, 6000, 8000, 10000, 12000, 14000, 16000, 18000, 20000,
+        ];
+        let mapped = map_grid_to_keyframes(5000, 5, &keyframes);
+        assert_eq!(mapped, vec![0, 4000, 10000, 14000, 20000]);
+        assert_eq!(map_grid_to_keyframes(5000, 3, &[]), vec![0, 5000, 10000]);
     }
 }

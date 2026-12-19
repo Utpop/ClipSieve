@@ -61,6 +61,7 @@ fn main() -> anyhow::Result<()> {
             audio_usable: usable,
             dense: std::sync::Arc::new(dense),
             dense_interval_ms: 5000,
+            dense_timestamps: None,
         });
     }
 

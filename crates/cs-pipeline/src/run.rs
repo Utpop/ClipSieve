@@ -244,6 +244,7 @@ pub fn run_scan(
     let mut todo: Vec<crate::walker::WalkedFile> = Vec::with_capacity(found.len());
     let mut backfill_paths: HashSet<PathBuf> = HashSet::new();
     let mut visual_paths: HashSet<PathBuf> = HashSet::new();
+    let mut timestamp_paths: HashMap<PathBuf, (u32, usize)> = HashMap::new();
     let mut cached = 0usize;
     for f in found {
         let Some(row) = cs_store::find_file(&conn, &f.path)? else {
@@ -284,6 +285,13 @@ pub fn run_scan(
                 {
                     visual_paths.insert(f.path.clone());
                     todo.push(f);
+                } else if row.status != FileStatus::DecodeFailed
+                    && cs_store::needs_dense_timestamp_backfill(&conn, row.id)?
+                {
+                    let interval = cs_store::get_dense_interval(&conn, row.id)?.unwrap_or(5000);
+                    let count = cs_store::dense_frame_count(&conn, row.id)?;
+                    timestamp_paths.insert(f.path.clone(), (interval, count));
+                    todo.push(f);
                 } else {
                     cached += 1;
                 }
@@ -293,6 +301,12 @@ pub fn run_scan(
                     // Rebuild the cheap visual views first; the dense timeline
                     // remains missing and is picked up by the next scan.
                     visual_paths.insert(f.path.clone());
+                } else if cs_store::needs_dense_timestamp_backfill(&conn, row.id)? {
+                    // Attach real timestamps before the next pass decides whether
+                    // the dense embedding timeline itself is still missing.
+                    let interval = cs_store::get_dense_interval(&conn, row.id)?.unwrap_or(5000);
+                    let count = cs_store::dense_frame_count(&conn, row.id)?;
+                    timestamp_paths.insert(f.path.clone(), (interval, count));
                 } else {
                     backfill_paths.insert(f.path.clone());
                 }
@@ -315,6 +329,15 @@ pub fn run_scan(
             .iter()
             .filter(|file| visual_paths.contains(&file.path))
             .map(|file| file.path.clone())
+            .collect();
+        group.timestamp_backfill = group
+            .files
+            .iter()
+            .filter_map(|file| {
+                timestamp_paths
+                    .get(&file.path)
+                    .map(|meta| (file.path.clone(), *meta))
+            })
             .collect();
     }
     let ai_backfills = backfill_paths.len();
@@ -439,7 +462,13 @@ pub fn run_scan(
                     cs_store::put_visual_samples(&mut conn, id, &scanned_file.samples)?;
                     cs_store::put_audio(&conn, id, &scanned_file.audio)?;
                     if let Some(dense) = scanned_file.dense {
-                        cs_store::put_dense(&mut conn, id, scanned_file.dense_interval_ms, &dense)?;
+                        cs_store::put_dense_timed(
+                            &mut conn,
+                            id,
+                            scanned_file.dense_interval_ms,
+                            &dense,
+                            &scanned_file.dense_timestamps,
+                        )?;
                     }
                     scanned += 1;
                     if scanned_file.audio.state == cs_core::AudioState::Failed {
@@ -462,11 +491,12 @@ pub fn run_scan(
                     // Only the dense timeline is new. Do not touch the row's key,
                     // samples or audio words: those were already current.
                     if let Some(row) = cs_store::find_file(&conn, &result.path)? {
-                        cs_store::put_dense(
+                        cs_store::put_dense_timed(
                             &mut conn,
                             row.id,
                             backfill.dense_interval_ms,
                             &backfill.dense,
+                            &backfill.dense_timestamps,
                         )?;
                         scanned += 1;
                         send(
@@ -509,6 +539,30 @@ pub fn run_scan(
                             RunEvent::FileFailed {
                                 path: result.path,
                                 error: "补齐画面视角时找不到对应文件记录".into(),
+                            },
+                        );
+                    }
+                }
+                Ok(ScanOutcome::DenseTimestampBackfill(backfill)) => {
+                    if let Some(row) = cs_store::find_file(&conn, &result.path)? {
+                        cs_store::update_dense_timestamps(&mut conn, row.id, &backfill.timestamps)?;
+                        scanned += 1;
+                        send(
+                            tx,
+                            RunEvent::FileStored {
+                                index: result.index,
+                                total,
+                                id: row.id,
+                                path: result.path,
+                            },
+                        );
+                    } else {
+                        failed += 1;
+                        send(
+                            tx,
+                            RunEvent::FileFailed {
+                                path: result.path,
+                                error: "补齐稠密帧时间戳时找不到对应文件记录".into(),
                             },
                         );
                     }
@@ -644,7 +698,7 @@ pub fn run_compare(
         }
         let samples = cs_store::get_visual_samples(&conn, row.id)?;
         let audio = cs_store::get_audio(&conn, row.id)?;
-        let dense = cs_store::get_dense(&conn, row.id)?;
+        let (dense, dense_timestamps) = cs_store::get_dense_with_times(&conn, row.id)?;
         let (words, wps, usable) = match &audio {
             Some(a) => (a.words.clone(), a.words_per_sec, a.state.is_usable()),
             None => (Vec::new(), cfg.audio.words_per_sec(), false),
@@ -674,6 +728,7 @@ pub fn run_compare(
             audio_usable: usable,
             dense: std::sync::Arc::new(dense),
             dense_interval_ms: interval,
+            dense_timestamps: Some(std::sync::Arc::new(dense_timestamps)),
         });
     }
     send(

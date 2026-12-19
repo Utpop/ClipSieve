@@ -64,6 +64,7 @@ impl Default for VoteConfig {
 struct TimelineView<'a> {
     interval_ms: u32,
     frames: &'a [Option<QuantEmbedding>],
+    times: Option<&'a [u64]>,
 }
 
 impl TimelineView<'_> {
@@ -72,11 +73,19 @@ impl TimelineView<'_> {
     }
 
     fn ts_ms(&self, i: usize) -> u64 {
+        if let Some(ts) = self.times.and_then(|times| times.get(i)) {
+            return *ts;
+        }
         let idx = u64::try_from(i).unwrap_or(u64::MAX);
         idx.saturating_mul(u64::from(self.interval_ms))
     }
 
     fn span_ms(&self) -> u64 {
+        if let Some(times) = self.times {
+            if let Some(last) = times.last() {
+                return last.saturating_add(u64::from(self.interval_ms));
+            }
+        }
         let n = u64::try_from(self.frames.len()).unwrap_or(u64::MAX);
         n.saturating_mul(u64::from(self.interval_ms))
     }
@@ -142,13 +151,41 @@ pub fn match_timeline_parts(
     clip_interval_ms: u32,
     cfg: &VoteConfig,
 ) -> Option<PartialMatch> {
+    match_timeline_parts_timed(
+        source,
+        None,
+        source_interval_ms,
+        clip,
+        None,
+        clip_interval_ms,
+        cfg,
+    )
+}
+
+/// Votes using explicit per-frame timestamps instead of a nominal grid.
+///
+/// New dense timelines store the real keyframe PTS of every embedded frame, so a
+/// hit offset is not quantised to the five-second sampling interval. Passing
+/// `None` for a side falls back to the nominal grid for old rows.
+#[must_use]
+pub fn match_timeline_parts_timed(
+    source: &[Option<QuantEmbedding>],
+    source_times: Option<&[u64]>,
+    source_interval_ms: u32,
+    clip: &[Option<QuantEmbedding>],
+    clip_times: Option<&[u64]>,
+    clip_interval_ms: u32,
+    cfg: &VoteConfig,
+) -> Option<PartialMatch> {
     let source = TimelineView {
         interval_ms: source_interval_ms,
         frames: source,
+        times: source_times,
     };
     let clip = TimelineView {
         interval_ms: clip_interval_ms,
         frames: clip,
+        times: clip_times,
     };
     if source.is_empty() || clip.is_empty() {
         return None;
@@ -633,5 +670,34 @@ mod tests {
         let clip = timeline(5000, 10..13);
         let m = match_timelines(&source, &clip, &VoteConfig::default()).unwrap();
         assert_eq!(m.offset_ms, 50_000);
+    }
+
+    #[test]
+    fn timed_vote_uses_real_presentation_timestamps() {
+        let source: Vec<Option<QuantEmbedding>> = (0..30).map(|i| Some(emb(i))).collect();
+        let source_times: Vec<u64> = (0..30).map(|i| i as u64 * 5000 + 1234).collect();
+        let clip: Vec<Option<QuantEmbedding>> = (10..16).map(|i| Some(emb(i))).collect();
+        // The same six source frames, placed at an offset that is not a grid multiple.
+        let offset = 47_300u64;
+        let clip_times: Vec<u64> = source_times[10..16]
+            .iter()
+            .map(|ts| ts.saturating_sub(offset))
+            .collect();
+        let cfg = VoteConfig::default();
+        let m = match_timeline_parts_timed(
+            &source,
+            Some(&source_times),
+            5000,
+            &clip,
+            Some(&clip_times),
+            5000,
+            &cfg,
+        )
+        .expect("timed match");
+        assert_eq!(
+            m.offset_ms, offset,
+            "offset must not snap to the five-second grid"
+        );
+        assert_eq!(m.hit_count, 6);
     }
 }

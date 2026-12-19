@@ -339,6 +339,20 @@ pub fn put_dense(
     interval_ms: u32,
     frames: &[Option<QuantEmbedding>],
 ) -> Result<(), StoreError> {
+    let timestamps: Vec<u64> = (0..frames.len())
+        .map(|idx| (idx as u64).saturating_mul(u64::from(interval_ms)))
+        .collect();
+    put_dense_timed(conn, file, interval_ms, frames, &timestamps)
+}
+
+/// Stores a dense timeline together with the real timestamp of every slot.
+pub fn put_dense_timed(
+    conn: &mut Connection,
+    file: FileId,
+    interval_ms: u32,
+    frames: &[Option<QuantEmbedding>],
+    timestamps: &[u64],
+) -> Result<(), StoreError> {
     // The grid row and the frames it describes are written in one transaction: a
     // failure between the two leaves a file that claims an interval but has no
     // frames, which makes every offset computed from it silently wrong.
@@ -354,7 +368,7 @@ pub fn put_dense(
     )?;
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO dense_frames (file_id, frame_idx, embedding) VALUES (?1, ?2, ?3)",
+            "INSERT INTO dense_frames (file_id, frame_idx, embedding, ts_ms) VALUES (?1, ?2, ?3, ?4)",
         )?;
         // Inner empty slots are implied by their gap, but the trailing one is not:
         // a NULL row at the last index records the true length of the timeline so
@@ -374,6 +388,13 @@ pub fn put_dense(
                 i64::try_from(file.0).unwrap_or(0),
                 i64::try_from(idx).unwrap_or(i64::MAX),
                 bytes,
+                i64::try_from(
+                    timestamps
+                        .get(idx)
+                        .copied()
+                        .unwrap_or_else(|| { (idx as u64).saturating_mul(u64::from(interval_ms)) })
+                )
+                .unwrap_or(i64::MAX),
             ])?;
         }
     }
@@ -416,29 +437,90 @@ pub fn get_dense(
     conn: &Connection,
     file: FileId,
 ) -> Result<Vec<Option<QuantEmbedding>>, StoreError> {
+    Ok(get_dense_with_times(conn, file)?.0)
+}
+
+/// Reads a dense timeline and the timestamp of every slot.
+///
+/// Old rows have NULL timestamps and fall back to the nominal grid; new rows
+/// carry the real keyframe presentation time so offsets are not quantised to the
+/// sampling interval.
+pub fn get_dense_with_times(
+    conn: &Connection,
+    file: FileId,
+) -> Result<(Vec<Option<QuantEmbedding>>, Vec<u64>), StoreError> {
+    let interval = get_dense_interval(conn, file)?.unwrap_or(5000);
     let mut stmt = conn.prepare(
-        "SELECT frame_idx, embedding FROM dense_frames WHERE file_id = ?1 ORDER BY frame_idx",
+        "SELECT frame_idx, embedding, ts_ms FROM dense_frames WHERE file_id = ?1 ORDER BY frame_idx",
     )?;
     let mut rows = stmt.query([i64::try_from(file.0).unwrap_or(0)])?;
-    let mut pairs: Vec<(usize, Option<QuantEmbedding>)> = Vec::new();
+    let mut pairs: Vec<(usize, Option<QuantEmbedding>, Option<u64>)> = Vec::new();
     while let Some(row) = rows.next()? {
         let idx = usize::try_from(row.get::<_, i64>(0)?).unwrap_or(0);
         let blob: Option<Vec<u8>> = row.get(1)?;
+        let ts = row
+            .get::<_, Option<i64>>(2)?
+            .and_then(|v| u64::try_from(v).ok());
         let decoded = blob.and_then(|bytes| {
             let signed: Vec<i8> = bytes.iter().map(|b| *b as i8).collect();
             QuantEmbedding::from_slice(&signed)
         });
-        pairs.push((idx, decoded));
+        pairs.push((idx, decoded, ts));
     }
     if pairs.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
-    let max = pairs.iter().map(|(i, _)| *i).max().unwrap_or(0);
+    let max = pairs.iter().map(|(i, _, _)| *i).max().unwrap_or(0);
     let mut out = vec![None; max + 1];
-    for (idx, e) in pairs {
+    let mut times = vec![0u64; max + 1];
+    for (idx, e, ts) in pairs {
         out[idx] = e;
+        times[idx] = ts.unwrap_or_else(|| (idx as u64).saturating_mul(u64::from(interval)));
     }
-    Ok(out)
+    Ok((out, times))
+}
+
+/// Number of dense timeline slots (including implicit empty slots).
+pub fn dense_frame_count(conn: &Connection, file: FileId) -> Result<usize, StoreError> {
+    let max: Option<i64> = conn.query_row(
+        "SELECT MAX(frame_idx) FROM dense_frames WHERE file_id = ?1",
+        [i64::try_from(file.0).unwrap_or(0)],
+        |row| row.get(0),
+    )?;
+    Ok(max.and_then(|v| usize::try_from(v + 1).ok()).unwrap_or(0))
+}
+
+/// True when a stored dense timeline has frames but lacks real timestamps.
+pub fn needs_dense_timestamp_backfill(conn: &Connection, file: FileId) -> Result<bool, StoreError> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM dense_frames
+         WHERE file_id = ?1 AND embedding IS NOT NULL AND ts_ms IS NULL",
+        [i64::try_from(file.0).unwrap_or(0)],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+/// Writes real timestamps for an existing dense timeline without touching embeddings.
+pub fn update_dense_timestamps(
+    conn: &mut Connection,
+    file: FileId,
+    timestamps: &[u64],
+) -> Result<(), StoreError> {
+    let tx = conn.transaction()?;
+    {
+        let mut stmt =
+            tx.prepare("UPDATE dense_frames SET ts_ms = ?3 WHERE file_id = ?1 AND frame_idx = ?2")?;
+        for (idx, ts) in timestamps.iter().enumerate() {
+            stmt.execute(params![
+                i64::try_from(file.0).unwrap_or(0),
+                i64::try_from(idx).unwrap_or(i64::MAX),
+                i64::try_from(*ts).unwrap_or(i64::MAX),
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Per-file fingerprint counters, used by the desktop detail panel.
@@ -736,6 +818,32 @@ mod tests {
         let back = get_visual_samples(&conn, id).unwrap();
         assert_eq!(back, vec![sample]);
         assert!(!needs_visual_backfill(&conn, id).unwrap());
+    }
+
+    #[test]
+    fn dense_timestamps_round_trip_and_detect_missing_metadata() {
+        let mut conn = open_memory().unwrap();
+        let id = upsert_file(&conn, &row("a.mp4", 10)).unwrap();
+        let frames = vec![
+            Some(cs_core::QuantEmbedding::default()),
+            Some(cs_core::QuantEmbedding::default()),
+            Some(cs_core::QuantEmbedding::default()),
+        ];
+        let times = vec![0u64, 4700, 10350];
+        put_dense_timed(&mut conn, id, 5000, &frames, &times).unwrap();
+        let (back, back_times) = get_dense_with_times(&conn, id).unwrap();
+        assert_eq!(back, frames);
+        assert_eq!(back_times, times);
+        assert!(!needs_dense_timestamp_backfill(&conn, id).unwrap());
+        conn.execute(
+            "UPDATE dense_frames SET ts_ms = NULL WHERE file_id = ?1",
+            [id.0 as i64],
+        )
+        .unwrap();
+        assert!(needs_dense_timestamp_backfill(&conn, id).unwrap());
+        update_dense_timestamps(&mut conn, id, &times).unwrap();
+        assert!(!needs_dense_timestamp_backfill(&conn, id).unwrap());
+        assert_eq!(get_dense_with_times(&conn, id).unwrap().1, times);
     }
 
     #[test]

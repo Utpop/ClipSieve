@@ -15,10 +15,19 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_V4,
     MIGRATION_V5,
     MIGRATION_V6,
+    MIGRATION_V7,
 ];
 
 /// Version this build writes.
-pub const CURRENT_VERSION: u32 = 6;
+pub const CURRENT_VERSION: u32 = 7;
+
+/// Real presentation timestamps for dense embedding frames.
+///
+/// Old rows leave this NULL and are backfilled from the container's keyframe
+/// packet list without re-running inference.
+const MIGRATION_V7: &str = "
+ALTER TABLE dense_frames ADD COLUMN ts_ms INTEGER;
+";
 
 /// Additional geometric views of every sampled frame.
 ///
@@ -248,6 +257,8 @@ pub fn migrate(conn: &Connection) -> Result<u32, StoreError> {
             // The clip-side interval column is already present.
         } else if idx == 5 && column_exists(&tx, "visual_samples", "phash_rot90")? {
             // The geometric-view columns are already present.
+        } else if idx == 6 && column_exists(&tx, "dense_frames", "ts_ms")? {
+            // Real dense timestamps are already present.
         } else {
             tx.execute_batch(sql)?;
         }

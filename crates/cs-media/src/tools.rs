@@ -87,6 +87,55 @@ impl MediaTools {
         )
     }
 
+    /// Lists video keyframe presentation times in milliseconds.
+    ///
+    /// This reads packet headers only (no frame decode) so it is cheap enough to
+    /// attach real timestamps to existing dense timelines without re-running AI
+    /// inference.
+    pub fn keyframe_timestamps(
+        &self,
+        path: &Path,
+        cancel: &CancelToken,
+    ) -> Result<Vec<u64>, MediaError> {
+        let mut args: Vec<std::ffi::OsString> = vec![
+            "-v".into(),
+            "error".into(),
+            "-select_streams".into(),
+            "v:0".into(),
+            "-show_packets".into(),
+            "-show_entries".into(),
+            "packet=pts_time,flags".into(),
+            "-of".into(),
+            "csv=p=0".into(),
+        ];
+        args.push(path.as_os_str().to_os_string());
+        let spec = SpawnSpec::new(self.ffprobe.clone(), args, "ffprobe")
+            .with_window(self.window(Duration::from_secs(1)))
+            .with_max_out_bytes(16 * 1024 * 1024);
+        let out = run_capture(&spec, cancel)?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut times: Vec<u64> = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            let Some((pts, flags)) = line.split_once(',') else {
+                continue;
+            };
+            if !flags.contains('K') {
+                continue;
+            }
+            let Ok(seconds) = pts.parse::<f64>() else {
+                continue;
+            };
+            if seconds.is_finite() && seconds >= 0.0 {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                times.push((seconds * 1000.0).round() as u64);
+            }
+        }
+        times.sort_unstable();
+        times.dedup();
+        Ok(times)
+    }
+
     /// Extracts one frame per requested timestamp.
     ///
     /// A timestamp whose decode yields the wrong byte count produces None in

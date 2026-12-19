@@ -120,6 +120,8 @@ pub struct CompareInput {
     pub dense: std::sync::Arc<Vec<Option<cs_core::QuantEmbedding>>>,
     /// Dense grid spacing in milliseconds.
     pub dense_interval_ms: u32,
+    /// Real timestamp per dense slot; None falls back to the nominal grid.
+    pub dense_timestamps: Option<std::sync::Arc<Vec<u64>>>,
 }
 
 impl CompareInput {
@@ -534,10 +536,12 @@ fn ai_pairs(
         };
         // The slots are read in place: building a timeline view per pair copied the whole
         // embedding sequence of both files on every candidate.
-        let Some(m) = cs_ai::match_timeline_parts(
+        let Some(m) = cs_ai::match_timeline_parts_timed(
             long.dense.as_slice(),
+            long.dense_timestamps.as_ref().map(|v| v.as_slice()),
             long.dense_interval_ms,
             short.dense.as_slice(),
+            short.dense_timestamps.as_ref().map(|v| v.as_slice()),
             short.dense_interval_ms,
             &vote_cfg,
         ) else {
@@ -827,6 +831,7 @@ mod tests {
             audio_usable: false,
             dense: std::sync::Arc::new(Vec::new()),
             dense_interval_ms: 5000,
+            dense_timestamps: None,
         }
     }
 
@@ -875,6 +880,7 @@ mod tests {
             audio_usable: true,
             dense: std::sync::Arc::new(Vec::new()),
             dense_interval_ms: 5000,
+            dense_timestamps: None,
         };
         let files = vec![mk(1, source_words), mk(2, clip_words)];
         let out = audio_pairs(&files, &Config::default(), &CancelToken::new(), None).unwrap();
@@ -934,6 +940,7 @@ mod tests {
             audio_usable: false,
             dense: std::sync::Arc::new(Vec::new()),
             dense_interval_ms: 5000,
+            dense_timestamps: None,
         }
     }
 
@@ -1073,6 +1080,7 @@ mod tests {
             audio_usable: true,
             dense: std::sync::Arc::new(Vec::new()),
             dense_interval_ms: 5000,
+            dense_timestamps: None,
         };
         let files = vec![mk(1, words.clone()), mk(2, words)];
         let out = audio_pairs(&files, &Config::default(), &CancelToken::new(), None).unwrap();
@@ -1102,6 +1110,7 @@ mod tests {
             audio_usable: true,
             dense: std::sync::Arc::new(Vec::new()),
             dense_interval_ms: 5000,
+            dense_timestamps: None,
         };
         let files = vec![mk(1, first), mk(2, overlap)];
         let out = audio_pairs(&files, &Config::default(), &CancelToken::new(), None).unwrap();
@@ -1140,6 +1149,7 @@ mod tests {
             audio_usable: true,
             dense: std::sync::Arc::new(Vec::new()),
             dense_interval_ms: 5000,
+            dense_timestamps: None,
         };
         let files = vec![mk(1, source), mk(2, clip)];
         let out = audio_pairs(&files, &Config::default(), &CancelToken::new(), None).unwrap();
@@ -1258,6 +1268,7 @@ mod tests {
             audio_usable: true,
             dense: std::sync::Arc::new(Vec::new()),
             dense_interval_ms: 5000,
+            dense_timestamps: None,
         };
         let files = vec![mk(1, source_words), mk(2, clip_words)];
         let seen = std::cell::RefCell::new(Vec::new());
