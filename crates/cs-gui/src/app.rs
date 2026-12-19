@@ -159,6 +159,9 @@ impl ClipSieveApp {
         // the user has to find their library again.
         state.roots.clone_from(&session.roots);
         state.excludes.clone_from(&session.excludes);
+        state
+            .disabled_excludes
+            .clone_from(&session.disabled_excludes);
         state.page = session.page;
         state.view = session.view;
         state.sort = session.sort;
@@ -317,6 +320,7 @@ impl ClipSieveApp {
             version: crate::session::FORMAT_VERSION,
             roots: self.state.roots.clone(),
             excludes: self.state.excludes.clone(),
+            disabled_excludes: self.state.disabled_excludes.clone(),
             page: self.state.page,
             view: self.state.view,
             sort: self.state.sort,
@@ -386,7 +390,11 @@ impl ClipSieveApp {
             for path in paths {
                 // Excluding a folder that is not inside any scan root would do nothing;
                 // the walker only sees entries below the roots it starts from.
-                let inside_root = self.state.roots.iter().any(|root| path.starts_with(root));
+                let inside_root = self
+                    .state
+                    .roots
+                    .iter()
+                    .any(|root| cs_pipeline::is_same_or_inside(&path, root));
                 if !inside_root {
                     continue;
                 }

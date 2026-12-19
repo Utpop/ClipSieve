@@ -34,4 +34,6 @@ pub use run::{
     CompareReport, FullLibrary, Library, Previewer, RunEvent, ScanReport, ScanRequest, ToolStatus,
 };
 pub use scan::{backfill_dense_file, scan_file, DenseBackfill, ScannedFile};
-pub use walker::{mtime_ns, mtime_of, walk, WalkOptions, WalkedFile, VIDEO_EXTENSIONS};
+pub use walker::{
+    is_same_or_inside, mtime_ns, mtime_of, walk, WalkOptions, WalkedFile, VIDEO_EXTENSIONS,
+};

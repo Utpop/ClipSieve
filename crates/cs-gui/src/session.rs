@@ -35,6 +35,8 @@ pub struct Session {
     pub roots: Vec<PathBuf>,
     /// Folders whose subtrees are skipped during scanning.
     pub excludes: Vec<PathBuf>,
+    /// Exclusions whose checkbox is currently unchecked (temporarily not applied).
+    pub disabled_excludes: std::collections::HashSet<PathBuf>,
     /// Page that was open.
     pub page: Page,
     /// List or grid.
@@ -66,6 +68,7 @@ impl Default for Session {
             version: FORMAT_VERSION,
             roots: Vec::new(),
             excludes: Vec::new(),
+            disabled_excludes: std::collections::HashSet::new(),
             page: Page::Tasks,
             view: ViewMode::List,
             sort: SortKey::Duration,

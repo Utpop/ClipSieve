@@ -443,6 +443,7 @@ fn tasks_content(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, pal
                     if !state.disabled_excludes.remove(&dir) {
                         state.disabled_excludes.insert(dir);
                     }
+                    ctx.action = AppAction::SaveSession;
                 }
                 if let Some(index) = remove_root {
                     if index < state.roots.len() {

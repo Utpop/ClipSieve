@@ -23,7 +23,7 @@ use crate::concurrency::{
 };
 use crate::error::PipelineError;
 use crate::report::{build_report, Report};
-use crate::walker::{walk, WalkOptions};
+use crate::walker::{is_same_or_inside, walk, WalkOptions};
 
 /// Progress and results of one run, delivered while the run is still going.
 #[derive(Clone, Debug)]
@@ -228,6 +228,21 @@ pub fn run_scan(
     let cfg = &effective_cfg;
     let tools = MediaTools::discover(&cfg.media)?;
     let mut conn = open_database(cfg, req.roots.first().map(PathBuf::as_path))?;
+    if !req.excludes.is_empty() {
+        let excluded_ids: Vec<FileId> = cs_store::list_files(&conn)?
+            .into_iter()
+            .filter(|row| {
+                req.excludes
+                    .iter()
+                    .any(|exclude| is_same_or_inside(&row.path, exclude))
+            })
+            .map(|row| row.id)
+            .collect();
+        if !excluded_ids.is_empty() {
+            let removed = forget_excluded_files(&mut conn, &excluded_ids)?;
+            info!(removed, "removed excluded folders' files from the library");
+        }
+    }
     let key = cs_store::fingerprint_key(cfg, &tools.version().key());
     let legacy_ai_key = cs_store::fingerprint_key_legacy_ai_enabled(cfg, &tools.version().key());
 
@@ -908,6 +923,54 @@ pub fn export_report(cfg: &Config, path: &Path) -> Result<Report, PipelineError>
 ///
 /// A group survives if it still has at least two members; a group left with one
 /// member describes no relationship and is removed.
+fn forget_excluded_files(
+    conn: &mut rusqlite::Connection,
+    ids: &[FileId],
+) -> Result<usize, cs_store::StoreError> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.transaction()?;
+    let placeholders = (1..=ids.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let params: Vec<i64> = ids
+        .iter()
+        .map(|id| i64::try_from(id.0).unwrap_or(0))
+        .collect();
+    let affected: Vec<u32> = {
+        let sql = format!("SELECT DISTINCT group_id FROM groups WHERE file_id IN ({placeholders})");
+        let mut stmt = tx.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(u32::try_from(row.get::<_, i64>(0)?).unwrap_or(0));
+        }
+        out
+    };
+    let mut removed = 0usize;
+    for id in &params {
+        removed += tx.execute("DELETE FROM files WHERE id = ?1", [*id])?;
+    }
+    let pair_sql =
+        format!("DELETE FROM pairs WHERE a_id IN ({placeholders}) OR b_id IN ({placeholders})");
+    tx.execute(&pair_sql, rusqlite::params_from_iter(params.iter()))?;
+    for group in affected {
+        let left: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM groups WHERE group_id = ?1",
+            [i64::from(group)],
+            |row| row.get(0),
+        )?;
+        if left < 2 {
+            tx.execute("DELETE FROM groups WHERE group_id = ?1", [i64::from(group)])?;
+        }
+    }
+    tx.commit()?;
+    Ok(removed)
+}
+
+/// Drops files from the library after their bytes were removed elsewhere.
 pub fn forget_files(cfg: &Config, ids: &[FileId]) -> Result<usize, PipelineError> {
     if ids.is_empty() {
         return Ok(0);
