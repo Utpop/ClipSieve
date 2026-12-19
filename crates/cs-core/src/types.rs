@@ -78,6 +78,32 @@ impl Gray32 {
         Self(out)
     }
 
+    /// Returns the frame rotated clockwise by 90 degrees.
+    #[must_use]
+    pub fn rotated90(&self) -> Self {
+        let mut out = Box::new([0u8; 1024]);
+        for y in 0..32 {
+            for x in 0..32 {
+                // New (x, y) comes from old (y, 31 - x).
+                out[y * 32 + x] = self.0[(31 - x) * 32 + y];
+            }
+        }
+        Self(out)
+    }
+
+    /// Returns the frame rotated clockwise by 270 degrees (counter-clockwise 90).
+    #[must_use]
+    pub fn rotated270(&self) -> Self {
+        let mut out = Box::new([0u8; 1024]);
+        for y in 0..32 {
+            for x in 0..32 {
+                // New (x, y) comes from old (31 - y, x).
+                out[y * 32 + x] = self.0[x * 32 + (31 - y)];
+            }
+        }
+        Self(out)
+    }
+
     /// Mean luma of the frame, in 0..=255.
     #[must_use]
     pub fn mean_luma(&self) -> f64 {

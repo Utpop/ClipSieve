@@ -18,4 +18,6 @@ pub use border::{crop_to_gray32, BorderDetector};
 pub use chroma::{classify, ChromaWordStream};
 pub use error::FingerprintError;
 pub use pdq::{pdq_from_flipped, pdq_from_gray32, quality_of};
-pub use visual::{build_samples, count_matches, plan_sample_times, MatchCounts};
+pub use visual::{
+    build_samples, build_samples_with_aspect, count_matches, plan_sample_times, MatchCounts,
+};

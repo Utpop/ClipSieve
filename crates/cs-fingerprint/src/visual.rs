@@ -17,6 +17,20 @@ pub fn build_samples(
     analysis: &[Gray64],
     cfg: &VisualConfig,
 ) -> Vec<VisualSample> {
+    build_samples_with_aspect(times_ms, frames, analysis, cfg, None)
+}
+
+/// Builds the sample list with the source dimensions used to derive the
+/// centered-square view. Older callers that do not know the aspect keep that
+/// view absent; rotation views need no source dimensions.
+#[must_use]
+pub fn build_samples_with_aspect(
+    times_ms: &[u64],
+    frames: &[Option<Gray32>],
+    analysis: &[Gray64],
+    cfg: &VisualConfig,
+    aspect: Option<(u32, u32)>,
+) -> Vec<VisualSample> {
     let detector = if cfg.match_black_bars {
         Some(BorderDetector::from_config(cfg))
     } else {
@@ -49,16 +63,64 @@ pub fn build_samples(
             },
             _ => (None, None),
         };
+        let (rot90, _) = pdq_from_gray32(&frame.rotated90());
+        let (rot270, _) = pdq_from_gray32(&frame.rotated270());
+        let square = aspect
+            .filter(|(w, h)| *w > 0 && *h > 0)
+            .and_then(|(w, h)| center_square_gray32(frame, w, h))
+            .map(|cropped| pdq_from_gray32(&cropped).0);
         out.push(VisualSample {
             ts_ms: *ts,
             phash,
             phash_flipped,
             phash_cropped,
+            phash_rot90: Some(rot90),
+            phash_rot270: Some(rot270),
+            phash_square: square,
             border: border_value,
             quality,
         });
     }
     out
+}
+
+/// Resamples the centered square of a frame whose original aspect ratio is known.
+///
+/// The incoming 32x32 frame has already been stretched to a square. Mapping the
+/// desired source-space square back through that stretch preserves the original
+/// proportions instead of cropping a square out of the distorted grid.
+fn center_square_gray32(frame: &Gray32, width: u32, height: u32) -> Option<Gray32> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let w = f64::from(width);
+    let h = f64::from(height);
+    let side = w.min(h);
+    let x0 = (w - side) * 0.5;
+    let y0 = (h - side) * 0.5;
+    let mut out = Box::new([0u8; 1024]);
+    for oy in 0..SIDE {
+        for ox in 0..SIDE {
+            let src_x = x0 + (ox as f64 + 0.5) * side / SIDE as f64;
+            let src_y = y0 + (oy as f64 + 0.5) * side / SIDE as f64;
+            // Coordinates on the stretched 32x32 grid, pixel centers at 0..31.
+            let sx = (src_x * SIDE as f64 / w - 0.5).clamp(0.0, 31.0);
+            let sy = (src_y * SIDE as f64 / h - 0.5).clamp(0.0, 31.0);
+            let x_lo = sx.floor() as usize;
+            let y_lo = sy.floor() as usize;
+            let x_hi = (x_lo + 1).min(SIDE - 1);
+            let y_hi = (y_lo + 1).min(SIDE - 1);
+            let fx = sx - x_lo as f64;
+            let fy = sy - y_lo as f64;
+            let top =
+                f64::from(frame.at(x_lo, y_lo)) * (1.0 - fx) + f64::from(frame.at(x_hi, y_lo)) * fx;
+            let bottom =
+                f64::from(frame.at(x_lo, y_hi)) * (1.0 - fx) + f64::from(frame.at(x_hi, y_hi)) * fx;
+            let value = top * (1.0 - fy) + bottom * fy;
+            out[oy * SIDE + ox] = value.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    Some(Gray32(out))
 }
 
 /// Crops a 32x32 frame that was already downsampled from a bordered source.
@@ -131,6 +193,11 @@ pub fn count_matches(
     let mut normal = 0usize;
     let mut flipped = 0usize;
     let mut cropped = 0usize;
+    let mut rot90_b = 0usize;
+    let mut rot270_b = 0usize;
+    let mut rot90_a = 0usize;
+    let mut rot270_a = 0usize;
+    let mut square = 0usize;
     let mut usable = 0usize;
     // Samples are paired by timestamp, not by index. The sampling grid is a fraction of
     // each file's own duration, so a copy that lost a few seconds of head or tail lands
@@ -148,14 +215,53 @@ pub fn count_matches(
         if sa.phash.distance(&sb.phash) <= max_distance {
             normal += 1;
         }
-        if compare_flip && sa.phash_flipped.distance(&sb.phash) <= max_distance {
+        if compare_flip
+            && (sa.phash_flipped.distance(&sb.phash) <= max_distance
+                || sa.phash.distance(&sb.phash_flipped) <= max_distance)
+        {
             flipped += 1;
         }
         if match_crop {
-            if let (Some(ca), Some(cb)) = (sa.phash_cropped, sb.phash_cropped) {
-                if ca.distance(&cb) <= max_distance {
-                    cropped += 1;
-                }
+            let both = sa
+                .phash_cropped
+                .zip(sb.phash_cropped)
+                .is_some_and(|(ca, cb)| ca.distance(&cb) <= max_distance);
+            let a_cropped = sa
+                .phash_cropped
+                .is_some_and(|ca| ca.distance(&sb.phash) <= max_distance);
+            let b_cropped = sb
+                .phash_cropped
+                .is_some_and(|cb| sa.phash.distance(&cb) <= max_distance);
+            if both || a_cropped || b_cropped {
+                cropped += 1;
+            }
+        }
+        // Rotation is only counted when one direction agrees across the pair.
+        // Taking the best view independently for every sample would multiply the
+        // collision chances without describing a real orientation.
+        if let Some(br) = sb.phash_rot90 {
+            if sa.phash.distance(&br) <= max_distance {
+                rot90_b += 1;
+            }
+        }
+        if let Some(br) = sb.phash_rot270 {
+            if sa.phash.distance(&br) <= max_distance {
+                rot270_b += 1;
+            }
+        }
+        if let Some(ar) = sa.phash_rot90 {
+            if ar.distance(&sb.phash) <= max_distance {
+                rot90_a += 1;
+            }
+        }
+        if let Some(ar) = sa.phash_rot270 {
+            if ar.distance(&sb.phash) <= max_distance {
+                rot270_a += 1;
+            }
+        }
+        if let (Some(sa_sq), Some(sb_sq)) = (sa.phash_square, sb.phash_square) {
+            if sa_sq.distance(&sb_sq) <= max_distance {
+                square += 1;
             }
         }
     }
@@ -164,6 +270,8 @@ pub fn count_matches(
         normal,
         flipped,
         cropped,
+        rotated: rot90_b.max(rot270_b).max(rot90_a).max(rot270_a),
+        square,
     }
 }
 
@@ -226,13 +334,21 @@ pub struct MatchCounts {
     pub flipped: usize,
     /// Samples agreeing after cropping both sides.
     pub cropped: usize,
+    /// Samples agreeing after a 90/270 degree rotation.
+    pub rotated: usize,
+    /// Samples agreeing on the centered-square view.
+    pub square: usize,
 }
 
 impl MatchCounts {
     /// Best agreement count across the three variants.
     #[must_use]
     pub fn best(self) -> usize {
-        self.normal.max(self.flipped).max(self.cropped)
+        self.normal
+            .max(self.flipped)
+            .max(self.cropped)
+            .max(self.rotated)
+            .max(self.square)
     }
 
     /// Share of usable samples that agreed, in 0..=1.
@@ -288,6 +404,9 @@ mod tests {
             phash: h,
             phash_flipped: h,
             phash_cropped: None,
+            phash_rot90: None,
+            phash_rot270: None,
+            phash_square: None,
             border: None,
             quality: q,
         };
@@ -310,6 +429,9 @@ mod tests {
             phash: h,
             phash_flipped: h,
             phash_cropped: None,
+            phash_rot90: None,
+            phash_rot270: None,
+            phash_square: None,
             border: None,
             quality: q,
         };
@@ -333,6 +455,9 @@ mod tests {
             phash: h,
             phash_flipped: h,
             phash_cropped: None,
+            phash_rot90: None,
+            phash_rot270: None,
+            phash_square: None,
             border: None,
             quality: q,
         };
@@ -351,6 +476,9 @@ mod tests {
             phash: h,
             phash_flipped: h,
             phash_cropped: None,
+            phash_rot90: None,
+            phash_rot270: None,
+            phash_square: None,
             border: None,
             quality: 0,
         };
@@ -369,6 +497,9 @@ mod tests {
             phash: h,
             phash_flipped: hf,
             phash_cropped: None,
+            phash_rot90: None,
+            phash_rot270: None,
+            phash_square: None,
             border: None,
             quality: q,
         };
@@ -377,6 +508,9 @@ mod tests {
             phash: hf,
             phash_flipped: h,
             phash_cropped: None,
+            phash_rot90: None,
+            phash_rot270: None,
+            phash_square: None,
             border: None,
             quality: q,
         };
@@ -411,5 +545,37 @@ mod tests {
         let t = plan_sample_times(10_000, &cfg);
         assert_eq!(t.len(), 5);
         assert_eq!(t[0], 500);
+    }
+
+    #[test]
+    fn geometric_views_are_built_and_rotated_copy_matches() {
+        let cfg = VisualConfig::default();
+        let f = gray(|x, y| u8::try_from((x * 11 + y * 5 + (x * y) % 17) % 256).unwrap());
+        let analysis = analysis(|_, _| 128);
+        let analysis = std::slice::from_ref(&analysis);
+        let a =
+            build_samples_with_aspect(&[0], &[Some(f.clone())], analysis, &cfg, Some((1920, 1080)));
+        let rotated = f.rotated90();
+        let b =
+            build_samples_with_aspect(&[0], &[Some(rotated)], analysis, &cfg, Some((1080, 1920)));
+        assert!(a[0].phash_rot90.is_some());
+        assert!(a[0].phash_rot270.is_some());
+        assert!(a[0].phash_square.is_some());
+        assert_ne!(a[0].phash, a[0].phash_rot90.unwrap());
+        let counts = count_matches(&a, &b, 0, 24, true, true);
+        assert_eq!(counts.usable, 1);
+        assert!(counts.rotated >= 1, "rotated view must agree: {counts:?}");
+        assert!(counts.best() >= 1);
+    }
+
+    #[test]
+    fn centered_square_view_requires_the_source_aspect() {
+        let cfg = VisualConfig::default();
+        let f = gray(|x, y| u8::try_from((x * 7 + y * 13 + (x * y) % 19) % 256).unwrap());
+        let without = build_samples(&[0], &[Some(f.clone())], &[], &cfg);
+        let with = build_samples_with_aspect(&[0], &[Some(f)], &[], &cfg, Some((1920, 1080)));
+        assert!(without[0].phash_square.is_none());
+        assert!(with[0].phash_square.is_some());
+        assert!(without[0].phash_rot90.is_some());
     }
 }

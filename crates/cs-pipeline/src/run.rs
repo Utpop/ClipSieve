@@ -243,6 +243,7 @@ pub fn run_scan(
 
     let mut todo: Vec<crate::walker::WalkedFile> = Vec::with_capacity(found.len());
     let mut backfill_paths: HashSet<PathBuf> = HashSet::new();
+    let mut visual_paths: HashSet<PathBuf> = HashSet::new();
     let mut cached = 0usize;
     for f in found {
         let Some(row) = cs_store::find_file(&conn, &f.path)? else {
@@ -277,9 +278,24 @@ pub fn run_scan(
             cs_store::upsert_file(&conn, &row_for_check)?;
         }
         match status {
-            CacheStatus::Cached => cached += 1,
+            CacheStatus::Cached => {
+                if row.status != FileStatus::DecodeFailed
+                    && cs_store::needs_visual_backfill(&conn, row.id)?
+                {
+                    visual_paths.insert(f.path.clone());
+                    todo.push(f);
+                } else {
+                    cached += 1;
+                }
+            }
             CacheStatus::AiBackfill => {
-                backfill_paths.insert(f.path.clone());
+                if cs_store::needs_visual_backfill(&conn, row.id)? {
+                    // Rebuild the cheap visual views first; the dense timeline
+                    // remains missing and is picked up by the next scan.
+                    visual_paths.insert(f.path.clone());
+                } else {
+                    backfill_paths.insert(f.path.clone());
+                }
                 todo.push(f);
             }
             CacheStatus::Miss => todo.push(f),
@@ -292,6 +308,12 @@ pub fn run_scan(
             .files
             .iter()
             .filter(|file| backfill_paths.contains(&file.path))
+            .map(|file| file.path.clone())
+            .collect();
+        group.visual_backfill = group
+            .files
+            .iter()
+            .filter(|file| visual_paths.contains(&file.path))
             .map(|file| file.path.clone())
             .collect();
     }
@@ -463,6 +485,30 @@ pub fn run_scan(
                             RunEvent::FileFailed {
                                 path: result.path,
                                 error: "补齐 AI 数据时找不到对应文件记录".into(),
+                            },
+                        );
+                    }
+                }
+                Ok(ScanOutcome::VisualBackfill(backfill)) => {
+                    if let Some(row) = cs_store::find_file(&conn, &result.path)? {
+                        cs_store::put_visual_samples(&mut conn, row.id, &backfill.samples)?;
+                        scanned += 1;
+                        send(
+                            tx,
+                            RunEvent::FileStored {
+                                index: result.index,
+                                total,
+                                id: row.id,
+                                path: result.path,
+                            },
+                        );
+                    } else {
+                        failed += 1;
+                        send(
+                            tx,
+                            RunEvent::FileFailed {
+                                path: result.path,
+                                error: "补齐画面视角时找不到对应文件记录".into(),
                             },
                         );
                     }

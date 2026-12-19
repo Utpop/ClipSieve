@@ -20,7 +20,10 @@ use cs_store::FileStatus;
 use tracing::{debug, warn};
 
 use crate::error::PipelineError;
-use crate::scan::{backfill_dense_file, scan_file, DenseBackfill, ScannedFile};
+use crate::scan::{
+    backfill_dense_file, backfill_visual_file, scan_file, DenseBackfill, ScannedFile,
+    VisualBackfill,
+};
 use crate::walker::WalkedFile;
 
 /// A batch of files sharing one device and therefore one concurrency budget.
@@ -33,6 +36,8 @@ pub struct DriveGroup {
     /// Files in this group that only need a missing dense AI timeline; every other
     /// file receives a full fingerprint scan.
     pub backfill: HashSet<PathBuf>,
+    /// Files that only need the new geometric visual views recomputed.
+    pub visual_backfill: HashSet<PathBuf>,
     /// Worker count chosen for this device.
     pub concurrency: usize,
 }
@@ -63,6 +68,7 @@ pub fn plan_groups(files: &[WalkedFile], cfg: &Config, roots: &[PathBuf]) -> Vec
                 root,
                 files,
                 backfill: HashSet::new(),
+                visual_backfill: HashSet::new(),
                 concurrency,
             }
         })
@@ -107,6 +113,8 @@ pub enum ScanOutcome {
     /// Only the missing dense AI embedding timeline was computed for an already
     /// fingerprinted file; its stored visual/audio fingerprints stay untouched.
     AiBackfill(DenseBackfill),
+    /// Only the sampled visual hashes were rebuilt with the new geometric views.
+    VisualBackfill(VisualBackfill),
 }
 
 /// What a worker reports while the scan runs.
@@ -177,6 +185,7 @@ pub fn scan_all(
         let cancel = cancel.clone();
         let pause = pause.clone();
         let backfill = std::sync::Arc::new(group.backfill.clone());
+        let visual_backfill = std::sync::Arc::new(group.visual_backfill.clone());
         std::thread::spawn(move || {
             run_group(
                 &tools,
@@ -188,6 +197,7 @@ pub fn scan_all(
                 &cancel,
                 &pause,
                 &backfill,
+                &visual_backfill,
             );
         });
     }
@@ -205,6 +215,7 @@ fn run_group(
     cancel: &CancelToken,
     pause: &PauseToken,
     backfill: &std::sync::Arc<HashSet<PathBuf>>,
+    visual_backfill: &std::sync::Arc<HashSet<PathBuf>>,
 ) {
     // A tiny work queue keeps the workers busy without spawning one thread per
     // file: on a library of thousands of files that would be thousands of stacks.
@@ -225,6 +236,7 @@ fn run_group(
         let tx = tx.clone();
         let pause = pause.clone();
         let backfill = std::sync::Arc::clone(backfill);
+        let visual_backfill = std::sync::Arc::clone(visual_backfill);
         handles.push(std::thread::spawn(move || loop {
             if cancel.is_cancelled() {
                 return;
@@ -259,7 +271,10 @@ fn run_group(
                 tx: tx.clone(),
                 index: base_index + i,
             };
-            let outcome = if backfill.contains(&file.path) {
+            let outcome = if visual_backfill.contains(&file.path) {
+                backfill_visual_file(&tools, &file.path, &cfg, &sink, &cancel)
+                    .map(ScanOutcome::VisualBackfill)
+            } else if backfill.contains(&file.path) {
                 backfill_dense_file(&tools, &file.path, &cfg, &sink, &cancel)
                     .map(ScanOutcome::AiBackfill)
             } else {

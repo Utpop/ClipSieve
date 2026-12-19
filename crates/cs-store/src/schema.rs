@@ -14,10 +14,21 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_V3,
     MIGRATION_V4,
     MIGRATION_V5,
+    MIGRATION_V6,
 ];
 
 /// Version this build writes.
-pub const CURRENT_VERSION: u32 = 5;
+pub const CURRENT_VERSION: u32 = 6;
+
+/// Additional geometric views of every sampled frame.
+///
+/// The original columns keep their meaning; old rows read the new columns as
+/// NULL and are filled by the visual backfill path on the next scan.
+const MIGRATION_V6: &str = "
+ALTER TABLE visual_samples ADD COLUMN phash_rot90 BLOB;
+ALTER TABLE visual_samples ADD COLUMN phash_rot270 BLOB;
+ALTER TABLE visual_samples ADD COLUMN phash_square BLOB;
+";
 
 /// Records shared intervals on the clip timeline alongside the source intervals.
 ///
@@ -235,6 +246,8 @@ pub fn migrate(conn: &Connection) -> Result<u32, StoreError> {
             // Same reasoning as above for the insertion-order column.
         } else if idx == 4 && column_exists(&tx, "pairs", "clip_segments")? {
             // The clip-side interval column is already present.
+        } else if idx == 5 && column_exists(&tx, "visual_samples", "phash_rot90")? {
+            // The geometric-view columns are already present.
         } else {
             tx.execute_batch(sql)?;
         }

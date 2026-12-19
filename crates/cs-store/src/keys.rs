@@ -56,7 +56,10 @@ pub fn settings_key(cfg: &Config) -> String {
     // v4: full duplicates require both-side coverage and stricter visual evidence;
     // partial overlaps below min_share are kept as Similar review candidates, so the
     // visual comparison thresholds and the new similarity floor belong to the key.
-    hasher.update(b"clipsieve-settings-v4");
+    // v5: geometric visual views (rotation/centered square), confirmation evidence
+    // for audio/AI-backed pairs, and rejection of weak audio/AI-only Similar pairs
+    // that fail visual confirmation.
+    hasher.update(b"clipsieve-settings-v5");
     hash_match(&mut hasher, &cfg.match_cfg);
     hash_visual_match(&mut hasher, &cfg.visual);
     hash_audio_match(&mut hasher, &cfg.audio);

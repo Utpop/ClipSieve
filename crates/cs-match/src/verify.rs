@@ -157,6 +157,10 @@ fn hash_frame_list(frames: &[Frame], cfg: &MatchConfig) -> Vec<PdqHash> {
         }
         previous = Some(hash);
         out.push(hash);
+        // Rotation views let a portrait crop corroborate a landscape recording
+        // without relaxing the PDQ distance threshold.
+        out.push(pdq_from_gray32(&gray.rotated90()).0);
+        out.push(pdq_from_gray32(&gray.rotated270()).0);
     }
     out
 }
@@ -232,7 +236,7 @@ mod tests {
         let frames = vec![Frame::Gray32(gray(40))];
         let a = hash_frame_list(&frames, &cfg);
         let b = hash_frame_list(&frames, &cfg);
-        assert_eq!(a.len(), 1);
+        assert_eq!(a.len(), 3, "normal, 90 and 270 degree views");
         assert!((best_pair_similarity(&a, &b) - 1.0).abs() < 1e-6);
     }
 

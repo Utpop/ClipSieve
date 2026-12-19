@@ -163,6 +163,12 @@ pub struct VisualSample {
     pub phash_flipped: PdqHash,
     /// Hash after removing symmetric black bars, for R2.
     pub phash_cropped: Option<PdqHash>,
+    /// Hash of the frame rotated clockwise by 90 degrees.
+    pub phash_rot90: Option<PdqHash>,
+    /// Hash of the frame rotated clockwise by 270 degrees.
+    pub phash_rot270: Option<PdqHash>,
+    /// Hash of the centered square crop, when the source aspect was known.
+    pub phash_square: Option<PdqHash>,
     /// Detected black bars, when the cropped hash exists.
     pub border: Option<Border>,
     /// Hash quality in 0..=100; frames below the configured floor are skipped.

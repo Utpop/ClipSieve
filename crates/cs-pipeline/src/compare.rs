@@ -614,16 +614,15 @@ fn ai_pairs(
     Ok(out)
 }
 
-/// Drops pairs whose visual confirmation contradicts a weak visual-only match.
+/// Confirms candidate pairs with burst frames at the aligned positions.
 ///
-/// Only perceptual-hash-only pairs are checked. A pair backed by shared audio is
-/// never vetoed here, and that is a deliberate limitation rather than an
-/// oversight: the burst search compares frames at the positions the audio pass
-/// reported, and a clip that was re-encoded does not share frame timing with its
-/// source. Measured on the corpus, requiring visual agreement rejected every
-/// genuine sub-clip, because the frames simply never line up even though the audio
-/// match was correct to within ten milliseconds. Audio agreement is the stronger
-/// evidence of the two here, so it wins.
+/// Pure perceptual-hash pairs are kept only when confirmed. Audio/AI-backed pairs
+/// are also checked: a passing verdict contributes a real visual similarity score
+/// to the stored evidence (so credibility is no longer capped at the single-channel
+/// ceiling when the picture agrees); a strong audio/AI match is never vetoed, while
+/// a weak `Similar` pair with no visual corroboration is dropped. Burst hashes now
+/// include 90/270 degree views so a portrait crop can corroborate a landscape
+/// recording without relaxing the PDQ distance threshold.
 fn confirm_pairs(
     tools: &cs_media::MediaTools,
     files: &[CompareInput],
@@ -636,7 +635,7 @@ fn confirm_pairs(
     let total = u64::try_from(pairs.len()).unwrap_or(0).max(1);
     let mut last_bucket = u64::MAX;
     let mut kept: Vec<PairMatch> = Vec::with_capacity(pairs.len());
-    for (step, p) in pairs.drain(..).enumerate() {
+    for (step, mut p) in pairs.drain(..).enumerate() {
         if let Some(sink) = on_progress {
             let done = u64::try_from(step).unwrap_or(0).min(total);
             let bucket = done * 100 / total;
@@ -647,7 +646,7 @@ fn confirm_pairs(
         }
         let audio_backed = p.evidence.algorithms.contains(AlgorithmFlags::AUDIO)
             || p.evidence.algorithms.contains(AlgorithmFlags::AI);
-        if audio_backed || p.evidence.algorithms.contains(AlgorithmFlags::GRAY) {
+        if p.evidence.algorithms.contains(AlgorithmFlags::GRAY) {
             kept.push(p);
             continue;
         }
@@ -689,8 +688,19 @@ fn confirm_pairs(
             cs_match::MatchError::Cancelled => PipelineError::Cancelled,
             other => PipelineError::Match(other),
         })?;
-        if verdict.checks == 0 || verdict.confirmed {
+        if verdict.checks == 0 {
             kept.push(p);
+        } else if verdict.confirmed {
+            if audio_backed {
+                p.evidence.visual_score = p.evidence.visual_score.max(verdict.mean_similarity);
+                p.evidence.algorithms = p.evidence.algorithms.with(AlgorithmFlags::PDQ);
+            }
+            kept.push(p);
+        } else if audio_backed && p.kind == RelationKind::Similar {
+            debug!(
+                a = %p.a, b = %p.b, mean = verdict.mean_similarity, best = verdict.best_similarity,
+                "weak audio/AI-only similar pair rejected by visual confirmation"
+            );
         } else {
             debug!(
                 a = %p.a, b = %p.b, mean = verdict.mean_similarity, best = verdict.best_similarity,
@@ -796,6 +806,9 @@ mod tests {
             phash: hash,
             phash_flipped: hash,
             phash_cropped: None,
+            phash_rot90: None,
+            phash_rot270: None,
+            phash_square: None,
             border: None,
             quality,
         }

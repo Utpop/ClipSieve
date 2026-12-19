@@ -10,7 +10,7 @@ use std::time::Duration;
 use cs_core::fingerprint::{AudioFingerprint, AudioState};
 use cs_core::types::{Gray32, Gray64, MediaInfo, QuantEmbedding, Rgb224};
 use cs_core::{CancelToken, Config, ProgressSink, Stage};
-use cs_fingerprint::{build_samples, classify, plan_sample_times, ChromaWordStream};
+use cs_fingerprint::{build_samples_with_aspect, classify, plan_sample_times, ChromaWordStream};
 use cs_media::MediaTools;
 use cs_store::{FileRow, FileStatus};
 use tracing::{debug, info, warn};
@@ -39,6 +39,54 @@ pub struct DenseBackfill {
     pub dense: Vec<Option<QuantEmbedding>>,
     /// Grid interval recorded alongside the timeline.
     pub dense_interval_ms: u32,
+}
+
+/// Visual samples rebuilt with the current geometric views.
+#[derive(Clone, Debug)]
+pub struct VisualBackfill {
+    /// Replacement visual samples for an already fingerprinted file.
+    pub samples: Vec<cs_core::VisualSample>,
+}
+
+/// Recomputes only the sampled visual hashes for an existing row.
+///
+/// Audio words, dense embeddings and the file row are left untouched. This is the
+/// cheap migration path for adding rotation and centered-square views: it decodes
+/// only the same five sample frames per file, not the whole video again.
+pub fn backfill_visual_file(
+    tools: &MediaTools,
+    path: &Path,
+    cfg: &Config,
+    sink: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<VisualBackfill, PipelineError> {
+    cancel.check().map_err(|_| PipelineError::Cancelled)?;
+    let report = |partial: f32| {
+        let mut p = cs_core::Progress::new(Stage::Hashing, 0, 1);
+        p.partial = partial;
+        sink.report(p);
+    };
+    report(0.05);
+    let info = tools.probe_with(path, cancel)?;
+    let duration_ms = cs_core::time::to_ms(info.duration);
+    let times_ms = plan_sample_times(duration_ms, &cfg.visual);
+    let durations: Vec<Duration> = times_ms
+        .iter()
+        .map(|ms| Duration::from_millis(*ms))
+        .collect();
+    let pairs = match tools.extract_fused_samples(path, &durations, cancel) {
+        Ok(pairs) => pairs,
+        Err(cs_media::MediaError::Cancelled) => return Err(PipelineError::Cancelled),
+        Err(e) => {
+            return Err(PipelineError::Media(e));
+        }
+    };
+    let frames: Vec<Option<Gray32>> = pairs.iter().map(|(g, _)| g.clone()).collect();
+    let analysis: Vec<Gray64> = pairs.into_iter().filter_map(|(_, g)| g).collect();
+    let aspect = Some((info.width, info.height));
+    let samples = build_samples_with_aspect(&times_ms, &frames, &analysis, &cfg.visual, aspect);
+    report(1.0);
+    Ok(VisualBackfill { samples })
 }
 
 /// Probes and computes only the dense AI embeddings for a file whose visual and
@@ -126,7 +174,13 @@ pub fn scan_file(
     };
     let frames: Vec<Option<Gray32>> = pairs.iter().map(|(g, _)| g.clone()).collect();
     let analysis: Vec<Gray64> = pairs.into_iter().filter_map(|(_, g)| g).collect();
-    let samples = build_samples(&times_ms, &frames, &analysis, &cfg.visual);
+    let samples = build_samples_with_aspect(
+        &times_ms,
+        &frames,
+        &analysis,
+        &cfg.visual,
+        Some((info.width, info.height)),
+    );
     report(Stage::Hashing, 0.15);
 
     report(Stage::Hashing, 0.15);

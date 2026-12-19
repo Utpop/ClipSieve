@@ -199,12 +199,17 @@ pub fn put_visual_samples(
     )?;
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO visual_samples (file_id, sample_idx, ts_ms, phash, phash_flip, phash_crop, border_ltrb, quality)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO visual_samples
+                (file_id, sample_idx, ts_ms, phash, phash_flip, phash_crop, border_ltrb, quality,
+                 phash_rot90, phash_rot270, phash_square)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?;
         for (idx, s) in samples.iter().enumerate() {
             let crop = s.phash_cropped.map(PdqHash::to_bytes);
             let border = s.border.map(Border::to_bytes);
+            let rot90 = s.phash_rot90.map(PdqHash::to_bytes);
+            let rot270 = s.phash_rot270.map(PdqHash::to_bytes);
+            let square = s.phash_square.map(PdqHash::to_bytes);
             stmt.execute(params![
                 i64::try_from(file.0).unwrap_or(0),
                 i64::try_from(idx).unwrap_or(i64::MAX),
@@ -214,6 +219,9 @@ pub fn put_visual_samples(
                 crop.as_ref().map(|b| b.as_slice()),
                 border.as_ref().map(|b| b.as_slice()),
                 i64::from(s.quality),
+                rot90.as_ref().map(|b| b.as_slice()),
+                rot270.as_ref().map(|b| b.as_slice()),
+                square.as_ref().map(|b| b.as_slice()),
             ])?;
         }
     }
@@ -227,7 +235,8 @@ pub fn get_visual_samples(
     file: FileId,
 ) -> Result<Vec<VisualSample>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT ts_ms, phash, phash_flip, phash_crop, border_ltrb, quality
+        "SELECT ts_ms, phash, phash_flip, phash_crop, border_ltrb, quality,
+                phash_rot90, phash_rot270, phash_square
          FROM visual_samples WHERE file_id = ?1 ORDER BY sample_idx",
     )?;
     let mut rows = stmt.query([i64::try_from(file.0).unwrap_or(0)])?;
@@ -237,6 +246,9 @@ pub fn get_visual_samples(
         let flip: Vec<u8> = row.get(2)?;
         let crop: Option<Vec<u8>> = row.get(3)?;
         let border: Option<Vec<u8>> = row.get(4)?;
+        let rot90: Option<Vec<u8>> = row.get(6)?;
+        let rot270: Option<Vec<u8>> = row.get(7)?;
+        let square: Option<Vec<u8>> = row.get(8)?;
         out.push(VisualSample {
             ts_ms: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
             phash: PdqHash::from_bytes(&phash).ok_or(StoreError::Corrupt {
@@ -248,11 +260,27 @@ pub fn get_visual_samples(
                 detail: "phash_flip is not 32 bytes".into(),
             })?,
             phash_cropped: crop.as_deref().and_then(PdqHash::from_bytes),
+            phash_rot90: rot90.as_deref().and_then(PdqHash::from_bytes),
+            phash_rot270: rot270.as_deref().and_then(PdqHash::from_bytes),
+            phash_square: square.as_deref().and_then(PdqHash::from_bytes),
             border: border.as_deref().and_then(Border::from_bytes),
             quality: u8::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
         });
     }
     Ok(out)
+}
+
+/// True when a file has visual samples but none of them carries the geometric
+/// rotation views introduced with schema version six.
+pub fn needs_visual_backfill(conn: &Connection, file: FileId) -> Result<bool, StoreError> {
+    let (count, has_views): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*),
+                COALESCE(MAX(CASE WHEN phash_rot90 IS NOT NULL THEN 1 ELSE 0 END), 0)
+         FROM visual_samples WHERE file_id = ?1",
+        [i64::try_from(file.0).unwrap_or(0)],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(count > 0 && has_views == 0)
 }
 
 /// Stores an audio word stream.
@@ -693,6 +721,9 @@ mod tests {
             phash: PdqHash([1, 2, 3, 4]),
             phash_flipped: PdqHash([5, 6, 7, 8]),
             phash_cropped: Some(PdqHash([9, 10, 11, 12])),
+            phash_rot90: Some(PdqHash([13, 14, 15, 16])),
+            phash_rot270: Some(PdqHash([17, 18, 19, 20])),
+            phash_square: Some(PdqHash([21, 22, 23, 24])),
             border: Some(Border {
                 left: 1,
                 right: 1,
@@ -704,6 +735,7 @@ mod tests {
         put_visual_samples(&mut conn, id, &[sample.clone()]).unwrap();
         let back = get_visual_samples(&conn, id).unwrap();
         assert_eq!(back, vec![sample]);
+        assert!(!needs_visual_backfill(&conn, id).unwrap());
     }
 
     #[test]
