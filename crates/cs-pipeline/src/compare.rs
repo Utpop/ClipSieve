@@ -15,7 +15,7 @@ use cs_core::AudioConfig;
 use cs_core::{
     AlgorithmFlags, CancelToken, Config, MatchEvidence, PairMatch, RelationKind, Side, Stage,
 };
-use cs_index::{containment_pairs, duration_pairs, TimedFile};
+use cs_index::{duration_pairs, PairCandidate, TimedFile};
 use cs_match::{ClusterConfig, FileFacts, Track};
 use tracing::{debug, info};
 
@@ -487,18 +487,14 @@ fn ai_pairs(
         }
         return Ok(Vec::new());
     }
-    let timed: Vec<TimedFile> = with_dense
-        .iter()
-        .map(|f| TimedFile {
-            id: f.id,
-            duration_ms: f.duration_ms,
-        })
-        .collect();
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let min_clip_ms = (f64::from(cfg.ai.min_clip_secs) * 1000.0) as u64;
-    // The cap lives in the configuration because a library larger than it silently loses
-    // long file pairs; hitting it is worth a log line rather than a quiet truncation.
-    let candidates = containment_pairs(&timed, min_clip_ms, cfg.ai.max_pairs);
+    let candidates = ai_candidate_pairs(
+        &with_dense,
+        min_clip_ms,
+        cfg.ai.min_consistent_hits,
+        cfg.ai.max_pairs,
+    );
     if candidates.len() >= cfg.ai.max_pairs {
         tracing::warn!(
             pairs = candidates.len(),
@@ -616,6 +612,101 @@ fn ai_pairs(
         sink(Stage::AiMatch, total, total);
     }
     Ok(out)
+}
+
+/// Generates AI candidates from a global Sign-LSH band index instead of pairing
+/// every short file with every longer one.
+///
+/// Each 384-bit signature is split into twelve 32-bit bands. A real near-copy
+/// shares several bands on several distinct frames, while unrelated frames land
+/// in the same bucket only by collision. Candidates are ranked by the number of
+/// distinct clip frames that hit the other file and capped deterministically.
+fn ai_candidate_pairs(
+    files: &[&CompareInput],
+    min_clip_ms: u64,
+    min_hits: u32,
+    max_pairs: usize,
+) -> Vec<PairCandidate> {
+    let eligible: Vec<usize> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.duration_ms >= min_clip_ms && !f.dense.is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    if eligible.len() < 2 || max_pairs == 0 {
+        return Vec::new();
+    }
+    let mut index: HashMap<(u8, u32), Vec<(usize, usize)>> = HashMap::new();
+    for &fi in &eligible {
+        for (frame_idx, frame) in files[fi].dense.iter().enumerate() {
+            let Some(embedding) = frame else { continue };
+            let sig = cs_ai::sign_signature(embedding);
+            for (word_idx, word) in sig.iter().enumerate() {
+                let low = *word as u32;
+                let high = (*word >> 32) as u32;
+                index
+                    .entry(((word_idx * 2) as u8, low))
+                    .or_default()
+                    .push((fi, frame_idx));
+                index
+                    .entry(((word_idx * 2 + 1) as u8, high))
+                    .or_default()
+                    .push((fi, frame_idx));
+            }
+        }
+    }
+    // (short_idx, long_idx) -> number of distinct short frames that hit.
+    let mut counts: HashMap<(usize, usize), u32> = HashMap::new();
+    for &ci in &eligible {
+        let clip = files[ci];
+        for frame in clip.dense.iter().flatten() {
+            let sig = cs_ai::sign_signature(frame);
+            let mut hit_files: Vec<usize> = Vec::new();
+            for (word_idx, word) in sig.iter().enumerate() {
+                let low = *word as u32;
+                let high = (*word >> 32) as u32;
+                for (band, value) in [
+                    ((word_idx * 2) as u8, low),
+                    ((word_idx * 2 + 1) as u8, high),
+                ] {
+                    if let Some(postings) = index.get(&(band, value)) {
+                        for &(other, _) in postings {
+                            if other == ci {
+                                continue;
+                            }
+                            let long = files[other];
+                            let oriented = long.duration_ms > clip.duration_ms
+                                || (long.duration_ms == clip.duration_ms && long.id > clip.id);
+                            if oriented && !hit_files.contains(&other) {
+                                hit_files.push(other);
+                            }
+                        }
+                    }
+                }
+            }
+            for other in hit_files {
+                *counts.entry((ci, other)).or_insert(0) += 1;
+            }
+        }
+    }
+    let need = min_hits.max(1);
+    let mut ranked: Vec<((usize, usize), u32)> =
+        counts.into_iter().filter(|(_, n)| *n >= need).collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(max_pairs);
+    ranked
+        .into_iter()
+        .map(|((ci, li), _)| {
+            let clip = files[ci];
+            let long = files[li];
+            PairCandidate {
+                short: clip.id,
+                long: long.id,
+                short_ms: clip.duration_ms,
+                long_ms: long.duration_ms,
+            }
+        })
+        .collect()
 }
 
 /// Confirms candidate pairs with burst frames at the aligned positions.
@@ -1306,5 +1397,45 @@ mod tests {
         let files = vec![input(1, 60_000, 1), input(2, 30_000, 2)];
         let out = ai_pairs(&files, &Config::default(), &CancelToken::new(), None).unwrap();
         assert!(out.is_empty());
+    }
+    fn dense_embedding(seed: usize) -> cs_core::QuantEmbedding {
+        let mut values = [0i8; 384];
+        let mut state = (seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        for (i, value) in values.iter_mut().enumerate() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *value = if state.wrapping_add(i as u64) & 1 == 0 {
+                127
+            } else {
+                -127
+            };
+        }
+        cs_core::QuantEmbedding::from_slice(&values).unwrap()
+    }
+
+    #[test]
+    fn inverted_ai_index_finds_matching_clip_and_ignores_unrelated() {
+        let mut source = input(1, 150_000, 0);
+        source.dense = std::sync::Arc::new((0..30).map(|i| Some(dense_embedding(i))).collect());
+        let mut clip = input(2, 30_000, 0);
+        clip.dense = std::sync::Arc::new((10..16).map(|i| Some(dense_embedding(i))).collect());
+        let mut unrelated = input(3, 30_000, 0);
+        unrelated.dense =
+            std::sync::Arc::new((100..106).map(|i| Some(dense_embedding(i))).collect());
+        let files = [&source, &clip, &unrelated];
+        let candidates = ai_candidate_pairs(&files, 8_000, 3, 100);
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c.short == FileId(2) && c.long == FileId(1)),
+            "matching clip/source pair missing: {candidates:?}"
+        );
+        assert!(
+            !candidates
+                .iter()
+                .any(|c| c.short == FileId(3) || c.long == FileId(3)),
+            "unrelated file must not become a candidate: {candidates:?}"
+        );
     }
 }
