@@ -143,9 +143,18 @@ fn abort(child: &mut Child) {
 /// [MediaError::Cancelled]). Every exit path reaps the child.
 pub fn run_streaming(
     spec: &SpawnSpec,
-    mut on_chunk: impl FnMut(&[u8]),
+    on_chunk: impl FnMut(&[u8]),
     cancel: &CancelToken,
 ) -> Result<usize, MediaError> {
+    run_streaming_capture(spec, on_chunk, cancel).map(|(bytes, _)| bytes)
+}
+
+/// Like [`run_streaming`], but also returns the captured stderr text.
+pub fn run_streaming_capture(
+    spec: &SpawnSpec,
+    mut on_chunk: impl FnMut(&[u8]),
+    cancel: &CancelToken,
+) -> Result<(usize, String), MediaError> {
     let mut child = spawn(spec)?;
     let stdout = child
         .stdout
@@ -235,7 +244,7 @@ pub fn run_streaming(
             stderr: stderr_text.trim().to_string(),
         });
     }
-    Ok(total)
+    Ok((total, stderr_text))
 }
 
 /// Runs a child to completion and collects all of its output.

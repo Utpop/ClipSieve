@@ -630,18 +630,14 @@ fn tasks_content(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, pal
                         .text_style(egui::TextStyle::Body)
                         .color(palette.text_weak),
                     );
-                    if task.paused {
-                        ui.label(
-                            RichText::new("已暂停 · 继续后重新估算")
-                                .text_style(egui::TextStyle::Body)
-                                .color(theme::WARN),
-                        );
-                    } else if let Some(eta) = task.eta() {
-                        ui.label(
-                            RichText::new(format!("剩余 {}", short_duration(eta)))
-                                .text_style(egui::TextStyle::Body)
-                                .color(palette.text_weak),
-                        );
+                    if !task.paused {
+                        if let Some(eta) = task.eta() {
+                            ui.label(
+                                RichText::new(format!("剩余 {}", short_duration(eta)))
+                                    .text_style(egui::TextStyle::Body)
+                                    .color(palette.text_weak),
+                            );
+                        }
                     }
                 });
                 if let Some(path) = &task.current {
@@ -3450,8 +3446,8 @@ mod tests {
         let text = render_page(Page::Tasks, &mut state);
         assert!(text.contains("扫描 已暂停"), "paused title missing: {text}");
         assert!(
-            text.contains("已暂停 · 继续后重新估算"),
-            "paused status must replace the countdown: {text}"
+            !text.contains("继续后重新估算"),
+            "the paused hint next to the metrics must stay removed: {text}"
         );
         assert!(
             !text.contains("剩余"),

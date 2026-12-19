@@ -9,7 +9,7 @@ use tracing::{debug, warn};
 
 use crate::args::{self, SampleKind};
 use crate::error::MediaError;
-use crate::proc::{run_capture, run_streaming, watchdog_window, SpawnSpec};
+use crate::proc::{run_capture, run_streaming, run_streaming_capture, watchdog_window, SpawnSpec};
 use crate::version::{banner, locate, FfmpegVersion};
 
 /// Both analysis frames for one timestamp, as produced by fused extraction.
@@ -89,44 +89,52 @@ impl MediaTools {
 
     /// Lists video keyframe presentation times in milliseconds.
     ///
-    /// This reads packet headers only (no frame decode) so it is cheap enough to
-    /// attach real timestamps to existing dense timelines without re-running AI
-    /// inference.
+    /// Decodes only keyframes at 32x32 grayscale and reads their real PTS from
+    /// ffmpeg `showinfo`. Streaming resets the inactivity watchdog on every
+    /// decoded frame, so huge slow files cannot hit a fixed total timeout.
     pub fn keyframe_timestamps(
         &self,
         path: &Path,
         cancel: &CancelToken,
     ) -> Result<Vec<u64>, MediaError> {
-        let mut args: Vec<std::ffi::OsString> = vec![
-            "-v".into(),
-            "error".into(),
-            "-select_streams".into(),
-            "v:0".into(),
-            "-show_packets".into(),
-            "-show_entries".into(),
-            "packet=pts_time,flags".into(),
-            "-of".into(),
-            "csv=p=0".into(),
+        let args: Vec<std::ffi::OsString> = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "info".into(),
+            "-nostats".into(),
+            "-nostdin".into(),
+            "-skip_frame".into(),
+            "nokey".into(),
+            "-an".into(),
+            "-sn".into(),
+            "-dn".into(),
+            "-i".into(),
+            path.as_os_str().to_os_string(),
+            "-vf".into(),
+            "scale=32:32:flags=area,format=gray,showinfo".into(),
+            "-f".into(),
+            "rawvideo".into(),
+            "pipe:1".into(),
         ];
-        args.push(path.as_os_str().to_os_string());
-        let spec = SpawnSpec::new(self.ffprobe.clone(), args, "ffprobe")
-            // Packet scanning on large 4K files is I/O bound; several backfill
-            // workers can compete for the same disk, so give the metadata pass
-            // the full watchdog ceiling instead of the 60-second minimum.
+        let spec = SpawnSpec::new(self.ffmpeg.clone(), args, "ffmpeg")
             .with_window(self.window(Duration::from_secs(360)))
             .with_max_out_bytes(16 * 1024 * 1024);
-        let out = run_capture(&spec, cancel)?;
-        let text = String::from_utf8_lossy(&out.stdout);
+        let mut bytes = 0usize;
+        let (_ignored, text) = run_streaming_capture(&spec, |chunk| bytes += chunk.len(), cancel)?;
+        let _ = bytes;
         let mut times: Vec<u64> = Vec::new();
         for line in text.lines() {
-            let line = line.trim();
-            let Some((pts, flags)) = line.split_once(',') else {
-                continue;
-            };
-            if !flags.contains('K') {
+            if !line.contains("Parsed_showinfo") {
                 continue;
             }
-            let Ok(seconds) = pts.parse::<f64>() else {
+            let Some(idx) = line.find("pts_time:") else {
+                continue;
+            };
+            let rest = &line[idx + "pts_time:".len()..];
+            let Some(token) = rest.split_whitespace().next() else {
+                continue;
+            };
+            let Ok(seconds) = token.parse::<f64>() else {
                 continue;
             };
             if seconds.is_finite() && seconds >= 0.0 {
