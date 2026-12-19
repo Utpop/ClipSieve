@@ -443,7 +443,17 @@ fn tasks_content(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, pal
                     if !state.disabled_excludes.remove(&dir) {
                         state.disabled_excludes.insert(dir);
                     }
-                    ctx.action = AppAction::SaveSession;
+                    if state
+                        .task
+                        .as_ref()
+                        .is_some_and(|task| task.kind == crate::state::TaskKind::Scan)
+                    {
+                        // A running scan already holds its exclusion snapshot.
+                        // Stop it so the new exclusion takes effect on the next start.
+                        ctx.action = AppAction::Stop;
+                    } else {
+                        ctx.action = AppAction::SaveSession;
+                    }
                 }
                 if let Some(index) = remove_root {
                     if index < state.roots.len() {
@@ -457,7 +467,15 @@ fn tasks_content(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, pal
                     if index < state.excludes.len() {
                         let removed = state.excludes.remove(index);
                         state.disabled_excludes.remove(&removed);
-                        ctx.action = AppAction::SaveSession;
+                        if state
+                            .task
+                            .as_ref()
+                            .is_some_and(|task| task.kind == crate::state::TaskKind::Scan)
+                        {
+                            ctx.action = AppAction::Stop;
+                        } else {
+                            ctx.action = AppAction::SaveSession;
+                        }
                     }
                 }
             }
@@ -482,7 +500,7 @@ fn tasks_content(ui: &mut Ui, ctx: &mut UiContext<'_>, state: &mut AppState, pal
                 "添加排除目录",
                 palette.text_weak,
                 false,
-                !state.roots.is_empty(),
+                !state.roots.is_empty() && !state.is_busy(),
             )
             .on_hover_text("选中的目录及其子目录不会进入扫描；嵌套在扫描目录下的排除项显示为子行")
             .clicked()

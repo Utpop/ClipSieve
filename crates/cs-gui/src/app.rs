@@ -679,6 +679,7 @@ impl ClipSieveApp {
                     task.stopping = true;
                 }
                 self.engine.send(Command::Cancel);
+                self.session_writer.mark_dirty();
             }
             AppAction::Reload => self.engine.send(Command::Reload),
             AppAction::Export => {

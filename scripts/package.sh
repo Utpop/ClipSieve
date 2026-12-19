@@ -17,7 +17,7 @@
 set -euo pipefail
 
 # The default tracks the workspace version; pass a version to override it.
-VERSION="${1:-0.3.25}"
+VERSION="${1:-0.3.26}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET="${CARGO_TARGET_DIR:-C:/cs-target}"
 OUT="$ROOT/EXE"
