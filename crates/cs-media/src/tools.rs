@@ -110,7 +110,10 @@ impl MediaTools {
         ];
         args.push(path.as_os_str().to_os_string());
         let spec = SpawnSpec::new(self.ffprobe.clone(), args, "ffprobe")
-            .with_window(self.window(Duration::from_secs(1)))
+            // Packet scanning on large 4K files is I/O bound; several backfill
+            // workers can compete for the same disk, so give the metadata pass
+            // the full watchdog ceiling instead of the 60-second minimum.
+            .with_window(self.window(Duration::from_secs(60)))
             .with_max_out_bytes(16 * 1024 * 1024);
         let out = run_capture(&spec, cancel)?;
         let text = String::from_utf8_lossy(&out.stdout);
