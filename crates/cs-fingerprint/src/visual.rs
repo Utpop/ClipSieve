@@ -1,7 +1,7 @@
 //! Assembles a full visual fingerprint for one file.
 
-use cs_core::fingerprint::{Border, VisualSample};
-use cs_core::types::{Gray32, Gray64};
+use cs_core::fingerprint::{Border, DenseVisualSample, VisualSample};
+use cs_core::types::{Gray32, Gray64, Rgb224};
 use cs_core::VisualConfig;
 
 use crate::align::sample_times;
@@ -174,6 +174,21 @@ pub fn plan_sample_times(duration_ms: u64, cfg: &VisualConfig) -> Vec<u64> {
         cfg.sampling_window_end,
         cfg.max_sampling_duration_s,
     )
+}
+
+/// Computes the dense-frame PDQ views from an already decoded RGB224 frame.
+#[must_use]
+pub fn dense_visual_from_rgb224(frame: &Rgb224) -> DenseVisualSample {
+    let gray = Gray32::from_rgb224(frame);
+    let (phash, quality) = pdq_from_gray32(&gray);
+    let (rot90, _) = pdq_from_gray32(&gray.rotated90());
+    let (rot270, _) = pdq_from_gray32(&gray.rotated270());
+    DenseVisualSample {
+        phash,
+        phash_rot90: Some(rot90),
+        phash_rot270: Some(rot270),
+        quality,
+    }
 }
 
 /// Counts how many usable samples agree between two lists.

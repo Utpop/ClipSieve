@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use cs_core::fingerprint::{AudioFingerprint, Border, VisualSample};
+use cs_core::fingerprint::{AudioFingerprint, Border, DenseVisualSample, VisualSample};
 use cs_core::types::{AudioWord, FileId, PdqHash, QuantEmbedding};
 use cs_core::{Group, GroupMember, MemberRole, PairMatch, RelationKind, Side, TimeRange};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -521,6 +521,101 @@ pub fn update_dense_timestamps(
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Replaces the dense PDQ sequence of a file.
+pub fn put_dense_visual(
+    conn: &mut Connection,
+    file: FileId,
+    samples: &[Option<DenseVisualSample>],
+    timestamps: &[u64],
+) -> Result<(), StoreError> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "DELETE FROM dense_visual WHERE file_id = ?1",
+        [i64::try_from(file.0).unwrap_or(0)],
+    )?;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO dense_visual (file_id, frame_idx, ts_ms, phash, phash_rot90, phash_rot270, quality)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        for (idx, sample) in samples.iter().enumerate() {
+            let Some(s) = sample else { continue };
+            let rot90 = s.phash_rot90.map(PdqHash::to_bytes);
+            let rot270 = s.phash_rot270.map(PdqHash::to_bytes);
+            stmt.execute(params![
+                i64::try_from(file.0).unwrap_or(0),
+                i64::try_from(idx).unwrap_or(i64::MAX),
+                i64::try_from(timestamps.get(idx).copied().unwrap_or(0)).unwrap_or(0),
+                s.phash.to_bytes().as_slice(),
+                rot90.as_ref().map(|b| b.as_slice()),
+                rot270.as_ref().map(|b| b.as_slice()),
+                i64::from(s.quality),
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Reads the dense PDQ sequence and its timestamps.
+pub fn get_dense_visual(
+    conn: &Connection,
+    file: FileId,
+) -> Result<(Vec<Option<DenseVisualSample>>, Vec<u64>), StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT frame_idx, ts_ms, phash, phash_rot90, phash_rot270, quality
+         FROM dense_visual WHERE file_id = ?1 ORDER BY frame_idx",
+    )?;
+    let mut rows = stmt.query([i64::try_from(file.0).unwrap_or(0)])?;
+    let mut raw = Vec::new();
+    let mut max = 0usize;
+    while let Some(row) = rows.next()? {
+        let idx = usize::try_from(row.get::<_, i64>(0)?).unwrap_or(0);
+        let ts = u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0);
+        let phash: Vec<u8> = row.get(2)?;
+        let rot90: Option<Vec<u8>> = row.get(3)?;
+        let rot270: Option<Vec<u8>> = row.get(4)?;
+        let quality = u8::try_from(row.get::<_, i64>(5)?).unwrap_or(0);
+        let Some(phash) = PdqHash::from_bytes(&phash) else {
+            return Err(StoreError::Corrupt {
+                table: "dense_visual",
+                detail: "phash is not 32 bytes".into(),
+            });
+        };
+        max = max.max(idx);
+        raw.push((
+            idx,
+            ts,
+            DenseVisualSample {
+                phash,
+                phash_rot90: rot90.as_deref().and_then(PdqHash::from_bytes),
+                phash_rot270: rot270.as_deref().and_then(PdqHash::from_bytes),
+                quality,
+            },
+        ));
+    }
+    if raw.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut samples = vec![None; max + 1];
+    let mut times = vec![0u64; max + 1];
+    for (idx, ts, sample) in raw {
+        samples[idx] = Some(sample);
+        times[idx] = ts;
+    }
+    Ok((samples, times))
+}
+
+/// True when a dense PDQ sequence is stored for this file.
+pub fn has_dense_visual(conn: &Connection, file: FileId) -> Result<bool, StoreError> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM dense_visual WHERE file_id = ?1",
+        [i64::try_from(file.0).unwrap_or(0)],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
 }
 
 /// Per-file fingerprint counters, used by the desktop detail panel.

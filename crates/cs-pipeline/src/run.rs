@@ -245,6 +245,7 @@ pub fn run_scan(
     let mut backfill_paths: HashSet<PathBuf> = HashSet::new();
     let mut visual_paths: HashSet<PathBuf> = HashSet::new();
     let mut timestamp_paths: HashMap<PathBuf, (u32, usize)> = HashMap::new();
+    let mut dense_visual_paths: HashSet<PathBuf> = HashSet::new();
     let mut cached = 0usize;
     for f in found {
         let Some(row) = cs_store::find_file(&conn, &f.path)? else {
@@ -292,6 +293,11 @@ pub fn run_scan(
                     let count = cs_store::dense_frame_count(&conn, row.id)?;
                     timestamp_paths.insert(f.path.clone(), (interval, count));
                     todo.push(f);
+                } else if row.status != FileStatus::DecodeFailed
+                    && !cs_store::has_dense_visual(&conn, row.id)?
+                {
+                    dense_visual_paths.insert(f.path.clone());
+                    todo.push(f);
                 } else {
                     cached += 1;
                 }
@@ -307,6 +313,8 @@ pub fn run_scan(
                     let interval = cs_store::get_dense_interval(&conn, row.id)?.unwrap_or(5000);
                     let count = cs_store::dense_frame_count(&conn, row.id)?;
                     timestamp_paths.insert(f.path.clone(), (interval, count));
+                } else if !cs_store::has_dense_visual(&conn, row.id)? {
+                    dense_visual_paths.insert(f.path.clone());
                 } else {
                     backfill_paths.insert(f.path.clone());
                 }
@@ -338,6 +346,12 @@ pub fn run_scan(
                     .get(&file.path)
                     .map(|meta| (file.path.clone(), *meta))
             })
+            .collect();
+        group.dense_visual_backfill = group
+            .files
+            .iter()
+            .filter(|file| dense_visual_paths.contains(&file.path))
+            .map(|file| file.path.clone())
             .collect();
     }
     let ai_backfills = backfill_paths.len();
@@ -470,6 +484,14 @@ pub fn run_scan(
                             &scanned_file.dense_timestamps,
                         )?;
                     }
+                    if let Some(dense_visual) = scanned_file.dense_visual {
+                        cs_store::put_dense_visual(
+                            &mut conn,
+                            id,
+                            &dense_visual,
+                            &scanned_file.dense_timestamps,
+                        )?;
+                    }
                     scanned += 1;
                     if scanned_file.audio.state == cs_core::AudioState::Failed {
                         failed += 1;
@@ -496,6 +518,12 @@ pub fn run_scan(
                             row.id,
                             backfill.dense_interval_ms,
                             &backfill.dense,
+                            &backfill.dense_timestamps,
+                        )?;
+                        cs_store::put_dense_visual(
+                            &mut conn,
+                            row.id,
+                            &backfill.dense_visual,
                             &backfill.dense_timestamps,
                         )?;
                         scanned += 1;
@@ -563,6 +591,35 @@ pub fn run_scan(
                             RunEvent::FileFailed {
                                 path: result.path,
                                 error: "补齐稠密帧时间戳时找不到对应文件记录".into(),
+                            },
+                        );
+                    }
+                }
+                Ok(ScanOutcome::DenseVisualBackfill(backfill)) => {
+                    if let Some(row) = cs_store::find_file(&conn, &result.path)? {
+                        cs_store::put_dense_visual(
+                            &mut conn,
+                            row.id,
+                            &backfill.dense_visual,
+                            &backfill.timestamps,
+                        )?;
+                        scanned += 1;
+                        send(
+                            tx,
+                            RunEvent::FileStored {
+                                index: result.index,
+                                total,
+                                id: row.id,
+                                path: result.path,
+                            },
+                        );
+                    } else {
+                        failed += 1;
+                        send(
+                            tx,
+                            RunEvent::FileFailed {
+                                path: result.path,
+                                error: "补齐稠密画面序列时找不到对应文件记录".into(),
                             },
                         );
                     }
@@ -699,6 +756,7 @@ pub fn run_compare(
         let samples = cs_store::get_visual_samples(&conn, row.id)?;
         let audio = cs_store::get_audio(&conn, row.id)?;
         let (dense, dense_timestamps) = cs_store::get_dense_with_times(&conn, row.id)?;
+        let (dense_visual, dense_visual_timestamps) = cs_store::get_dense_visual(&conn, row.id)?;
         let (words, wps, usable) = match &audio {
             Some(a) => (a.words.clone(), a.words_per_sec, a.state.is_usable()),
             None => (Vec::new(), cfg.audio.words_per_sec(), false),
@@ -729,6 +787,8 @@ pub fn run_compare(
             dense: std::sync::Arc::new(dense),
             dense_interval_ms: interval,
             dense_timestamps: Some(std::sync::Arc::new(dense_timestamps)),
+            dense_visual: std::sync::Arc::new(dense_visual),
+            dense_visual_timestamps: Some(std::sync::Arc::new(dense_visual_timestamps)),
         });
     }
     send(

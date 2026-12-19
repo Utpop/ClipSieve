@@ -19,5 +19,6 @@ pub use chroma::{classify, ChromaWordStream};
 pub use error::FingerprintError;
 pub use pdq::{pdq_from_flipped, pdq_from_gray32, quality_of};
 pub use visual::{
-    build_samples, build_samples_with_aspect, count_matches, plan_sample_times, MatchCounts,
+    build_samples, build_samples_with_aspect, count_matches, dense_visual_from_rgb224,
+    plan_sample_times, MatchCounts,
 };

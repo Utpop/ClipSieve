@@ -104,6 +104,32 @@ impl Gray32 {
         Self(out)
     }
 
+    /// Downsamples a 224x224 RGB frame to 32x32 grayscale by 7x7 area averaging.
+    #[must_use]
+    pub fn from_rgb224(frame: &Rgb224) -> Self {
+        let mut out = Box::new([0u8; 1024]);
+        let src = frame.as_slice();
+        for oy in 0..32 {
+            for ox in 0..32 {
+                let mut sum = 0u32;
+                for dy in 0..7 {
+                    let y = oy * 7 + dy;
+                    for dx in 0..7 {
+                        let x = ox * 7 + dx;
+                        let i = (y * 224 + x) * 3;
+                        let luma = (77 * u32::from(src[i])
+                            + 150 * u32::from(src[i + 1])
+                            + 29 * u32::from(src[i + 2]))
+                            >> 8;
+                        sum += luma;
+                    }
+                }
+                out[oy * 32 + ox] = (sum / 49) as u8;
+            }
+        }
+        Self(out)
+    }
+
     /// Mean luma of the frame, in 0..=255.
     #[must_use]
     pub fn mean_luma(&self) -> f64 {

@@ -16,10 +16,25 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_V5,
     MIGRATION_V6,
     MIGRATION_V7,
+    MIGRATION_V8,
 ];
 
 /// Version this build writes.
-pub const CURRENT_VERSION: u32 = 7;
+pub const CURRENT_VERSION: u32 = 8;
+
+/// Dense perceptual-hash sequence sampled on the same keyframe grid as AI.
+const MIGRATION_V8: &str = "
+CREATE TABLE IF NOT EXISTS dense_visual (
+    file_id   INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    frame_idx INTEGER NOT NULL,
+    ts_ms     INTEGER NOT NULL,
+    phash     BLOB    NOT NULL,
+    phash_rot90 BLOB,
+    phash_rot270 BLOB,
+    quality   INTEGER NOT NULL,
+    PRIMARY KEY (file_id, frame_idx)
+) WITHOUT ROWID;
+";
 
 /// Real presentation timestamps for dense embedding frames.
 ///
@@ -259,6 +274,8 @@ pub fn migrate(conn: &Connection) -> Result<u32, StoreError> {
             // The geometric-view columns are already present.
         } else if idx == 6 && column_exists(&tx, "dense_frames", "ts_ms")? {
             // Real dense timestamps are already present.
+        } else if idx == 7 && column_exists(&tx, "dense_visual", "phash")? {
+            // Dense visual table already exists.
         } else {
             tx.execute_batch(sql)?;
         }

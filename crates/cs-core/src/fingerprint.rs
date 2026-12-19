@@ -183,6 +183,19 @@ impl VisualSample {
     }
 }
 
+/// One dense keyframe's perceptual hashes used by the visual sequence channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DenseVisualSample {
+    /// Primary perceptual hash.
+    pub phash: PdqHash,
+    /// Clockwise 90 degree view.
+    pub phash_rot90: Option<PdqHash>,
+    /// Clockwise 270 degree view.
+    pub phash_rot270: Option<PdqHash>,
+    /// Quality in 0..=100.
+    pub quality: u8,
+}
+
 /// Dense embedding timeline used by the sub-clip matcher.
 ///
 /// Empty slots are preserved so that index to timestamp mapping stays trivial.

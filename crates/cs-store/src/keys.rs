@@ -59,7 +59,7 @@ pub fn settings_key(cfg: &Config) -> String {
     // v5: geometric visual views (rotation/centered square), confirmation evidence
     // for audio/AI-backed pairs, and rejection of weak audio/AI-only Similar pairs
     // that fail visual confirmation.
-    hasher.update(b"clipsieve-settings-v5");
+    hasher.update(b"clipsieve-settings-v6");
     hash_match(&mut hasher, &cfg.match_cfg);
     hash_visual_match(&mut hasher, &cfg.visual);
     hash_audio_match(&mut hasher, &cfg.audio);

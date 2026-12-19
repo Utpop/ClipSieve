@@ -7,10 +7,13 @@
 use std::path::Path;
 use std::time::Duration;
 
-use cs_core::fingerprint::{AudioFingerprint, AudioState};
+use cs_core::fingerprint::{AudioFingerprint, AudioState, DenseVisualSample};
 use cs_core::types::{Gray32, Gray64, MediaInfo, QuantEmbedding, Rgb224};
 use cs_core::{CancelToken, Config, ProgressSink, Stage};
-use cs_fingerprint::{build_samples_with_aspect, classify, plan_sample_times, ChromaWordStream};
+use cs_fingerprint::{
+    build_samples_with_aspect, classify, dense_visual_from_rgb224, plan_sample_times,
+    ChromaWordStream,
+};
 use cs_media::MediaTools;
 use cs_store::{FileRow, FileStatus};
 use tracing::{debug, info, warn};
@@ -32,6 +35,8 @@ pub struct ScannedFile {
     pub dense_interval_ms: u32,
     /// Real timestamp of each dense slot; empty when AI did not run.
     pub dense_timestamps: Vec<u64>,
+    /// Dense perceptual-hash sequence on the keyframe grid.
+    pub dense_visual: Option<Vec<Option<DenseVisualSample>>>,
 }
 
 /// Dense embedding timeline produced by an AI-only backfill pass.
@@ -43,6 +48,47 @@ pub struct DenseBackfill {
     pub dense_interval_ms: u32,
     /// Real timestamp of each dense slot.
     pub dense_timestamps: Vec<u64>,
+    /// Dense perceptual-hash sequence on the keyframe grid.
+    pub dense_visual: Vec<Option<DenseVisualSample>>,
+}
+
+/// Dense perceptual-hash sequence rebuilt without running AI inference.
+#[derive(Clone, Debug)]
+pub struct DenseVisualBackfill {
+    /// Dense PDQ samples on the keyframe grid.
+    pub dense_visual: Vec<Option<DenseVisualSample>>,
+    /// Sampling interval in milliseconds.
+    pub interval_ms: u32,
+    /// Real timestamp per slot.
+    pub timestamps: Vec<u64>,
+}
+
+/// Rebuilds the dense PDQ sequence by decoding keyframes only, with no ONNX run.
+pub fn backfill_dense_visual_file(
+    tools: &MediaTools,
+    path: &Path,
+    cfg: &Config,
+    sink: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<DenseVisualBackfill, PipelineError> {
+    cancel.check().map_err(|_| PipelineError::Cancelled)?;
+    let report = |partial: f32| {
+        let mut p = cs_core::Progress::new(Stage::Hashing, 0, 1);
+        p.partial = partial;
+        sink.report(p);
+    };
+    report(0.05);
+    let info = tools.probe_with(path, cancel)?;
+    let (dense_visual, interval, timestamps) =
+        sample_dense_visual_only(tools, path, &info, cfg, cancel, |fraction| {
+            report(0.05 + 0.95 * fraction);
+        })?;
+    report(1.0);
+    Ok(DenseVisualBackfill {
+        dense_visual,
+        interval_ms: u32::try_from(interval).unwrap_or(5000),
+        timestamps,
+    })
 }
 
 /// Real timestamps rebuilt for an existing dense timeline without re-embedding.
@@ -164,7 +210,7 @@ pub fn backfill_dense_file(
     report(0.03);
     let info = tools.probe_with(path, cancel)?;
     report(0.08);
-    let (dense, interval, timestamps) =
+    let (dense, interval, timestamps, dense_visual) =
         sample_dense(tools, path, &info, cfg, cancel, |fraction| {
             report(0.08 + 0.92 * fraction);
         })?;
@@ -173,6 +219,7 @@ pub fn backfill_dense_file(
         dense,
         dense_interval_ms: u32::try_from(interval).unwrap_or(5000),
         dense_timestamps: timestamps,
+        dense_visual,
     })
 }
 
@@ -262,11 +309,8 @@ pub fn scan_file(
     };
     report(Stage::Hashing, 0.55);
 
-    let mut dense = None;
-    let mut dense_interval_ms = 5000u32;
-    let mut dense_timestamps = Vec::new();
-    if cfg.ai.enabled {
-        let (frames, interval, timestamps) = match sample_dense(
+    let (dense, dense_interval_ms, dense_timestamps, dense_visual) = if cfg.ai.enabled {
+        let (frames, interval, timestamps, visual) = match sample_dense(
             tools,
             path,
             &info,
@@ -293,10 +337,47 @@ pub fn scan_file(
             }
             Err(e) => return Err(e),
         };
-        dense = Some(frames);
-        dense_interval_ms = u32::try_from(interval).unwrap_or(5000);
-        dense_timestamps = timestamps;
-    }
+        (
+            Some(frames),
+            u32::try_from(interval).unwrap_or(5000),
+            timestamps,
+            Some(visual),
+        )
+    } else {
+        let (visual, interval, timestamps) = match sample_dense_visual_only(
+            tools,
+            path,
+            &info,
+            cfg,
+            cancel,
+            |fraction| {
+                report(Stage::Hashing, 0.55 + 0.45 * fraction);
+            },
+        ) {
+            Ok(result) => result,
+            Err(PipelineError::Cancelled) => return Err(PipelineError::Cancelled),
+            Err(PipelineError::Media(cs_media::MediaError::Cancelled)) => {
+                return Err(PipelineError::Cancelled)
+            }
+            Err(PipelineError::Media(e)) => {
+                warn!(path = %path.display(), error = %e, "dense visual extraction failed; recording failed file");
+                return Ok(failed_row(
+                    path,
+                    size,
+                    mtime_ns,
+                    decode_failure_summary(&e),
+                    cfg,
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        (
+            None,
+            u32::try_from(interval).unwrap_or(5000),
+            timestamps,
+            Some(visual),
+        )
+    };
     report(Stage::Hashing, 1.0);
 
     let status = match audio.state {
@@ -333,6 +414,7 @@ pub fn scan_file(
         dense,
         dense_interval_ms,
         dense_timestamps,
+        dense_visual,
     })
 }
 
@@ -390,6 +472,7 @@ fn failed_row(path: &Path, size: u64, mtime_ns: i64, detail: String, cfg: &Confi
         dense: None,
         dense_interval_ms: 5000,
         dense_timestamps: Vec::new(),
+        dense_visual: None,
     }
 }
 
@@ -440,7 +523,12 @@ fn fingerprint_audio(
     })
 }
 
-type DenseSample = (Vec<Option<QuantEmbedding>>, u64, Vec<u64>);
+type DenseSample = (
+    Vec<Option<QuantEmbedding>>,
+    u64,
+    Vec<u64>,
+    Vec<Option<DenseVisualSample>>,
+);
 
 /// Samples the dense embedding grid used by the sub-clip matcher.
 fn sample_dense(
@@ -459,6 +547,8 @@ fn sample_dense(
     );
     let slots = usize::try_from(duration_ms / source_interval.max(1)).unwrap_or(0) + 1;
     let mut timeline: Vec<Option<QuantEmbedding>> =
+        vec![None; slots.min(cfg.ai.max_frames_per_file)];
+    let mut visual_timeline: Vec<Option<DenseVisualSample>> =
         vec![None; slots.min(cfg.ai.max_frames_per_file)];
 
     // Frames are embedded in batches as they arrive rather than collected first. A
@@ -489,6 +579,10 @@ fn sample_dense(
             if embed_error.is_some() {
                 return;
             }
+            let idx = usize::try_from(ts / source_interval.max(1)).unwrap_or(0);
+            if let Some(slot) = visual_timeline.get_mut(idx) {
+                *slot = Some(dense_visual_from_rgb224(&frame));
+            }
             pending.push((ts, frame));
             if pending.len() >= cfg.ai.max_batch.max(1) {
                 if let Err(e) =
@@ -507,6 +601,55 @@ fn sample_dense(
         return Err(e);
     }
     embed_pending(&model, cfg, &mut pending, &mut timeline, source_interval)?;
+    let keyframes = tools.keyframe_timestamps(path, cancel)?;
+    let timestamps = map_grid_to_keyframes(
+        u32::try_from(source_interval).unwrap_or(5000),
+        timeline.len(),
+        &keyframes,
+    );
+    progress(1.0);
+    Ok((timeline, source_interval, timestamps, visual_timeline))
+}
+
+/// Samples dense PDQ frames only (no ONNX inference) for AI-disabled files and
+/// for backfilling old rows. Uses the same keyframe grid and timestamps as AI.
+type DenseVisualResult = (Vec<Option<DenseVisualSample>>, u64, Vec<u64>);
+
+fn sample_dense_visual_only(
+    tools: &MediaTools,
+    path: &Path,
+    info: &MediaInfo,
+    cfg: &Config,
+    cancel: &CancelToken,
+    mut progress: impl FnMut(f32),
+) -> Result<DenseVisualResult, PipelineError> {
+    let duration_ms = cs_core::time::to_ms(info.duration);
+    let (source_interval, _) = cs_ai::grid_intervals(
+        duration_ms,
+        cfg.ai.max_frames_per_file,
+        cfg.ai.base_interval_secs,
+    );
+    let slots = usize::try_from(duration_ms / source_interval.max(1)).unwrap_or(0) + 1;
+    let slot_count = slots.min(cfg.ai.max_frames_per_file);
+    let mut timeline: Vec<Option<DenseVisualSample>> = vec![None; slot_count];
+    let interval = Duration::from_millis(source_interval);
+    let expected = slot_count.max(1) as f32;
+    let mut count = 0usize;
+    tools.stream_dense_frames(
+        path,
+        interval,
+        cfg.ai.max_frames_per_file,
+        info.duration,
+        &mut |ts, frame| {
+            let idx = usize::try_from(ts / source_interval.max(1)).unwrap_or(0);
+            if let Some(slot) = timeline.get_mut(idx) {
+                *slot = Some(dense_visual_from_rgb224(&frame));
+            }
+            count += 1;
+            progress((count as f32 / expected).min(0.99));
+        },
+        cancel,
+    )?;
     let keyframes = tools.keyframe_timestamps(path, cancel)?;
     let timestamps = map_grid_to_keyframes(
         u32::try_from(source_interval).unwrap_or(5000),

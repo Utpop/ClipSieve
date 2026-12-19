@@ -6,7 +6,7 @@
 //! embedding timeline, which is the only pass that finds a short excerpt of a
 //! long recording without any shared audio.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use cs_core::fingerprint::DenseTimeline;
@@ -122,6 +122,10 @@ pub struct CompareInput {
     pub dense_interval_ms: u32,
     /// Real timestamp per dense slot; None falls back to the nominal grid.
     pub dense_timestamps: Option<std::sync::Arc<Vec<u64>>>,
+    /// Dense perceptual-hash sequence on the keyframe grid.
+    pub dense_visual: std::sync::Arc<Vec<Option<cs_core::fingerprint::DenseVisualSample>>>,
+    /// Real timestamp per dense visual slot.
+    pub dense_visual_timestamps: Option<std::sync::Arc<Vec<u64>>>,
 }
 
 impl CompareInput {
@@ -309,6 +313,7 @@ pub fn compare_with_progress(
         sink(Stage::AiMatch);
     }
     pairs.extend(ai_pairs(files, cfg, cancel, on_progress)?);
+    pairs.extend(dense_visual_pairs(files, cfg, cancel, on_progress)?);
 
     pairs = dedup_pairs(pairs);
     if let Some(tools) = tools {
@@ -810,6 +815,227 @@ fn confirm_pairs(
     Ok(())
 }
 
+fn pdq_view(
+    sample: &cs_core::fingerprint::DenseVisualSample,
+    view: u8,
+) -> Option<cs_core::PdqHash> {
+    match view {
+        0 => Some(sample.phash),
+        1 => sample.phash_rot90,
+        2 => sample.phash_rot270,
+        _ => None,
+    }
+}
+
+fn visual_ts(input: &CompareInput, idx: usize) -> u64 {
+    input
+        .dense_visual_timestamps
+        .as_ref()
+        .and_then(|times| times.get(idx).copied())
+        .unwrap_or_else(|| (idx as u64).saturating_mul(u64::from(input.dense_interval_ms.max(1))))
+}
+
+/// Third sub-clip channel: dense PDQ sequences indexed by multi-index hashing.
+fn dense_visual_pairs(
+    files: &[CompareInput],
+    cfg: &Config,
+    cancel: &CancelToken,
+    on_progress: Option<&dyn Fn(Stage, u64, u64)>,
+) -> Result<Vec<PairMatch>, PipelineError> {
+    let eligible: Vec<usize> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !f.dense_visual.is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    if eligible.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let mut index: HashMap<(u8, u8, u32), Vec<(usize, usize)>> = HashMap::new();
+    for &fi in &eligible {
+        for (frame_idx, sample) in files[fi].dense_visual.iter().enumerate() {
+            let Some(sample) = sample else { continue };
+            for view in 0..3u8 {
+                let Some(hash) = pdq_view(sample, view) else {
+                    continue;
+                };
+                for (band_idx, band) in hash.0.iter().enumerate() {
+                    for half in 0..2 {
+                        let value = if half == 0 {
+                            *band as u32
+                        } else {
+                            (*band >> 32) as u32
+                        };
+                        index
+                            .entry(((band_idx * 2 + half) as u8, view, value))
+                            .or_default()
+                            .push((fi, frame_idx));
+                    }
+                }
+            }
+        }
+    }
+    let mut counts: HashMap<(usize, usize, u8), u32> = HashMap::new();
+    for &ci in &eligible {
+        let clip = &files[ci];
+        if clip.duration_ms < (cfg.ai.min_clip_secs * 1000.0) as u64 {
+            continue;
+        }
+        for sample in clip.dense_visual.iter().flatten() {
+            let mut frame_hits: Vec<(usize, u8)> = Vec::new();
+            for view in 0..3u8 {
+                let Some(hash) = pdq_view(sample, view) else {
+                    continue;
+                };
+                for (band_idx, band) in hash.0.iter().enumerate() {
+                    for half in 0..2 {
+                        let value = if half == 0 {
+                            *band as u32
+                        } else {
+                            (*band >> 32) as u32
+                        };
+                        if let Some(postings) =
+                            index.get(&((band_idx * 2 + half) as u8, view, value))
+                        {
+                            for &(other, _) in postings {
+                                if other == ci {
+                                    continue;
+                                }
+                                let long = &files[other];
+                                let oriented = long.duration_ms > clip.duration_ms
+                                    || (long.duration_ms == clip.duration_ms && long.id > clip.id);
+                                if oriented && !frame_hits.contains(&(other, view)) {
+                                    frame_hits.push((other, view));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (other, view) in frame_hits {
+                *counts.entry((ci, other, view)).or_insert(0) += 1;
+            }
+        }
+    }
+    let need = cfg.ai.min_consistent_hits.max(1);
+    let mut ranked: Vec<((usize, usize, u8), u32)> =
+        counts.into_iter().filter(|(_, n)| *n >= need).collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(cfg.ai.max_pairs);
+    let total = ranked.len() as u64;
+    let mut out = Vec::new();
+    let mut seen_pairs: HashSet<(usize, usize)> = HashSet::new();
+    for (step, ((ci, li, view), _)) in ranked.into_iter().enumerate() {
+        cancel.check().map_err(|_| PipelineError::Cancelled)?;
+        if let Some(sink) = on_progress {
+            sink(Stage::VisualMatch, step as u64, total.max(1));
+        }
+        if !seen_pairs.insert((ci, li)) {
+            continue;
+        }
+        let clip = &files[ci];
+        let source = &files[li];
+        let mut hits: Vec<(i64, f32, usize, usize)> = Vec::new();
+        for (i, sample) in clip.dense_visual.iter().enumerate() {
+            let Some(sample) = sample else { continue };
+            let Some(ch) = pdq_view(sample, view) else {
+                continue;
+            };
+            let mut best: Option<(u32, usize)> = None;
+            for (j, src) in source.dense_visual.iter().enumerate() {
+                let Some(src) = src else { continue };
+                let Some(sh) = pdq_view(src, view) else {
+                    continue;
+                };
+                let dist = ch.distance(&sh);
+                if dist <= PDQ_MATCH_DISTANCE && best.is_none_or(|(d, _)| dist < d) {
+                    best = Some((dist, j));
+                }
+            }
+            if let Some((dist, j)) = best {
+                let offset = visual_ts(source, j) as i64 - visual_ts(clip, i) as i64;
+                let score = 1.0 - dist as f32 / 256.0;
+                hits.push((offset, score, i, j));
+            }
+        }
+        if hits.len() < need as usize {
+            continue;
+        }
+        let mut offsets: Vec<i64> = hits.iter().map(|h| h.0).collect();
+        offsets.sort_unstable();
+        let median = offsets[offsets.len() / 2];
+        let tolerance = (cfg.ai.offset_tolerance_secs * 1000.0) as i64;
+        let consistent: Vec<_> = hits
+            .into_iter()
+            .filter(|h| (h.0 - median).abs() <= tolerance)
+            .collect();
+        if consistent.len() < need as usize {
+            continue;
+        }
+        let mut clip_indices: Vec<usize> = consistent.iter().map(|h| h.2).collect();
+        clip_indices.sort_unstable();
+        let first = *clip_indices.first().unwrap_or(&0);
+        let last = *clip_indices.last().unwrap_or(&0);
+        let start = visual_ts(clip, first);
+        let end = visual_ts(clip, last).saturating_add(u64::from(clip.dense_interval_ms));
+        if clip.duration_ms == 0
+            || (end - start) as f32 / (clip.duration_ms as f32) < cfg.ai.min_covered_share
+        {
+            continue;
+        }
+        let mut segments = Vec::new();
+        let mut clip_segments = Vec::new();
+        let mut score_sum = 0.0f32;
+        for (_, score, i, j) in &consistent {
+            score_sum += *score;
+            let st = visual_ts(source, *j);
+            let ct = visual_ts(clip, *i);
+            segments.push(TimeRange::new(
+                st,
+                st.saturating_add(u64::from(source.dense_interval_ms))
+                    .min(source.duration_ms),
+            ));
+            clip_segments.push(TimeRange::new(
+                ct,
+                ct.saturating_add(u64::from(clip.dense_interval_ms))
+                    .min(clip.duration_ms),
+            ));
+        }
+        let segments = cs_core::types::merge_ranges(segments);
+        let clip_segments = cs_core::types::merge_ranges(clip_segments);
+        let source_cov = covered_within(&segments, source.duration_ms);
+        let clip_cov = covered_within(&clip_segments, clip.duration_ms);
+        let kind = classify_overlap(
+            clip_cov,
+            clip.duration_ms,
+            source_cov,
+            source.duration_ms,
+            true,
+        );
+        let score = score_sum / consistent.len() as f32;
+        out.push(PairMatch {
+            a: clip.id.min(source.id),
+            b: clip.id.max(source.id),
+            kind,
+            clip_is: if clip.id <= source.id {
+                Side::A
+            } else {
+                Side::B
+            },
+            offset_ms: u64::try_from(median).unwrap_or(0),
+            segments,
+            clip_segments,
+            evidence: MatchEvidence {
+                visual_score: score,
+                audio_score: None,
+                ai_score: None,
+                algorithms: AlgorithmFlags::PDQ,
+            },
+        });
+    }
+    Ok(out)
+}
+
 fn mean_similarity(segments: &[cs_match::Segment]) -> f32 {
     if segments.is_empty() {
         return 0.0;
@@ -923,6 +1149,8 @@ mod tests {
             dense: std::sync::Arc::new(Vec::new()),
             dense_interval_ms: 5000,
             dense_timestamps: None,
+            dense_visual: std::sync::Arc::new(Vec::new()),
+            dense_visual_timestamps: None,
         }
     }
 
@@ -972,6 +1200,8 @@ mod tests {
             dense: std::sync::Arc::new(Vec::new()),
             dense_interval_ms: 5000,
             dense_timestamps: None,
+            dense_visual: std::sync::Arc::new(Vec::new()),
+            dense_visual_timestamps: None,
         };
         let files = vec![mk(1, source_words), mk(2, clip_words)];
         let out = audio_pairs(&files, &Config::default(), &CancelToken::new(), None).unwrap();
@@ -1032,6 +1262,8 @@ mod tests {
             dense: std::sync::Arc::new(Vec::new()),
             dense_interval_ms: 5000,
             dense_timestamps: None,
+            dense_visual: std::sync::Arc::new(Vec::new()),
+            dense_visual_timestamps: None,
         }
     }
 
@@ -1172,6 +1404,8 @@ mod tests {
             dense: std::sync::Arc::new(Vec::new()),
             dense_interval_ms: 5000,
             dense_timestamps: None,
+            dense_visual: std::sync::Arc::new(Vec::new()),
+            dense_visual_timestamps: None,
         };
         let files = vec![mk(1, words.clone()), mk(2, words)];
         let out = audio_pairs(&files, &Config::default(), &CancelToken::new(), None).unwrap();
@@ -1202,6 +1436,8 @@ mod tests {
             dense: std::sync::Arc::new(Vec::new()),
             dense_interval_ms: 5000,
             dense_timestamps: None,
+            dense_visual: std::sync::Arc::new(Vec::new()),
+            dense_visual_timestamps: None,
         };
         let files = vec![mk(1, first), mk(2, overlap)];
         let out = audio_pairs(&files, &Config::default(), &CancelToken::new(), None).unwrap();
@@ -1241,6 +1477,8 @@ mod tests {
             dense: std::sync::Arc::new(Vec::new()),
             dense_interval_ms: 5000,
             dense_timestamps: None,
+            dense_visual: std::sync::Arc::new(Vec::new()),
+            dense_visual_timestamps: None,
         };
         let files = vec![mk(1, source), mk(2, clip)];
         let out = audio_pairs(&files, &Config::default(), &CancelToken::new(), None).unwrap();
@@ -1360,6 +1598,8 @@ mod tests {
             dense: std::sync::Arc::new(Vec::new()),
             dense_interval_ms: 5000,
             dense_timestamps: None,
+            dense_visual: std::sync::Arc::new(Vec::new()),
+            dense_visual_timestamps: None,
         };
         let files = vec![mk(1, source_words), mk(2, clip_words)];
         let seen = std::cell::RefCell::new(Vec::new());
@@ -1437,5 +1677,43 @@ mod tests {
                 .any(|c| c.short == FileId(3) || c.long == FileId(3)),
             "unrelated file must not become a candidate: {candidates:?}"
         );
+    }
+    #[test]
+    fn dense_visual_sequence_votes_a_silent_clip_without_audio_or_ai() {
+        let hash = |seed: usize| {
+            cs_core::PdqHash([
+                0x9e3779b97f4a7c15u64.wrapping_mul(seed as u64 + 1),
+                0xbf58476d1ce4e5b9u64.wrapping_mul(seed as u64 + 3),
+                0x94d049bb133111ebu64.wrapping_mul(seed as u64 + 5),
+                0x2545f4914f6cdd1du64.wrapping_mul(seed as u64 + 7),
+            ])
+        };
+        let sample = |seed: usize| {
+            Some(cs_core::fingerprint::DenseVisualSample {
+                phash: hash(seed),
+                phash_rot90: Some(cs_core::PdqHash([seed as u64, 1, 2, 3])),
+                phash_rot270: Some(cs_core::PdqHash([seed as u64, 4, 5, 6])),
+                quality: 90,
+            })
+        };
+        let mut source = input(1, 100_000, 0);
+        source.dense_visual = std::sync::Arc::new((0..30).map(sample).collect());
+        source.dense_visual_timestamps = Some(std::sync::Arc::new(
+            (0..30).map(|i| i as u64 * 3000).collect(),
+        ));
+        let clip = input(2, 24_000, 0);
+        let clip = CompareInput {
+            dense_visual: std::sync::Arc::new((10..18).map(sample).collect()),
+            dense_visual_timestamps: Some(std::sync::Arc::new(
+                (0..8).map(|i| i as u64 * 3000).collect(),
+            )),
+            ..clip
+        };
+        let cfg = Config::default();
+        let cancel = CancelToken::new();
+        let pairs = dense_visual_pairs(&[source, clip], &cfg, &cancel, None).unwrap();
+        assert_eq!(pairs.len(), 1, "expected one dense visual pair: {pairs:?}");
+        assert_eq!(pairs[0].offset_ms, 30_000);
+        assert!(pairs[0].evidence.visual_score > 0.99);
     }
 }

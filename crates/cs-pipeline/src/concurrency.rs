@@ -21,8 +21,9 @@ use tracing::{debug, warn};
 
 use crate::error::PipelineError;
 use crate::scan::{
-    backfill_dense_file, backfill_dense_timestamps_file, backfill_visual_file, scan_file,
-    DenseBackfill, DenseTimestampBackfill, ScannedFile, VisualBackfill,
+    backfill_dense_file, backfill_dense_timestamps_file, backfill_dense_visual_file,
+    backfill_visual_file, scan_file, DenseBackfill, DenseTimestampBackfill, DenseVisualBackfill,
+    ScannedFile, VisualBackfill,
 };
 use crate::walker::WalkedFile;
 
@@ -40,6 +41,8 @@ pub struct DriveGroup {
     pub visual_backfill: HashSet<PathBuf>,
     /// Files whose dense timeline needs real timestamps: path -> (interval, slots).
     pub timestamp_backfill: HashMap<PathBuf, (u32, usize)>,
+    /// Files that only need the dense PDQ sequence rebuilt.
+    pub dense_visual_backfill: HashSet<PathBuf>,
     /// Worker count chosen for this device.
     pub concurrency: usize,
 }
@@ -72,6 +75,7 @@ pub fn plan_groups(files: &[WalkedFile], cfg: &Config, roots: &[PathBuf]) -> Vec
                 backfill: HashSet::new(),
                 visual_backfill: HashSet::new(),
                 timestamp_backfill: HashMap::new(),
+                dense_visual_backfill: HashSet::new(),
                 concurrency,
             }
         })
@@ -120,6 +124,8 @@ pub enum ScanOutcome {
     VisualBackfill(VisualBackfill),
     /// Only real timestamps were attached to an existing dense timeline.
     DenseTimestampBackfill(DenseTimestampBackfill),
+    /// Only the dense PDQ sequence was rebuilt without AI inference.
+    DenseVisualBackfill(DenseVisualBackfill),
 }
 
 /// What a worker reports while the scan runs.
@@ -192,6 +198,7 @@ pub fn scan_all(
         let backfill = std::sync::Arc::new(group.backfill.clone());
         let visual_backfill = std::sync::Arc::new(group.visual_backfill.clone());
         let timestamp_backfill = std::sync::Arc::new(group.timestamp_backfill.clone());
+        let dense_visual_backfill = std::sync::Arc::new(group.dense_visual_backfill.clone());
         std::thread::spawn(move || {
             run_group(
                 &tools,
@@ -205,6 +212,7 @@ pub fn scan_all(
                 &backfill,
                 &visual_backfill,
                 &timestamp_backfill,
+                &dense_visual_backfill,
             );
         });
     }
@@ -224,6 +232,7 @@ fn run_group(
     backfill: &std::sync::Arc<HashSet<PathBuf>>,
     visual_backfill: &std::sync::Arc<HashSet<PathBuf>>,
     timestamp_backfill: &std::sync::Arc<HashMap<PathBuf, (u32, usize)>>,
+    dense_visual_backfill: &std::sync::Arc<HashSet<PathBuf>>,
 ) {
     // A tiny work queue keeps the workers busy without spawning one thread per
     // file: on a library of thousands of files that would be thousands of stacks.
@@ -246,6 +255,7 @@ fn run_group(
         let backfill = std::sync::Arc::clone(backfill);
         let visual_backfill = std::sync::Arc::clone(visual_backfill);
         let timestamp_backfill = std::sync::Arc::clone(timestamp_backfill);
+        let dense_visual_backfill = std::sync::Arc::clone(dense_visual_backfill);
         handles.push(std::thread::spawn(move || loop {
             if cancel.is_cancelled() {
                 return;
@@ -293,6 +303,9 @@ fn run_group(
                     &cancel,
                 )
                 .map(ScanOutcome::DenseTimestampBackfill)
+            } else if dense_visual_backfill.contains(&file.path) {
+                backfill_dense_visual_file(&tools, &file.path, &cfg, &sink, &cancel)
+                    .map(ScanOutcome::DenseVisualBackfill)
             } else if backfill.contains(&file.path) {
                 backfill_dense_file(&tools, &file.path, &cfg, &sink, &cancel)
                     .map(ScanOutcome::AiBackfill)
