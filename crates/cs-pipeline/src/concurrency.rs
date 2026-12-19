@@ -41,8 +41,8 @@ pub struct DriveGroup {
     pub visual_backfill: HashSet<PathBuf>,
     /// Files whose dense timeline needs real timestamps: path -> (interval, slots).
     pub timestamp_backfill: HashMap<PathBuf, (u32, usize)>,
-    /// Files that only need the dense PDQ sequence rebuilt.
-    pub dense_visual_backfill: HashSet<PathBuf>,
+    /// Files that only need the dense PDQ sequence rebuilt, with stored timestamps.
+    pub dense_visual_backfill: HashMap<PathBuf, Vec<u64>>,
     /// Worker count chosen for this device.
     pub concurrency: usize,
 }
@@ -75,7 +75,7 @@ pub fn plan_groups(files: &[WalkedFile], cfg: &Config, roots: &[PathBuf]) -> Vec
                 backfill: HashSet::new(),
                 visual_backfill: HashSet::new(),
                 timestamp_backfill: HashMap::new(),
-                dense_visual_backfill: HashSet::new(),
+                dense_visual_backfill: HashMap::new(),
                 concurrency,
             }
         })
@@ -232,7 +232,7 @@ fn run_group(
     backfill: &std::sync::Arc<HashSet<PathBuf>>,
     visual_backfill: &std::sync::Arc<HashSet<PathBuf>>,
     timestamp_backfill: &std::sync::Arc<HashMap<PathBuf, (u32, usize)>>,
-    dense_visual_backfill: &std::sync::Arc<HashSet<PathBuf>>,
+    dense_visual_backfill: &std::sync::Arc<HashMap<PathBuf, Vec<u64>>>,
 ) {
     // A tiny work queue keeps the workers busy without spawning one thread per
     // file: on a library of thousands of files that would be thousands of stacks.
@@ -303,9 +303,16 @@ fn run_group(
                     &cancel,
                 )
                 .map(ScanOutcome::DenseTimestampBackfill)
-            } else if dense_visual_backfill.contains(&file.path) {
-                backfill_dense_visual_file(&tools, &file.path, &cfg, &sink, &cancel)
-                    .map(ScanOutcome::DenseVisualBackfill)
+            } else if let Some(timestamps) = dense_visual_backfill.get(&file.path) {
+                backfill_dense_visual_file(
+                    &tools,
+                    &file.path,
+                    &cfg,
+                    Some(timestamps),
+                    &sink,
+                    &cancel,
+                )
+                .map(ScanOutcome::DenseVisualBackfill)
             } else if backfill.contains(&file.path) {
                 backfill_dense_file(&tools, &file.path, &cfg, &sink, &cancel)
                     .map(ScanOutcome::AiBackfill)

@@ -260,7 +260,7 @@ pub fn run_scan(
     let mut backfill_paths: HashSet<PathBuf> = HashSet::new();
     let mut visual_paths: HashSet<PathBuf> = HashSet::new();
     let mut timestamp_paths: HashMap<PathBuf, (u32, usize)> = HashMap::new();
-    let mut dense_visual_paths: HashSet<PathBuf> = HashSet::new();
+    let mut dense_visual_paths: HashMap<PathBuf, Vec<u64>> = HashMap::new();
     let mut cached = 0usize;
     for f in found {
         let Some(row) = cs_store::find_file(&conn, &f.path)? else {
@@ -311,7 +311,8 @@ pub fn run_scan(
                 } else if row.status != FileStatus::DecodeFailed
                     && !cs_store::has_dense_visual(&conn, row.id)?
                 {
-                    dense_visual_paths.insert(f.path.clone());
+                    let times = cs_store::get_dense_timestamps(&conn, row.id)?;
+                    dense_visual_paths.insert(f.path.clone(), times);
                     todo.push(f);
                 } else {
                     cached += 1;
@@ -329,7 +330,8 @@ pub fn run_scan(
                     let count = cs_store::dense_frame_count(&conn, row.id)?;
                     timestamp_paths.insert(f.path.clone(), (interval, count));
                 } else if !cs_store::has_dense_visual(&conn, row.id)? {
-                    dense_visual_paths.insert(f.path.clone());
+                    let times = cs_store::get_dense_timestamps(&conn, row.id)?;
+                    dense_visual_paths.insert(f.path.clone(), times);
                 } else {
                     backfill_paths.insert(f.path.clone());
                 }
@@ -365,8 +367,11 @@ pub fn run_scan(
         group.dense_visual_backfill = group
             .files
             .iter()
-            .filter(|file| dense_visual_paths.contains(&file.path))
-            .map(|file| file.path.clone())
+            .filter_map(|file| {
+                dense_visual_paths
+                    .get(&file.path)
+                    .map(|times| (file.path.clone(), times.clone()))
+            })
             .collect();
     }
     let ai_backfills = backfill_paths.len();

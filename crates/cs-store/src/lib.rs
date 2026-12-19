@@ -16,8 +16,8 @@ pub use keys::{combined_key, fingerprint_key, fingerprint_key_legacy_ai_enabled,
 pub use paths::{per_drive_db, DataDirs};
 pub use repo::{
     clear_results, dense_frame_count, find_file, fingerprint_stats, get_audio, get_dense,
-    get_dense_interval, get_dense_visual, get_dense_with_times, get_visual_samples,
-    has_dense_timeline, has_dense_visual, list_files, list_groups, list_pairs,
+    get_dense_interval, get_dense_timestamps, get_dense_visual, get_dense_with_times,
+    get_visual_samples, has_dense_timeline, has_dense_visual, list_files, list_groups, list_pairs,
     needs_dense_timestamp_backfill, needs_visual_backfill, put_audio, put_dense, put_dense_timed,
     put_dense_visual, put_visual_samples, remember_settings_key, replace_groups, replace_pairs,
     stored_settings_key, update_dense_timestamps, upsert_file, FileRow, FileStatus,

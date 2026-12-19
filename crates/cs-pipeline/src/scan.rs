@@ -68,6 +68,7 @@ pub fn backfill_dense_visual_file(
     tools: &MediaTools,
     path: &Path,
     cfg: &Config,
+    existing_timestamps: Option<&[u64]>,
     sink: &dyn ProgressSink,
     cancel: &CancelToken,
 ) -> Result<DenseVisualBackfill, PipelineError> {
@@ -79,10 +80,17 @@ pub fn backfill_dense_visual_file(
     };
     report(0.05);
     let info = tools.probe_with(path, cancel)?;
-    let (dense_visual, interval, timestamps) =
-        sample_dense_visual_only(tools, path, &info, cfg, cancel, |fraction| {
+    let (dense_visual, interval, timestamps) = sample_dense_visual_only(
+        tools,
+        path,
+        &info,
+        cfg,
+        cancel,
+        existing_timestamps,
+        |fraction| {
             report(0.05 + 0.95 * fraction);
-        })?;
+        },
+    )?;
     report(1.0);
     Ok(DenseVisualBackfill {
         dense_visual,
@@ -350,6 +358,7 @@ pub fn scan_file(
             &info,
             cfg,
             cancel,
+            None,
             |fraction| {
                 report(Stage::Hashing, 0.55 + 0.45 * fraction);
             },
@@ -621,6 +630,7 @@ fn sample_dense_visual_only(
     info: &MediaInfo,
     cfg: &Config,
     cancel: &CancelToken,
+    existing_timestamps: Option<&[u64]>,
     mut progress: impl FnMut(f32),
 ) -> Result<DenseVisualResult, PipelineError> {
     let duration_ms = cs_core::time::to_ms(info.duration);
@@ -650,12 +660,19 @@ fn sample_dense_visual_only(
         },
         cancel,
     )?;
-    let keyframes = tools.keyframe_timestamps(path, cancel)?;
-    let timestamps = map_grid_to_keyframes(
-        u32::try_from(source_interval).unwrap_or(5000),
-        timeline.len(),
-        &keyframes,
-    );
+    let existing = existing_timestamps
+        .filter(|times| times.len() >= timeline.len() && times.iter().any(|t| *t > 0))
+        .map(|times| times[..timeline.len()].to_vec());
+    let timestamps = if let Some(times) = existing {
+        times
+    } else {
+        let keyframes = tools.keyframe_timestamps(path, cancel)?;
+        map_grid_to_keyframes(
+            u32::try_from(source_interval).unwrap_or(5000),
+            timeline.len(),
+            &keyframes,
+        )
+    };
     progress(1.0);
     Ok((timeline, source_interval, timestamps))
 }

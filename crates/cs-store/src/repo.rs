@@ -490,6 +490,34 @@ pub fn dense_frame_count(conn: &Connection, file: FileId) -> Result<usize, Store
     Ok(max.and_then(|v| usize::try_from(v + 1).ok()).unwrap_or(0))
 }
 
+/// Reads only the stored dense timestamps (no embedding blobs).
+pub fn get_dense_timestamps(conn: &Connection, file: FileId) -> Result<Vec<u64>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT frame_idx, ts_ms FROM dense_frames WHERE file_id = ?1 ORDER BY frame_idx",
+    )?;
+    let mut rows = stmt.query([i64::try_from(file.0).unwrap_or(0)])?;
+    let mut pairs = Vec::new();
+    let mut max = 0usize;
+    while let Some(row) = rows.next()? {
+        let idx = usize::try_from(row.get::<_, i64>(0)?).unwrap_or(0);
+        let ts = row
+            .get::<_, Option<i64>>(1)?
+            .and_then(|v| u64::try_from(v).ok());
+        if let Some(ts) = ts {
+            max = max.max(idx);
+            pairs.push((idx, ts));
+        }
+    }
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = vec![0u64; max + 1];
+    for (idx, ts) in pairs {
+        out[idx] = ts;
+    }
+    Ok(out)
+}
+
 /// True when a stored dense timeline has frames but lacks real timestamps.
 pub fn needs_dense_timestamp_backfill(conn: &Connection, file: FileId) -> Result<bool, StoreError> {
     let count: i64 = conn.query_row(
