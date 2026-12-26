@@ -173,7 +173,7 @@ clipsieve init-config [PATH]          # 写默认配置
 | 启动提升权限 | 可用 | `cs-elevate` 用 runas 重启自身（`CS_ELEVATE_CHECK=1` 可静默自检）；不放 manifest 是因为 manifest 覆盖全部 target，测试二进制会被 UAC 挡住（os error 740）|
 | CJK 标签字号 | 可用 | v0.3.7：导航 15 px、按钮 13.5 px；13 px 下无 hinting 的雅黑会把「历」内部细笔画并进相邻像素 |
 | 应用图标 | 可用 | v0.3.1：`crates/cs-gui/assets/clipsieve-source.png`（透明 PNG）经 `scripts/make_icon.py` 裁掉透明边并居中，生成 512×512 `clipsieve.png` 与 16/20/24/32/40/48/64/128/256 多尺寸 `clipsieve.ico`；`build.rs`（winresource）嵌入 exe 资源，`main.rs` 用 PNG 设置窗口/任务栏/Alt+Tab 图标 |
-| 发布包 | 可用 | `scripts/package.sh` → `EXE/ClipSieve-<version>.zip`（单个 exe + 使用说明，不内置 ffmpeg/模型） |
+| 发布包 | 可用 | `scripts/package.sh` → `EXE/ClipSieve-<version>.zip`（单个 exe + 使用说明，不内置 ffmpeg/模型）；7z 显式带 `-mcu=on` 写入 UTF-8 文件名，避免新版 7-Zip 在 Windows 上把中文说明文件名写成乱码 |
 
 ## 8. 二十个必踩的坑（都已修，别改回去）
 

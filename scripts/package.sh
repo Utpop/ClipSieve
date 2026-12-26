@@ -42,7 +42,7 @@ cp "$ROOT/docs/ClipSieve-使用说明.txt" "$STAGE/使用说明.txt" 2>/dev/null
 echo "== zipping =="
 ARCHIVE="$OUT/ClipSieve-$VERSION.zip"
 rm -f "$ARCHIVE"
-( cd "$OUT" && 7z a -tzip -mx=9 "$ARCHIVE" "ClipSieve-$VERSION" >/dev/null )
+( cd "$OUT" && 7z a -tzip -mx=9 -mcu=on "$ARCHIVE" "ClipSieve-$VERSION" >/dev/null )
 
 echo
 echo "package folder : $STAGE"
