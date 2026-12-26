@@ -1218,6 +1218,53 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_bursts_do_not_abort_comparison() {
+        let Ok(tools) = cs_media::MediaTools::discover(&cs_core::MediaConfig::default()) else {
+            return;
+        };
+        let source_words: Vec<u32> = (0..1000)
+            .map(|i| (i as u32).wrapping_mul(2_654_435_761) | 0x2000_0000)
+            .collect();
+        let clip_words = source_words[200..500].to_vec();
+        let mk = |id: u64, name: &str, words: Vec<u32>| CompareInput {
+            id: FileId(id),
+            // U+FFFD is what a lossy Windows path conversion leaves behind for an
+            // unpaired surrogate. FFmpeg exits with -42/EILSEQ for such a missing path;
+            // on other platforms the missing file still cannot be opened.
+            path: PathBuf::from(format!("missing-\u{FFFD}-{name}.mp4")),
+            duration_ms: u64::try_from(words.len()).unwrap_or(0) * 1000 / 8,
+            size: 1000,
+            fps: Some(25.0),
+            samples: Vec::new(),
+            words,
+            words_per_sec: 8.0,
+            audio_usable: true,
+            dense: std::sync::Arc::new(Vec::new()),
+            dense_interval_ms: 5000,
+            dense_timestamps: None,
+            dense_visual: std::sync::Arc::new(Vec::new()),
+            dense_visual_timestamps: None,
+        };
+        let files = vec![mk(1, "source", source_words), mk(2, "clip", clip_words)];
+
+        let out = compare_with_progress(
+            &files,
+            &Config::default(),
+            Some(&tools),
+            &CancelToken::new(),
+            None,
+            None,
+        )
+        .expect("an unreadable burst must leave the audio evidence intact");
+
+        assert_eq!(out.pairs.len(), 1);
+        let pair = &out.pairs[0];
+        assert!(pair.evidence.algorithms.contains(AlgorithmFlags::AUDIO));
+        assert!(!pair.evidence.algorithms.contains(AlgorithmFlags::PDQ));
+        assert!(pair.evidence.visual_score.abs() < f32::EPSILON);
+    }
+
+    #[test]
     fn dedup_merges_flags_for_the_same_pair() {
         let mk = |kind: RelationKind, flags: AlgorithmFlags| PairMatch {
             a: FileId(1),

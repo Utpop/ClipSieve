@@ -62,6 +62,8 @@ fn main() -> anyhow::Result<()> {
             dense: std::sync::Arc::new(dense),
             dense_interval_ms: 5000,
             dense_timestamps: None,
+            dense_visual: std::sync::Arc::new(Vec::new()),
+            dense_visual_timestamps: None,
         });
     }
 

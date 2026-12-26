@@ -12,7 +12,7 @@ use std::path::Path;
 use cs_core::types::{Gray32, PdqHash};
 use cs_core::{CancelToken, MatchConfig};
 use cs_fingerprint::{pdq_from_gray32, snap_to_frame};
-use cs_media::{Frame, MediaTools, SampleKind};
+use cs_media::{Frame, MediaError, MediaTools, SampleKind};
 use tracing::debug;
 
 use crate::error::MatchError;
@@ -50,6 +50,10 @@ impl VisualVerdict {
 /// each file. A check passes when the best frame match inside the burst window is
 /// at least the configured similarity. The pair is confirmed when at least
 /// min_checks points pass and their mean similarity clears the threshold.
+///
+/// Unlike cancellation, a failure to open or decode either file is not fatal to the
+/// comparison: this returns [VisualVerdict::undecided] so a missing or damaged file
+/// keeps its audio/AI evidence instead of aborting confirmation for every other pair.
 pub fn verify_pair(
     tools: &MediaTools,
     a: &Path,
@@ -84,10 +88,20 @@ pub fn verify_pair(
         // fifteen pair comparison launched well over two thousand processes.
         let start_a = center_a.saturating_sub(lead);
         let start_b = center_b.saturating_sub(lead);
-        let frames_a =
-            tools.extract_burst(a, start_a, count as usize, SampleKind::Gray32, cancel)?;
-        let frames_b =
-            tools.extract_burst(b, start_b, count as usize, SampleKind::Gray32, cancel)?;
+        let Some(frames_a) = available_burst(
+            tools.extract_burst(a, start_a, count as usize, SampleKind::Gray32, cancel),
+            a,
+        )?
+        else {
+            return Ok(VisualVerdict::undecided());
+        };
+        let Some(frames_b) = available_burst(
+            tools.extract_burst(b, start_b, count as usize, SampleKind::Gray32, cancel),
+            b,
+        )?
+        else {
+            return Ok(VisualVerdict::undecided());
+        };
 
         let hashes_a = hash_frame_list(&frames_a, cfg);
         let hashes_b = hash_frame_list(&frames_b, cfg);
@@ -115,6 +129,25 @@ pub fn verify_pair(
         best_similarity: best,
         confirmed: pass >= cfg.min_checks && mean >= cfg.confirm_similarity,
     })
+}
+
+/// Keeps an unavailable burst from turning the whole comparison into an error.
+///
+/// Cancellation is the one condition that must still stop the caller's run. Any
+/// other media error (an unopenable Windows path, a file removed since scanning,
+/// or damaged frames) leaves visual corroboration unavailable for this pair.
+fn available_burst(
+    result: Result<Vec<Frame>, MediaError>,
+    path: &Path,
+) -> Result<Option<Vec<Frame>>, MatchError> {
+    match result {
+        Ok(frames) => Ok(Some(frames)),
+        Err(MediaError::Cancelled) => Err(MatchError::Cancelled),
+        Err(error) => {
+            debug!(path = %path.display(), error = %error, "burst extraction failed; visual confirmation undecided");
+            Ok(None)
+        }
+    }
 }
 
 /// Builds the burst timestamps around a centre point.
@@ -243,5 +276,24 @@ mod tests {
     #[test]
     fn undecided_verdict_is_not_confirmed() {
         assert!(!VisualVerdict::undecided().confirmed);
+    }
+
+    #[test]
+    fn an_unreadable_burst_keeps_confirmation_undecided() {
+        let error = MediaError::Exit {
+            program: "ffmpeg".into(),
+            code: Some(-42),
+            stderr: "[in#0 @ 000001] Error opening input: Illegal byte sequence".into(),
+        };
+        let burst = available_burst(Err(error), Path::new("missing-\u{FFFD}.mp4"))
+            .expect("decode failure is not a comparison error");
+        assert!(burst.is_none());
+    }
+
+    #[test]
+    fn cancellation_is_not_swallowed_as_an_unreadable_burst() {
+        let error = available_burst(Err(MediaError::Cancelled), Path::new("clip.mp4"))
+            .expect_err("cancellation must still propagate");
+        assert!(matches!(error, MatchError::Cancelled));
     }
 }
