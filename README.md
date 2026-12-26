@@ -91,4 +91,4 @@ walk → probe → 抽帧 32×32 / 64×64 → PDQ / 镜像 / 黑边
 
 ## 许可
 
-MIT OR Apache-2.0，详见 [LICENSE-MIT](LICENSE-MIT) 与 [LICENSE-APACHE](LICENSE-APACHE)。
+Apache-2.0，详见 [LICENSE-APACHE](LICENSE-APACHE)。
