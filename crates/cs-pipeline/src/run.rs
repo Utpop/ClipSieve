@@ -239,7 +239,7 @@ pub fn run_scan(
             .map(|row| row.id)
             .collect();
         if !excluded_ids.is_empty() {
-            let removed = forget_excluded_files(&mut conn, &excluded_ids)?;
+            let removed = forget_stored_files(&mut conn, &excluded_ids)?;
             info!(removed, "removed excluded folders' files from the library");
         }
     }
@@ -250,11 +250,38 @@ pub fn run_scan(
     let mut opts = WalkOptions::new(req.roots.clone());
     opts.excludes.clone_from(&req.excludes);
     let mut unreadable = 0usize;
+    let mut walk_errors: Vec<PathBuf> = Vec::new();
     let found = walk(&opts, cancel, |path, err| {
         unreadable += 1;
+        walk_errors.push(path.to_path_buf());
         warn!(path = %path.display(), error = %err, "cannot read entry");
     });
     cancel.check().map_err(|_| PipelineError::Cancelled)?;
+
+    // The walk only upserts files it still sees. Rows left behind by files that
+    // were moved or deleted outside ClipSieve otherwise keep participating in
+    // comparisons and show paths that no longer exist. Limit removal to roots
+    // whose walk completed without errors: an unplugged drive or an unreadable
+    // folder must never wipe its stored fingerprints.
+    let completed_roots: Vec<PathBuf> = req
+        .roots
+        .iter()
+        .filter(|root| {
+            !walk_errors
+                .iter()
+                .any(|failed| is_same_or_inside(failed, root))
+        })
+        .cloned()
+        .collect();
+    if !completed_roots.is_empty() {
+        let removed = forget_missing_files(&mut conn, &completed_roots)?;
+        if removed > 0 {
+            info!(
+                removed,
+                "removed stored files that no longer exist under scanned roots"
+            );
+        }
+    }
 
     let mut todo: Vec<crate::walker::WalkedFile> = Vec::with_capacity(found.len());
     let mut backfill_paths: HashSet<PathBuf> = HashSet::new();
@@ -919,16 +946,16 @@ pub fn export_report(cfg: &Config, path: &Path) -> Result<Report, PipelineError>
     Ok(report)
 }
 
-/// Drops files from the database after their bytes were removed elsewhere.
+/// Drops stored files after their bytes were removed elsewhere or disappeared.
 ///
-/// Only the pairs and groups that mentioned a removed file are cleared. Wiping the
-/// whole comparison instead would be simpler and wrong: deleting one bad copy from a
-/// library of a thousand files would throw away every other result and force a full
-/// re-comparison, which on a large library is minutes of work for one deleted file.
+/// Only the pairs and groups that mentioned a removed file are cleared. Wiping
+/// the whole comparison instead would be simpler and wrong: deleting one bad copy
+/// from a library of a thousand files would throw away every other result and force
+/// a full re-comparison, which on a large library is minutes of work for one file.
 ///
 /// A group survives if it still has at least two members; a group left with one
 /// member describes no relationship and is removed.
-fn forget_excluded_files(
+fn forget_stored_files(
     conn: &mut rusqlite::Connection,
     ids: &[FileId],
 ) -> Result<usize, cs_store::StoreError> {
@@ -973,6 +1000,29 @@ fn forget_excluded_files(
     }
     tx.commit()?;
     Ok(removed)
+}
+
+/// Removes stored rows under successfully scanned roots when their files no
+/// longer exist, together with pairs and groups that depended on them.
+///
+/// A `NotFound` result is the only deletion trigger. Permission failures,
+/// disconnected drives and other I/O errors keep the row untouched.
+fn forget_missing_files(
+    conn: &mut rusqlite::Connection,
+    completed_roots: &[PathBuf],
+) -> Result<usize, cs_store::StoreError> {
+    let missing: Vec<FileId> = cs_store::list_files(conn)?
+        .into_iter()
+        .filter(|row| {
+            completed_roots
+                .iter()
+                .any(|root| is_same_or_inside(&row.path, root))
+                && std::fs::metadata(&row.path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+        .map(|row| row.id)
+        .collect();
+    forget_stored_files(conn, &missing)
 }
 
 /// Drops files from the library after their bytes were removed elsewhere.
@@ -1354,5 +1404,118 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = cfg_at(&dir.path().join("test.db"));
         assert_eq!(forget_files(&cfg, &[]).unwrap(), 0);
+    }
+
+    #[test]
+    fn missing_rows_are_forgotten_with_their_results_only_in_completed_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        std::fs::create_dir_all(&root).unwrap();
+        let stale_path = root.join("old-folder").join("moved.mp4");
+        let kept_a = root.join("kept-a.mp4");
+        let kept_b = root.join("kept-b.mp4");
+        std::fs::write(&kept_a, b"a").unwrap();
+        std::fs::write(&kept_b, b"b").unwrap();
+        let outside_path = dir.path().join("other-root").join("offline.mp4");
+
+        let cfg = cfg_at(&dir.path().join("test.db"));
+        let mut conn = open_database(&cfg, None).unwrap();
+        let stale = cs_store::upsert_file(&conn, &row(&stale_path.to_string_lossy())).unwrap();
+        let a = cs_store::upsert_file(&conn, &row(&kept_a.to_string_lossy())).unwrap();
+        let b = cs_store::upsert_file(&conn, &row(&kept_b.to_string_lossy())).unwrap();
+        let outside = cs_store::upsert_file(&conn, &row(&outside_path.to_string_lossy())).unwrap();
+        cs_store::replace_pairs(
+            &mut conn,
+            &[pair(stale, a), pair(a, b), pair(outside, b)],
+            "settings",
+        )
+        .unwrap();
+        cs_store::replace_groups(
+            &mut conn,
+            &[
+                group(1, &[stale, a]),
+                group(2, &[stale, a, b]),
+                group(3, &[outside, b]),
+            ],
+        )
+        .unwrap();
+
+        let removed = forget_missing_files(&mut conn, std::slice::from_ref(&root)).unwrap();
+        assert_eq!(
+            removed, 1,
+            "only the missing row under the scanned root is stale"
+        );
+
+        let lib = load_library(&cfg).unwrap();
+        let ids: Vec<FileId> = lib.files.iter().map(|file| file.id).collect();
+        assert_eq!(ids, vec![a, b, outside]);
+        let pairs: Vec<(FileId, FileId)> = lib.pairs.iter().map(|p| (p.a, p.b)).collect();
+        assert!(pairs.contains(&(a, b)));
+        assert!(pairs.contains(&(outside, b)));
+        assert!(!pairs.contains(&(stale, a)));
+        let group_ids: Vec<u32> = lib.groups.iter().map(|g| g.id).collect();
+        assert_eq!(group_ids, vec![2, 3]);
+        let shrunk = lib.groups.iter().find(|g| g.id == 2).unwrap();
+        assert_eq!(shrunk.members.len(), 2);
+    }
+
+    #[test]
+    fn scanning_a_healthy_root_forgets_files_that_moved_away() {
+        if MediaTools::discover(&Config::default().media).is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        std::fs::create_dir_all(&root).unwrap();
+        let stale_path = root.join("old-folder").join("moved.mp4");
+        let cfg = cfg_at(&dir.path().join("test.db"));
+        let conn = open_database(&cfg, None).unwrap();
+        let stale = cs_store::upsert_file(&conn, &row(&stale_path.to_string_lossy())).unwrap();
+        drop(conn);
+
+        let request = ScanRequest {
+            roots: vec![root],
+            excludes: Vec::new(),
+            cfg: cfg.clone(),
+        };
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let report = run_scan(&request, &tx, &CancelToken::new(), &PauseToken::new()).unwrap();
+
+        assert_eq!(report.unreadable, 0);
+        assert_eq!(report.found, 0);
+        let lib = load_library(&cfg).unwrap();
+        assert!(
+            lib.files.iter().all(|file| file.id != stale),
+            "a completed scan must drop the row whose file no longer exists"
+        );
+    }
+
+    #[test]
+    fn scanning_an_unavailable_root_preserves_stored_files() {
+        if MediaTools::discover(&Config::default().media).is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let unavailable_root = dir.path().join("unplugged-drive-root");
+        let stored_path = unavailable_root.join("clip.mp4");
+        let cfg = cfg_at(&dir.path().join("test.db"));
+        let conn = open_database(&cfg, None).unwrap();
+        let stored = cs_store::upsert_file(&conn, &row(&stored_path.to_string_lossy())).unwrap();
+        drop(conn);
+
+        let request = ScanRequest {
+            roots: vec![unavailable_root],
+            excludes: Vec::new(),
+            cfg: cfg.clone(),
+        };
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let report = run_scan(&request, &tx, &CancelToken::new(), &PauseToken::new()).unwrap();
+
+        assert_eq!(report.unreadable, 1);
+        let lib = load_library(&cfg).unwrap();
+        assert!(
+            lib.files.iter().any(|file| file.id == stored),
+            "an unavailable root must not erase its stored library"
+        );
     }
 }
